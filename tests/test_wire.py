@@ -12,7 +12,10 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 from discovery_net.wire import (
     CodecError,
@@ -81,8 +84,8 @@ def test_contribution_payload_has_fixed_canonical_encoding() -> None:
     assert payload_type is PayloadType.CONTRIBUTION
     assert payload == (
         b'{"body":"All nontrivial zeros have real part one half.",'
-        b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
-        b'"title":"Riemann hypothesis"}'
+        b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
+        b'"lean":null,"title":"Riemann hypothesis"}'
     )
     assert decode_payload(payload_type, payload) == sample_contribution()
 
@@ -112,13 +115,13 @@ def test_signed_envelope_has_fixed_signing_bytes_and_round_trips() -> None:
     assert signing_payload == (
         b'{"chain_id":"discovery-net-devnet","payload":'
         b'{"body":"All nontrivial zeros have real part one half.",'
-        b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
-        b'"title":"Riemann hypothesis"},"payload_type":"contribution",'
+        b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
+        b'"lean":null,"title":"Riemann hypothesis"},"payload_type":"contribution",'
         b'"signer_public_key":"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"}'
     )
     assert envelope.signature.hex() == (
-        "9584f4f0a4a5ffbd3e82a8315b15013efeddbfcc12200e99542ede8f427a29a6"
-        "0869b1a5dc3aa7a217930ac28e6e06cf13094bb31a77ec49f30272f54854200a"
+        "94e17d335632386fa992a4b26f3d47d984857dd00cc65096743251f99dfe61a5"
+        "535a4bb43e937328573d5f45fc72f98c9f0cd436526376b15489c3e4b7883f0a"
     )
     assert decode_envelope(encoded) == envelope
     assert verify_envelope(envelope)
@@ -130,7 +133,7 @@ def test_artifact_reference_is_canonical_cid_for_the_signed_envelope() -> None:
     reference = artifact_ref(envelope)
     cid = CID.decode(reference)
 
-    assert reference == "bafkreib4yjvxpcf3guleuc5d65bubag3x57etiz3ximbazly7qmj23ypdy"
+    assert reference == "bafkreibmdj7vdysfablwgkwcvyxt4pyztptwqgy3cs33k7r36r7oqse3te"
     assert parse_artifact_ref(reference) == reference
     assert cid.version == 1
     assert cid.base.name == "base32"
@@ -295,3 +298,69 @@ def test_relation_encoding_rejects_a_non_cid_reference() -> None:
 
     with pytest.raises(CodecError, match="artifact fields are invalid"):
         encode_payload(relation)
+
+
+def test_structured_lean_contribution_round_trips_canonically() -> None:
+    dep_ref = artifact_ref(signed(area_contribution()))
+    target_ref = artifact_ref(signed(sample_contribution()))
+    contribution = Contribution(
+        kind=ContributionKind.THEOREM,
+        title="Trivial Lean theorem",
+        body="Proves True.",
+        created_at=CREATED_AT,
+        files=(
+            SourceFile(path="Demo/Helper.lean", content="def helperProp : Prop := True\n"),
+            SourceFile(
+                path="Demo/Proof.lean",
+                content="import Demo.Helper\ntheorem demoProof : helperProp := trivial\n",
+            ),
+        ),
+        lean=LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Demo/Proof.lean",
+            declaration="demoProof",
+            target=target_ref,
+            dependencies=(dep_ref,),
+        ),
+    )
+
+    payload_type, payload = encode_payload(contribution)
+
+    assert payload_type is PayloadType.CONTRIBUTION
+    assert decode_payload(payload_type, payload) == contribution
+
+    envelope = signed(contribution)
+    assert decode_envelope(encode_envelope(envelope)) == envelope
+    assert verify_envelope(envelope)
+
+
+def test_wire_codec_rejects_v0_1_0_payload_missing_files_and_lean() -> None:
+    v01_payload = (
+        b'{"body":"All nontrivial zeros have real part one half.",'
+        b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
+        b'"title":"Riemann hypothesis"}'
+    )
+
+    with pytest.raises(CodecError, match="payload fields are invalid"):
+        decode_payload(PayloadType.CONTRIBUTION, v01_payload)
+
+
+def test_lean_spec_encoding_rejects_non_cid_references() -> None:
+    contribution = Contribution(
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Bad CID",
+        body="",
+        created_at=CREATED_AT,
+        files=(SourceFile(path="Demo/Bad.lean", content="theorem t : True := trivial\n"),),
+        lean=LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Demo/Bad.lean",
+            declaration="t",
+            target=ArtifactRef("not-a-cid"),
+        ),
+    )
+
+    with pytest.raises(CodecError, match="artifact fields are invalid"):
+        encode_payload(contribution)

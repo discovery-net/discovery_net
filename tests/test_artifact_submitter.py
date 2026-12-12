@@ -14,7 +14,10 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 from discovery_net.submission import (
     ArtifactSubmitter,
@@ -397,6 +400,62 @@ def test_rpc_client_rejects_malformed_responses(payload: bytes) -> None:
         pytest.raises(SubmissionError, match="invalid response"),
     ):
         _CometBFTRPCClient(url=RPC_URL).broadcast_transaction(b"transaction")
+
+
+def test_submitter_signs_and_broadcasts_a_lean_contribution() -> None:
+    lean_artifact = Contribution(
+        kind=ContributionKind.THEOREM,
+        title="Formal Lean proof",
+        body="Proves 1 + 1 = 2.",
+        created_at=ARTIFACT.created_at,
+        files=(
+            SourceFile(
+                path="SubmitDemo/Main.lean",
+                content="theorem one_plus_one : 1 + 1 = 2 := rfl\n",
+            ),
+        ),
+        lean=LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="SubmitDemo/Main.lean",
+            declaration="one_plus_one",
+            target=AREA_REF,
+        ),
+    )
+    captured_transaction: bytes | None = None
+
+    def broadcast(
+        _client: _CometBFTRPCClient,
+        transaction: bytes,
+    ) -> _BroadcastResponse:
+        nonlocal captured_transaction
+        captured_transaction = transaction
+        return _response(transaction)
+
+    with (
+        patch.object(
+            _CometBFTRPCClient,
+            "fetch_chain_id",
+            autospec=True,
+            return_value=CHAIN_ID,
+        ),
+        patch.object(_CometBFTRPCClient, "broadcast_transaction", autospec=True) as rpc,
+    ):
+        rpc.side_effect = broadcast
+        receipt = _submitter().submit_contribution(
+            lean_artifact,
+            relations=(OutgoingRelation(kind=RelationKind.PROVES, to_contribution=AREA_REF),),
+        )
+
+    assert receipt.accepted
+    assert captured_transaction is not None
+    transaction = decode_transaction(captured_transaction)
+    assert verify_transaction(transaction)
+    decoded = decode_payload(
+        transaction.envelopes[0].payload_type,
+        transaction.envelopes[0].payload,
+    )
+    assert decoded == lean_artifact
 
 
 def _submitter() -> ArtifactSubmitter:

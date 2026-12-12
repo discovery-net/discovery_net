@@ -26,6 +26,10 @@ jobs:
       - run: go install github.com/cometbft/cometbft/cmd/cometbft@v0.40.0
         env:
           GOBIN: ${{ runner.temp }}
+      - name: Install Lean 4
+        run: |
+          curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy src tests

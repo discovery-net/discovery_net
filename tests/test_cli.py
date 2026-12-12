@@ -1,4 +1,5 @@
 import json
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -19,7 +20,10 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 from discovery_net.node import (
     ArtifactLedgerEntry,
@@ -32,6 +36,7 @@ from discovery_net.submission import (
     OutgoingRelation,
     SubmissionReceipt,
 )
+from discovery_net.verification import LeanVerifier
 from discovery_net.wire import artifact_ref, sign_artifact, sign_transaction
 
 PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
@@ -226,6 +231,8 @@ def test_cli_returns_a_committed_artifact_with_its_provenance(
         "title": "A problem",
         "body": "Body for A problem",
         "created_at": "2026-08-26T16:00:00Z",
+        "files": [],
+        "lean": None,
     }
     assert artifact["chain_id"] == "discovery-net-devnet"
     assert artifact["signer_public_key"] == PRIVATE_KEY.public_key().public_bytes_raw().hex()
@@ -398,6 +405,119 @@ def test_cli_returns_failure_with_a_structured_graphql_error(
     assert output["data"] is None
     errors = cast(list[dict[str, object]], output["errors"])
     assert errors[0]["message"] == "Cannot query field 'unknownField' on type 'Query'."
+
+
+def test_cli_submits_contribution_with_files_and_lean_spec(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    key_path = _write_private_key(tmp_path)
+    helper_file = tmp_path / "helper.lean"
+    main_file = tmp_path / "main.lean"
+    helper_file.write_text("def k : Nat := 2\n", encoding="utf-8")
+    main_file.write_text("import CliDemo.Helper\ntheorem t : k = 2 := rfl\n", encoding="utf-8")
+
+    submitter = MagicMock(spec=ArtifactSubmitter)
+    submitter.submit_contribution.return_value = SubmissionReceipt(
+        artifact_refs=(ArtifactRef("bafy-lean"),),
+        transaction_hash=TRANSACTION_HASH,
+        check_tx_code=0,
+    )
+
+    with patch("discovery_net.entrypoints.cli.ArtifactSubmitter", return_value=submitter):
+        exit_code = main(
+            (
+                "submit",
+                "contribution",
+                "--private-key",
+                str(key_path),
+                "--kind",
+                ContributionKind.THEOREM,
+                "--title",
+                "CLI Lean proof",
+                "--file",
+                f"CliDemo/Main.lean={main_file}",
+                "--file",
+                f"CliDemo/Helper.lean={helper_file}",
+                "--lean-toolchain",
+                "leanprover/lean4:v4.36.0",
+                "--lean-role",
+                "proof",
+                "--lean-entrypoint",
+                "CliDemo/Main.lean",
+                "--lean-declaration",
+                "t",
+                "--lean-dependency",
+                OTHER_REF,
+                "--lean-assumption",
+                PARENT_REF,
+            )
+        )
+
+    assert exit_code == 0
+    assert capsys.readouterr().err == ""
+    contribution = submitter.submit_contribution.call_args.args[0]
+    assert isinstance(contribution, Contribution)
+    assert contribution.body == ""
+    assert tuple(f.path for f in contribution.files) == (
+        "CliDemo/Helper.lean",
+        "CliDemo/Main.lean",
+    )
+    assert contribution.lean == LeanSpec(
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.PROOF,
+        entrypoint="CliDemo/Main.lean",
+        declaration="t",
+        dependencies=(OTHER_REF,),
+        assumptions=(PARENT_REF,),
+    )
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="lean executable is not installed")
+def test_cli_verify_checks_a_committed_lean_proof_against_local_ledger(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with LeanVerifier() as verifier:
+        toolchain = f"leanprover/lean4:v{verifier.local_lean_version()}"
+
+    proof_entry = _ledger_entry(
+        Contribution(
+            kind=ContributionKind.THEOREM,
+            title="CLI verified theorem",
+            body="Proves 2 + 2 = 4.",
+            created_at=datetime(2026, 8, 26, 16, tzinfo=UTC),
+            files=(
+                SourceFile(
+                    path="CliVerify/Main.lean",
+                    content="theorem two_plus_two : 2 + 2 = 4 := rfl\n",
+                ),
+            ),
+            lean=LeanSpec(
+                toolchain=toolchain,
+                role=LeanRole.PROOF,
+                entrypoint="CliVerify/Main.lean",
+                declaration="two_plus_two",
+            ),
+        ),
+        transaction_index=0,
+    )
+    proof_ref = artifact_ref(proof_entry.transaction.envelopes[0])
+    ledger_path = tmp_path / "lean_ledger.sqlite"
+    SQLiteArtifactLedgerStore(path=ledger_path).save(
+        ArtifactLedgerSnapshot(height=1, entries=(proof_entry,))
+    )
+
+    exit_code = main(("verify", "--ledger-path", str(ledger_path), proof_ref))
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.err == ""
+    payload = cast(dict[str, object], json.loads(captured.out))
+    assert payload["artifact_ref"] == proof_ref
+    assert payload["status"] == "verified"
+    assert payload["declaration"] == "two_plus_two"
+    assert payload["axioms"] == []
 
 
 def _write_private_key(directory: Path) -> Path:

@@ -7,7 +7,10 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 
 NOW = datetime(2026, 8, 23, tzinfo=UTC)
@@ -89,4 +92,198 @@ def test_relation_cannot_link_a_contribution_to_itself() -> None:
             to_contribution=ROOT_REF,
             kind=RelationKind.SUPPORTS,
             created_at=NOW,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "/abs/path.lean",
+        "trailing/",
+        "a//b.lean",
+        "./a.lean",
+        "../a.lean",
+        "a/../b.lean",
+        "a\\b.lean",
+        "bad\x00.lean",
+        "bad\n.lean",
+    ],
+)
+def test_source_file_rejects_noncanonical_paths(bad_path: str) -> None:
+    with pytest.raises(ValueError):
+        SourceFile(path=bad_path, content="print('hi')")
+
+
+def test_contribution_supports_sorted_non_lean_source_files() -> None:
+    contribution = Contribution(
+        kind=ContributionKind.REPRODUCTION,
+        title="Python verification script",
+        body="",
+        created_at=NOW,
+        files=(
+            SourceFile(path="scripts/check.py", content="assert 1 + 1 == 2\n"),
+            SourceFile(path="src/lib.rs", content="pub fn add(a: i32, b: i32) -> i32 { a + b }\n"),
+        ),
+    )
+
+    assert len(contribution.files) == 2
+    assert contribution.lean is None
+
+
+def test_contribution_requires_sorted_unique_files() -> None:
+    file_a = SourceFile(path="A.lean", content="")
+    file_b = SourceFile(path="B.lean", content="")
+
+    with pytest.raises(ValueError, match="strictly sorted"):
+        Contribution(
+            kind=ContributionKind.FORMALIZATION,
+            title="Unsorted files",
+            body="",
+            created_at=NOW,
+            files=(file_b, file_a),
+        )
+    with pytest.raises(ValueError, match="duplicate paths"):
+        Contribution(
+            kind=ContributionKind.FORMALIZATION,
+            title="Duplicate files",
+            body="",
+            created_at=NOW,
+            files=(file_a, file_a),
+        )
+
+
+@pytest.mark.parametrize(
+    "reserved_path",
+    [
+        "Init/Evil.lean",
+        "init/Evil.lean",
+        "Lean/Evil.lean",
+        "Lake/Evil.lean",
+        "Std/Evil.lean",
+        "DiscoveryVerify/Evil.lean",
+        "Topic/Bad-Name.lean",
+    ],
+)
+def test_lean_contribution_rejects_reserved_or_invalid_lean_module_paths_on_all_files(
+    reserved_path: str,
+) -> None:
+    files = tuple(
+        sorted(
+            (
+                SourceFile(path="Topic/Main.lean", content="theorem t : True := trivial\n"),
+                SourceFile(path=reserved_path, content="def x := 1\n"),
+            ),
+            key=lambda source_file: source_file.path,
+        )
+    )
+
+    with pytest.raises(ValueError):
+        Contribution(
+            kind=ContributionKind.THEOREM,
+            title="Reserved path attack",
+            body="",
+            created_at=NOW,
+            files=files,
+            lean=LeanSpec(
+                toolchain="leanprover/lean4:v4.36.0",
+                role=LeanRole.PROOF,
+                entrypoint="Topic/Main.lean",
+                declaration="t",
+            ),
+        )
+
+
+def test_lean_contribution_requires_entrypoint_in_files_and_case_unique_lean_paths() -> None:
+    spec = LeanSpec(
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.PROOF,
+        entrypoint="Topic/Main.lean",
+        declaration="t",
+    )
+
+    with pytest.raises(ValueError, match="entrypoint must match"):
+        Contribution(
+            kind=ContributionKind.THEOREM,
+            title="Missing entrypoint",
+            body="",
+            created_at=NOW,
+            files=(SourceFile(path="Topic/Other.lean", content=""),),
+            lean=spec,
+        )
+
+    with pytest.raises(ValueError, match="case-insensitively"):
+        Contribution(
+            kind=ContributionKind.THEOREM,
+            title="Case collision",
+            body="",
+            created_at=NOW,
+            files=(
+                SourceFile(path="Topic/Main.lean", content=""),
+                SourceFile(path="Topic/main.lean", content=""),
+            ),
+            lean=spec,
+        )
+
+
+def test_lean_spec_enforces_role_invariants_and_ref_disjointness() -> None:
+    with pytest.raises(ValueError, match="context LeanSpec must not set declaration"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.CONTEXT,
+            entrypoint="Topic/Defs.lean",
+            declaration="x",
+        )
+    with pytest.raises(ValueError, match="statement LeanSpec requires declaration"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.STATEMENT,
+            entrypoint="Topic/Claim.lean",
+        )
+    with pytest.raises(ValueError, match="statement LeanSpec must not set assumptions"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.STATEMENT,
+            entrypoint="Topic/Claim.lean",
+            declaration="claim",
+            assumptions=(ROOT_REF,),
+        )
+    with pytest.raises(ValueError, match="refutation LeanSpec requires target"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.REFUTATION,
+            entrypoint="Topic/Refute.lean",
+            declaration="refute",
+        )
+    with pytest.raises(ValueError, match="disjoint"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Topic/Proof.lean",
+            declaration="proof",
+            dependencies=(ROOT_REF,),
+            assumptions=(ROOT_REF,),
+        )
+    with pytest.raises(ValueError, match="target must not appear"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Topic/Proof.lean",
+            declaration="proof",
+            target=ROOT_REF,
+            assumptions=(ROOT_REF,),
+        )
+    with pytest.raises(ValueError, match="strictly sorted"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Topic/Proof.lean",
+            declaration="proof",
+            dependencies=(AREA_REF, ROOT_REF),
+        )
+    with pytest.raises(ValueError, match="toolchain"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0 --trust=100",
+            role=LeanRole.CONTEXT,
+            entrypoint="Topic/Defs.lean",
         )

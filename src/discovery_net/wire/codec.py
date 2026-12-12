@@ -16,9 +16,15 @@ from pydantic import (
     field_validator,
 )
 
-from discovery_net.knowledge_graph.enums import ContributionKind, RelationKind
+from discovery_net.knowledge_graph.enums import ContributionKind, LeanRole, RelationKind
 from discovery_net.knowledge_graph.identifiers import ArtifactRef
-from discovery_net.knowledge_graph.models import Artifact, Contribution, ContributionRelation
+from discovery_net.knowledge_graph.models import (
+    Artifact,
+    Contribution,
+    ContributionRelation,
+    LeanSpec,
+    SourceFile,
+)
 from discovery_net.wire.envelope import PayloadType, SignedEnvelope, SignedTransaction
 
 type JSONObject = dict[str, object]
@@ -32,10 +38,41 @@ class _WireModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
+class _SourceFilePayload(_WireModel):
+    content: StrictStr
+    path: StrictStr
+
+
+class _LeanSpecPayload(_WireModel):
+    assumptions: tuple[StrictStr, ...]
+    declaration: StrictStr | None
+    dependencies: tuple[StrictStr, ...]
+    entrypoint: StrictStr
+    role: LeanRole
+    target: StrictStr | None
+    toolchain: StrictStr
+
+    @field_validator("target")
+    @classmethod
+    def validate_target_ref(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_artifact_ref(value)
+        return value
+
+    @field_validator("dependencies", "assumptions")
+    @classmethod
+    def validate_ref_tuple(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for reference in value:
+            parse_artifact_ref(reference)
+        return value
+
+
 class _ContributionPayload(_WireModel):
     body: StrictStr
     created_at: AwareDatetime
+    files: tuple[_SourceFilePayload, ...]
     kind: ContributionKind
+    lean: _LeanSpecPayload | None
     title: StrictStr
 
 
@@ -95,10 +132,28 @@ def encode_payload(artifact: Artifact) -> tuple[PayloadType, bytes]:
 
     try:
         if isinstance(artifact, Contribution):
+            lean_payload = (
+                None
+                if artifact.lean is None
+                else _LeanSpecPayload(
+                    assumptions=artifact.lean.assumptions,
+                    declaration=artifact.lean.declaration,
+                    dependencies=artifact.lean.dependencies,
+                    entrypoint=artifact.lean.entrypoint,
+                    role=artifact.lean.role,
+                    target=artifact.lean.target,
+                    toolchain=artifact.lean.toolchain,
+                )
+            )
             model = _ContributionPayload(
                 body=artifact.body,
                 created_at=artifact.created_at,
+                files=tuple(
+                    _SourceFilePayload(content=source_file.content, path=source_file.path)
+                    for source_file in artifact.files
+                ),
                 kind=artifact.kind,
+                lean=lean_payload,
                 title=artifact.title,
             )
             return PayloadType.CONTRIBUTION, _canonical_json(_contribution_value(model))
@@ -126,11 +181,29 @@ def decode_payload(payload_type: PayloadType, data: bytes) -> Artifact:
     try:
         if payload_type is PayloadType.CONTRIBUTION:
             model = _ContributionPayload.model_validate_json(data)
+            lean_spec = (
+                None
+                if model.lean is None
+                else LeanSpec(
+                    toolchain=model.lean.toolchain,
+                    role=model.lean.role,
+                    entrypoint=model.lean.entrypoint,
+                    declaration=model.lean.declaration,
+                    target=None if model.lean.target is None else ArtifactRef(model.lean.target),
+                    dependencies=tuple(ArtifactRef(ref) for ref in model.lean.dependencies),
+                    assumptions=tuple(ArtifactRef(ref) for ref in model.lean.assumptions),
+                )
+            )
             artifact: Artifact = Contribution(
                 kind=model.kind,
                 title=model.title,
                 body=model.body,
                 created_at=model.created_at,
+                files=tuple(
+                    SourceFile(path=source_file.path, content=source_file.content)
+                    for source_file in model.files
+                ),
+                lean=lean_spec,
             )
         elif payload_type is PayloadType.CONTRIBUTION_RELATION:
             relation = _RelationPayload.model_validate_json(data)
@@ -249,11 +322,28 @@ def _parse_artifact_ref(value: str) -> ArtifactRef:
     return ArtifactRef(value)
 
 
+def _lean_spec_value(model: _LeanSpecPayload) -> JSONObject:
+    return {
+        "assumptions": list(model.assumptions),
+        "declaration": model.declaration,
+        "dependencies": list(model.dependencies),
+        "entrypoint": model.entrypoint,
+        "role": model.role.value,
+        "target": model.target,
+        "toolchain": model.toolchain,
+    }
+
+
 def _contribution_value(model: _ContributionPayload) -> JSONObject:
     return {
         "body": model.body,
         "created_at": _encode_datetime(model.created_at),
+        "files": [
+            {"content": source_file.content, "path": source_file.path}
+            for source_file in model.files
+        ],
         "kind": model.kind.value,
+        "lean": None if model.lean is None else _lean_spec_value(model.lean),
         "title": model.title,
     }
 
