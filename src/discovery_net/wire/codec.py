@@ -70,9 +70,9 @@ class _LeanSpecPayload(_WireModel):
 class _ContributionPayload(_WireModel):
     body: StrictStr
     created_at: AwareDatetime
-    files: tuple[_SourceFilePayload, ...]
+    files: tuple[_SourceFilePayload, ...] = ()
     kind: ContributionKind
-    lean: _LeanSpecPayload | None
+    lean: _LeanSpecPayload | None = None
     title: StrictStr
 
 
@@ -335,17 +335,20 @@ def _lean_spec_value(model: _LeanSpecPayload) -> JSONObject:
 
 
 def _contribution_value(model: _ContributionPayload) -> JSONObject:
-    return {
+    value: JSONObject = {
         "body": model.body,
         "created_at": _encode_datetime(model.created_at),
-        "files": [
-            {"content": source_file.content, "path": source_file.path}
-            for source_file in model.files
-        ],
         "kind": model.kind.value,
-        "lean": None if model.lean is None else _lean_spec_value(model.lean),
         "title": model.title,
     }
+    if model.files:
+        value["files"] = [
+            {"content": source_file.content, "path": source_file.path}
+            for source_file in model.files
+        ]
+    if model.lean is not None:
+        value["lean"] = _lean_spec_value(model.lean)
+    return value
 
 
 def _relation_value(model: _RelationPayload) -> JSONObject:

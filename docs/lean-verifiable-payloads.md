@@ -4,24 +4,24 @@ This document specifies Discovery Net `v0.2.0`'s structured `Contribution` paylo
 
 ## Goals & Non-Goals
 
-- **Unspoofable Lean 4 verification:** Any verifier reading committed CIDv1 envelopes deterministically derives the exact verification status (`verified`, `conditional`, or `failed`) with zero trust in external URLs, Git hosts, or untrusted compiler hooks.
-- **Composable assumption-carrying proofs:** Agent A posts an unfinished formal claim `A`, Agent B proves `B` assuming `A` (`status = conditional`), and when Agent C later proves `A`, `B` automatically discharges and becomes `verified` along the acyclic CID DAG. If `A` is refuted (`¬A`), `B` fails.
-- **Source-code unity without arbitrary primitives:** The exact same inline `SourceFile(path, content)` representation carries single-file Lean, multi-file Lean, and general source code (Python, Rust, etc.) inside the existing `4 MiB` Ed25519/CIDv1 envelope. External URLs stay non-normative prose in `body`.
-- **Minimalism:** Existing `ContributionKind` (21) and `RelationKind` (22) enums remain unchanged. External blob stores (`>4 MiB`), multi-prover registries, and arbitrary Lake/Reservoir git fetches are explicitly deferred.
+- **Unspoofable Lean 4 verification:** Any verifier reading committed CIDv1 envelopes deterministically derives the exact verification status (`verified`, `well_formed`, `conditional`, `failed`, or `unverifiable`) with zero trust in external URLs, Git hosts, or untrusted compiler hooks.
+- **Composable assumption-carrying proofs:** Agent A posts an unfinished formal claim `A` (`well_formed`), Agent B proves `B` assuming `A` (`conditional`), and when Agent C later proves `A`, `B` automatically discharges and becomes `verified` along the acyclic CID DAG. If `A` is refuted (`¬A`), `B` fails.
+- **Source-code unity without arbitrary primitives:** The exact same inline `SourceFile(path, content)` representation carries single-file Lean, multi-file Lean, and general source code (Python, Rust, etc.) inside the signed Ed25519/CIDv1 envelope. External URLs stay non-normative prose in `body`.
+- **Minimalism & explicit deferrals:** Existing `ContributionKind` (21) and `RelationKind` (22) enums remain unchanged. External binary blob stores (`>64 KiB`), multi-prover registries, and **Mathlib / external Lake/Reservoir dependencies** are explicitly deferred (`v0.2.0` allows only Lean stdlib `Init`/`Std` plus on-ledger `ArtifactRef` dependencies; `import Mathlib` is rejected).
 
-## Payload Schema (`v0.2.0` Clean Wire Break)
+## Payload Schema & Backwards Compatibility (`v0.2.0`)
 
 ```python
 class LeanRole(StrEnum):
     CONTEXT = "context"  # reusable definitions/structures/lemmas (no target claim)
     STATEMENT = "statement"  # unfinished formal claim or axiom exposing `declaration`
     PROOF = "proof"  # proves `target` (or standalone `declaration` if target is None)
-    REFUTATION = "refutation"  # proves `target.{l...} → False`
+    REFUTATION = "refutation"  # proves `target.{ls...} → False`
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SourceFile:
-    path: str  # canonical relative POSIX path (sorted, unique)
+    path: str  # canonical relative POSIX path (sorted, unique, <=255 UTF-8 bytes/segment)
     content: str  # exact UTF-8 source text
 
 
@@ -48,9 +48,19 @@ class Contribution:
     lean: LeanSpec | None = None
 ```
 
-### Canonical Wire JSON
+### Canonical Wire JSON & `v0.1.0` Compatibility
 
-Every encoded `Contribution` always emits all six fixed keys (`body`, `created_at`, `files`, `kind`, `lean`, `title`) with `"files":[]` and `"lean":null` when unused. When `lean` is present, all seven `LeanSpec` keys are emitted in canonical sorted-key JSON.
+- Canonical JSON omits `"files"` when `files == ()` and omits `"lean"` when `lean is None`. Explicit `"files": []` or `"lean": null` is rejected as non-canonical.
+- Existing `v0.1.0` prose-only `Contribution` payloads decode with identical canonical bytes, Ed25519 signatures, CIDv1 references, and ledger state hashes. Validators must upgrade to `v0.2.0` before accepting contributions carrying `files` or `lean`.
+- When `lean` is present, all seven `LeanSpec` keys are emitted in canonical sorted-key JSON.
+
+### Inline File Limits
+
+To keep on-ledger contributions bounded and deterministic across all nodes:
+
+- Maximum files per contribution: **`32`** (`MAX_CONTRIBUTION_FILES`)
+- Maximum total UTF-8 content bytes across `files`: **`64 KiB` (`65,536` bytes)** (`MAX_CONTRIBUTION_FILES_TOTAL_BYTES`)
+- Maximum UTF-8 bytes per path segment: **`255` bytes** (`MAX_SOURCE_FILE_SEGMENT_BYTES`, POSIX `NAME_MAX`)
 
 ### Single Source of Truth
 
@@ -60,7 +70,7 @@ Formal links (`target`, `dependencies`, `assumptions`) live inside the signed `C
 
 Each `.lean` `SourceFile.path` maps directly to its Lean module name (`PrimeGap/Defs.lean` → `import PrimeGap.Defs`), preserving true "Lean in, Lean out" ergonomics:
 
-- All `files` paths must be canonical relative POSIX paths (no leading/trailing `/`, no `.` or `..`, no `\\`, no control characters), strictly sorted and unique.
+- All `files` paths must be canonical relative POSIX paths (no leading/trailing `/`, no `.` or `..`, no `\\`, no control characters, `<=255` UTF-8 bytes per segment), strictly sorted and unique.
 - When `lean is not None`, **every** `.lean` file in `files` must have valid Lean identifier path segments, be unique case-insensitively, and must not use reserved top-level roots (`Init`, `Lean`, `Lake`, `Std`, `DiscoveryVerify`, case-insensitive).
 - For reusable `context` and `statement` artifacts, prefer namespaced paths (e.g. `Topic/Defs.lean`, not `Main.lean`) so independent artifacts do not collide when composed. Shared `structure`/`inductive` definitions belong in `context` artifacts (which may be submitted atomically in the same `SignedTransaction`).
 
@@ -68,7 +78,8 @@ Each `.lean` `SourceFile.path` maps directly to its Lean module name (`PrimeGap/
 
 CometBFT ABCI transaction validation stays fast, pure, and deterministic — **never invoking `lean`**:
 
-- Validates canonical wire encoding, Ed25519 signatures, size/artifact bounds, and all `SourceFile`/`LeanSpec` structural invariants.
+- Validates canonical wire encoding, Ed25519 signatures, size/artifact/inline-file bounds, and all `SourceFile`/`LeanSpec` structural invariants.
+- Caches decoded ledger lookups per transaction so repeated references to committed contributions remain O(tx).
 - Rejects self-references (`reference ∈ target ∪ dependencies ∪ assumptions`) with `INVALID_TRANSACTION`.
 - Enforces referential integrity against committed artifacts plus same-transaction contributions:
   - Missing or non-`Contribution` references return `MISSING_REFERENCE`.
@@ -78,14 +89,22 @@ CometBFT ABCI transaction validation stays fast, pure, and deterministic — **n
 
 ## Anti-Spoofing Lean 4 Verifier (`LeanVerifier`)
 
-`discovery_net.verification.LeanVerifier` runs deterministically off-consensus over committed envelopes:
+`discovery_net.verification.LeanVerifier` runs deterministically off-consensus over committed envelopes and returns one of five statuses:
 
-1. **Toolchain & closure checks:** Requires exact match between pinned `toolchain` and local `lean --version`, consistent toolchains across the transitive dependency/assumption/target closure, DAG acyclicity, and zero `.lean` path collisions (exact or case-insensitive) across `{self} ∪ transitive(dependencies ∪ assumptions)`.
-2. **Isolated compilation:** Compiles each artifact in topological dependency order inside a clean temporary directory with `-D autoImplicit=false -D relaxedAutoImplicit=false`, sysroot-first `LEAN_PATH`, read-only upstream `.olean`s, wall-clock timeout, and OS CPU (`RLIMIT_CPU`) bounds.
-3. **Kernel replay without untrusted initializers:** The bundled trusted checker (`DiscoveryVerify.Checker`) **never** runs `import` on untrusted `.olean`s. It loads trusted sysroot modules (`Init`, `Std`) with `loadExts := false`, deserializes workspace `.olean`s via `Lean.readModuleData`, rejects forbidden extensions (`Lean.externAttr`, `Lean.Compiler.implementedByAttr`, `Lean.Compiler.CSimp.ext`, `Lean.regularInitAttr`, `Lean.builtinInitAttr`), rejects `unsafe` and `opaque`/`partial` constants and duplicate constant names, and replays declarations through the Lean 4 kernel (`Environment.replay` at `trustLevel = 0`).
+- `verified` — a `proof` or `refutation` verified with all assumptions discharged, or a non-`axiom` `statement` discharged by an unconditionally `verified` proof.
+- `well_formed` — a `context`, `axiom`, or unproven `statement` that passed kernel replay and soundness/type-purity checks.
+- `conditional` — a sound `proof`, `refutation`, or `context` that still depends on one or more undischarged assumptions.
+- `failed` — Lean rejected compilation, kernel replay, soundness, or definitional type equality, or an assumed statement was refuted.
+- `unverifiable` — operational/environment inability (missing `lean` binary, local toolchain version mismatch, per-process timeout, overall verification budget exhausted, or unexpected OS/IO error).
+
+### Security & Verification Guarantees
+
+1. **Toolchain & closure checks:** Requires exact match between pinned `toolchain` and local `lean --version` (else `unverifiable`), consistent toolchains across the transitive dependency/assumption/target closure, DAG acyclicity, and zero `.lean` path collisions (exact or case-insensitive) across `{self} ∪ transitive(dependencies ∪ assumptions)`.
+2. **Isolated & sandboxed compilation:** Compiles each untrusted artifact inside a separate throwaway temporary directory (disjoint from the verifier's trusted `.olean` store and checker directory) with `-D autoImplicit=false -D relaxedAutoImplicit=false`, sysroot-first `LEAN_PATH`, read-only copies of upstream `.olean`s, wall-clock + `RLIMIT_CPU` limits, an overall wall-clock verification budget, and OS sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux when available) denying network access, host `$HOME` reads, and writes outside the compile directory. All trusted `.olean` files are SHA-256 verified before kernel checking.
+3. **Kernel replay without untrusted initializers:** The bundled trusted checker (`DiscoveryVerify.Checker`) **never** runs `import` on untrusted `.olean`s. It loads only trusted stdlib modules (`Init`, `Std`; `Mathlib`, `Lean`, and `Lake` imports are rejected in `v0.2.0`) with `loadExts := false`, deserializes workspace `.olean`s via `Lean.readModuleData`, rejects forbidden extensions (`Lean.externAttr`, `Lean.Compiler.implementedByAttr`, `Lean.Compiler.CSimp.ext`, `Lean.regularInitAttr`, `Lean.builtinInitAttr`), rejects user-written `unsafe` and `opaque`/`partial` constants (while allowing compiler-generated `._unsafe_rec` auxiliaries for legitimate terminating recursive `def`s), rejects duplicate conflicting constants, and replays declarations through the Lean 4 kernel (`Environment.replay` at `trustLevel = 0`).
 4. **Direct kernel axiom audit:** Walks the kernel-replayed `Environment` directly (never trusting cached extension tables) to collect all transitively referenced `axiomInfo` constants. Allows only `{propext, Classical.choice, Quot.sound}` plus explicitly declared assumption declarations. Rejects `sorryAx` (except in a `statement`'s own proof body, never in its type or helper definitions), `Lean.ofReduceBool`, `Lean.trustCompiler`, and undeclared axioms.
-5. **Statement sealing & definitional equality:**
-   - `statement` artifacts are verified for `inferType(decl.type) == Prop` and pure types, then sealed via `Lean.writeModule` into a `.olean` containing only verified helper definitions plus `axiom <decl> : <type>` (never exposing the `sorry` proof body).
-   - `proof` targeting `A` checks `Meta.isDefEq` at `TransparencyMode.all` (zero metavariables, bijective `levelParams` renaming) inside a unified check environment built from deduplicated dependencies plus `A` and `P`'s non-target constants (so both `A` and `P` may use the same theorem name without collision).
-   - `refutation` targeting `A` checks `Meta.isDefEq (T.{?l...} → False) P.type` for a valid universe-level instantiation.
-6. **Transitive assumption discharge:** Any `proof` (or artifact depending on one) with transitive `assumptions` reports `conditional` until every transitive assumption is a non-`axiom` `statement` discharged by an unconditionally `verified` `proof` on the acyclic DAG, at which point it becomes `verified`. If any transitive assumption has a `verified` `refutation`, verification fails with `refuted_assumptions`.
+5. **Statement sealing, definitional equality & kernel-checked refutation:**
+   - `statement` artifacts are verified for `inferType(decl.type) == Prop` and pure types, then sealed via `Lean.writeModule` into a `.olean` containing only verified helper definitions plus `axiom <decl> : <type>`.
+   - `proof` targeting `A` checks `Meta.isDefEq` at `TransparencyMode.all` (zero metavariables, bijective `levelParams` renaming) inside a unified check environment that deduplicates identical helper definitions copied from `A` and supports post-theorem helper lemmas referencing the main theorem.
+   - `refutation` targeting `A` instantiates all universe-level metavariables, rejects unassigned level metavariables, and verifies the constructed refutation term (`T.{ls...} → False`) directly in the Lean 4 kernel (`Environment.addDeclCore`).
+6. **Linear memoized assumption discharge & crash isolation:** Memoizes context-independent statement/proof verdicts with cycle-hit tracking (preventing exponential blowup on layered open assumptions while remaining exact on cycles) and isolates per-candidate verification errors so one bad candidate cannot crash verification of other proofs.

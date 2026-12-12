@@ -4,23 +4,24 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [0.2.0] - 2026-12-12
 
-### Breaking Changes
+### Compatibility Notes
 
-- **Canonical `Contribution` wire format (`v0.2.0`):** Every encoded `Contribution` payload now always includes fixed canonical JSON keys `body`, `created_at`, `files`, `kind`, `lean`, and `title` (with `"files":[]` and `"lean":null` when unused). Existing `v0.1.0` `Contribution` canonical bytes, Ed25519 signatures, and CIDv1 references are not wire-compatible with `v0.2.0`.
-- **CLI JSON artifact output:** `discovery-net query` outputs now include `files` and `lean` on every `Contribution` object.
+- **Backwards-compatible `Contribution` wire format for `v0.1.0` prose payloads:** `files` is omitted from canonical JSON when empty (`files == ()`), and `lean` is omitted when absent (`lean is None`). Explicit `"files": []` or `"lean": null` is rejected as non-canonical. All existing `v0.1.0` prose-only `Contribution` payloads keep identical canonical bytes, Ed25519 signatures, CIDv1 references, and ledger state hashes. Validators must still upgrade to `v0.2.0` before accepting contributions that include `files` or `lean`.
+- **CLI JSON artifact output:** `discovery-net query` outputs now include `files` and `lean` fields on every `Contribution` object.
 
 ### Added
 
-- **Immutable inline source files (`SourceFile`):** `Contribution.files` carries canonical, sorted, unique relative POSIX UTF-8 source files (`SourceFile(path, content)`), unifying Lean 4 modules (single- and multi-file) and general source code (Python, Rust, etc.) inside the signed CIDv1 envelope with zero Git, GitHub, or HTTP URL primitives.
+- **Immutable inline source files (`SourceFile`):** `Contribution.files` carries canonical, sorted, unique relative POSIX UTF-8 source files (`SourceFile(path, content)`), unifying Lean 4 modules (single- and multi-file) and general source code (Python, Rust, etc.) inside the signed CIDv1 envelope with zero Git, GitHub, or HTTP URL primitives. Enforces deterministic protocol caps: max `32` files, max `64 KiB` (`65,536` UTF-8 bytes) total inline content, and max `255` UTF-8 bytes per path segment.
 - **First-class Lean 4 verification contract (`LeanSpec`, `LeanRole`):** `Contribution.lean` binds `toolchain`, `role` (`context | statement | proof | refutation`), `entrypoint`, `declaration`, `target`, `dependencies`, and `assumptions` directly inside the author's Ed25519 signature.
-- **Deterministic consensus validation (`TransactionValidator`):** Enforces canonical source paths, reserved Lean root-module guards (`Init`, `Lean`, `Lake`, `Std`, `DiscoveryVerify`) across all `.lean` files, `LeanSpec` role invariants, referential integrity (`dependencies` → `{context, proof}`, `target`/`assumptions` → `{statement}`), and same-transaction DAG acyclicity without running `lean` on consensus.
+- **Deterministic consensus validation (`TransactionValidator`):** Enforces canonical source paths, inline file caps, reserved Lean root-module guards (`Init`, `Lean`, `Lake`, `Std`, `DiscoveryVerify`) across all `.lean` files, `LeanSpec` role invariants, referential integrity (`dependencies` → `{context, proof}`, `target`/`assumptions` → `{statement}`), same-transaction DAG acyclicity, and per-transaction O(tx) lookup caching without running `lean` on consensus.
 - **Anti-spoofing Lean 4 verifier (`discovery_net.verification.LeanVerifier`):**
-  - Isolated per-artifact compilation (`-D autoImplicit=false`, read-only upstream `.olean`s, sysroot-first `LEAN_PATH`, wall-clock + OS CPU bounds).
+  - Isolated per-artifact compilation in a separate throwaway directory with OS sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux when available), SHA-256 verification of trusted `.olean` artifacts, `-D autoImplicit=false`, read-only upstream `.olean`s, sysroot-first `LEAN_PATH`, per-process wall-clock + `RLIMIT_CPU` limits, and an overall verification wall-clock budget.
   - Trusted kernel checker using `Lean.readModuleData` + `Environment.replay` (`trustLevel = 0`, `loadExts = false`) so untrusted `@[init]`/`initialize` hooks cannot execute.
-  - Direct kernel axiom collection banning `sorryAx` (outside a `statement`'s own proof body), `Lean.ofReduceBool`, `Lean.trustCompiler`, `unsafe`, `opaque`/`partial`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, and undeclared custom axioms.
-  - Kernel definitional equality (`Meta.isDefEq` at `TransparencyMode.all`) with bijective universe-level parameter checking for proofs and valid instantiation negation (`T.{l...} → False`) for refutations.
-  - Composable assumption-carrying proofs (`A ⊢ B` → `conditional`, then `⊢ A` automatically discharges and unlocks `B` → `verified` along the acyclic CID DAG; verified refutation `⊢ ¬A` fails `B`).
-- **CLI support:** Added `--file`, `--lean-*` flags on `discovery-net submit contribution`, and a new `discovery-net verify --ledger-path <sqlite> <artifact_ref>` command.
+  - Direct kernel axiom collection banning `sorryAx` (outside a `statement`'s own proof body), `Lean.ofReduceBool`, `Lean.trustCompiler`, `unsafe`, `opaque`/`partial`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, and undeclared custom axioms — while supporting legitimate terminating recursive `def`s.
+  - Kernel definitional equality (`Meta.isDefEq` at `TransparencyMode.all`) with bijective universe-level parameter checking for proofs and kernel-checked instantiation negation (`T.{ls...} → False`) for refutations, plus support for copying a statement's identical local helper definitions and post-theorem helper lemmas.
+  - Explicit verification statuses: `verified`, `well_formed` (for verified contexts and unproven statements), `conditional`, `failed`, and `unverifiable` (for operational/environment inability such as missing `lean`, toolchain mismatch, or timeout).
+  - Composable assumption-carrying proofs (`A ⊢ B` → `conditional`, then `⊢ A` automatically discharges and unlocks `B` → `verified` along the acyclic CID DAG in linear memoized time; verified refutation `⊢ ¬A` fails `B`), with per-candidate crash isolation.
+- **CLI support:** Added `--file` (preserving raw UTF-8/CRLF), `--lean-*` flags on `discovery-net submit contribution`, and a new `discovery-net verify --ledger-path <sqlite> <artifact_ref>` command.
 - **Documentation:** Added `docs/lean-verifiable-payloads.md`.
 
 ## [0.1.0] - 2026-12-12

@@ -27,6 +27,14 @@ private def isTrustedSysrootModule (modName : Name) : Bool :=
 private def parseName (s : String) : Name :=
   s.toName
 
+private def isAllowedPartialHelper (c : ConstantInfo) : Bool :=
+  match c with
+  | .defnInfo v =>
+    match v.name with
+    | .str _ "_unsafe_rec" => v.safety == .partial
+    | _ => false
+  | _ => false
+
 private structure OleanEntry where
   moduleName : Name
   path : String
@@ -45,13 +53,17 @@ private def parseNameArray (j : Json) (field : String) : Except String (Array Na
   let arr ← j.getObjValAs? (Array String) field
   return arr.map parseName
 
-private def failJson (reason : String) : IO Unit := do
-  let out := Json.mkObj [("ok", Json.bool false), ("reason", Json.str reason)]
-  IO.println out.compress
+private def emitJson (responsePath? : Option String) (payload : Json) : IO Unit := do
+  let text := payload.compress ++ "\n"
+  match responsePath? with
+  | some path => IO.FS.writeFile path text
+  | none => IO.print text
 
-private def okJson (fields : List (String × Json)) : IO Unit := do
-  let out := Json.mkObj (("ok", Json.bool true) :: fields)
-  IO.println out.compress
+private def failJson (responsePath? : Option String) (reason : String) : IO Unit := do
+  emitJson responsePath? <| Json.mkObj [("ok", Json.bool false), ("reason", Json.str reason)]
+
+private def okJson (responsePath? : Option String) (fields : List (String × Json)) : IO Unit := do
+  emitJson responsePath? <| Json.mkObj (("ok", Json.bool true) :: fields)
 
 private def checkForbiddenExtensions (md : ModuleData) (modName : Name) : Except String Unit := do
   for (extName, entries) in md.entries do
@@ -99,9 +111,16 @@ private def replayOleanIntoEnv
   for c in md.constants do
     if skipDecl? == some c.name then
       skipped? := some c
+    else if c.isUnsafe then
+      return .error s!"constant '{c.name}' in '{entry.moduleName}' is unsafe"
+    else if c.isPartial then
+      if isAllowedPartialHelper c then
+        -- Terminating recursive definitions emit a compiler-only `._unsafe_rec` auxiliary
+        -- skipped by `Environment.replay`. Skip it so no proof or def can reference it.
+        pure ()
+      else
+        return .error s!"constant '{c.name}' in '{entry.moduleName}' is partial"
     else
-      if c.isUnsafe then
-        return .error s!"constant '{c.name}' in '{entry.moduleName}' is unsafe"
       if enforceUserRules then
         match c with
         | .opaqueInfo _ =>
@@ -203,6 +222,59 @@ private partial def permutations {α : Type} : List α → List (List α)
         (permutations rest).map (y :: ·) ++ pick (y :: pref) ys
     pick [] xs
 
+private partial def replaceLevelMVarsWithZero : Level → Level
+  | .zero => .zero
+  | .succ l => .succ (replaceLevelMVarsWithZero l)
+  | .max l1 l2 => .max (replaceLevelMVarsWithZero l1) (replaceLevelMVarsWithZero l2)
+  | .imax l1 l2 => .imax (replaceLevelMVarsWithZero l1) (replaceLevelMVarsWithZero l2)
+  | .param n => .param n
+  | .mvar _ => .zero
+
+private def kernelVerifyProves
+    (envCheck : Environment)
+    (targetLevelParams : List Name)
+    (targetType : Expr)
+    (renamedProofType : Expr) : Bool :=
+  let checkType := Expr.forallE `p renamedProofType targetType .default
+  let checkVal := Expr.lam `p renamedProofType (Expr.bvar 0) .default
+  let checkDecl := Declaration.thmDecl {
+    name := `_DiscoveryVerify_ProvesKernelCheck
+    levelParams := targetLevelParams
+    type := checkType
+    value := checkVal
+  }
+  match envCheck.addDeclCore 0 0 checkDecl none with
+  | .ok _ => true
+  | .error _ => false
+
+private def kernelVerifyRefutes
+    (envCheck : Environment)
+    (proofLevelParams : List Name)
+    (proofType : Expr)
+    (concreteTarget : Expr) : Bool :=
+  if concreteTarget.hasMVar || concreteTarget.hasLevelMVar then
+    false
+  else if proofType.hasMVar || proofType.hasLevelMVar then
+    false
+  else
+    let checkType :=
+      Expr.forallE `p proofType
+        (Expr.forallE `h concreteTarget (mkConst ``False) .default)
+        .default
+    let checkVal :=
+      Expr.lam `p proofType
+        (Expr.lam `h concreteTarget (mkApp (Expr.bvar 1) (Expr.bvar 0)) .default)
+        .default
+    let checkDecl := Declaration.thmDecl {
+      name := `_DiscoveryVerify_RefuteKernelCheck
+      levelParams := proofLevelParams
+      type := checkType
+      value := checkVal
+    }
+    match envCheck.addDeclCore 0 0 checkDecl none with
+    | .ok _ => true
+    | .error _ => false
+
 private def checkProvesDefEq
     (envCheck : Environment)
     (targetInfo : ConstantInfo)
@@ -225,7 +297,8 @@ private def checkProvesDefEq
         let levels := perm.map Level.param
         let renamedProofType := proofInfo.type.instantiateLevelParams proofInfo.levelParams levels
         if ← Meta.isDefEq targetInfo.type renamedProofType then
-          return true
+          if kernelVerifyProves envCheck targetInfo.levelParams targetInfo.type renamedProofType then
+            return true
       return false
 
 private def checkRefutesDefEq
@@ -236,12 +309,83 @@ private def checkRefutesDefEq
     return .error "target statement type contains metavariables"
   if proofInfo.type.hasMVar || proofInfo.type.hasLevelMVar then
     return .error "refutation type contains metavariables"
-  runMetaCheck envCheck do
+  let metaRes ← runMetaCheck envCheck do
     Meta.withTransparency .all do
       let lmvars ← targetInfo.levelParams.mapM (fun _ => Meta.mkFreshLevelMVar)
       let instTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams lmvars
       let negTarget := Expr.forallE `_ instTarget (mkConst ``False) .default
-      Meta.isDefEq negTarget proofInfo.type
+      let ok ← Meta.isDefEq negTarget proofInfo.type
+      if !ok then
+        return none
+      let resolvedLevels ← lmvars.mapM (fun lvl => do
+        let instantiated ← instantiateLevelMVars lvl
+        return replaceLevelMVarsWithZero instantiated)
+      return some resolvedLevels
+  match metaRes with
+  | .error err => return .error err
+  | .ok none => return .ok false
+  | .ok (some concreteLevels) =>
+    let concreteTarget :=
+      targetInfo.type.instantiateLevelParams targetInfo.levelParams concreteLevels
+    return .ok (kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type concreteTarget)
+
+private def constantRefs (ci : ConstantInfo) : List Name :=
+  match ci with
+  | .axiomInfo v => v.type.getUsedConstants.toList
+  | .thmInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
+  | .defnInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
+  | .opaqueInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
+  | .inductInfo v => v.type.getUsedConstants.toList ++ v.all ++ v.ctors
+  | .ctorInfo v => v.type.getUsedConstants.toList ++ [v.induct]
+  | .recInfo v => v.type.getUsedConstants.toList ++ v.all
+  | .quotInfo v => v.type.getUsedConstants.toList
+
+private partial def collectLocalNeededAux
+    (localMap : Std.HashMap Name ConstantInfo)
+    (worklist : List Name)
+    (visited : Std.HashSet Name)
+    (acc : Std.HashMap Name ConstantInfo) :
+    Std.HashMap Name ConstantInfo :=
+  match worklist with
+  | [] => acc
+  | n :: rest =>
+    if visited.contains n then
+      collectLocalNeededAux localMap rest visited acc
+    else
+      let visited' := visited.insert n
+      match localMap[n]? with
+      | none => collectLocalNeededAux localMap rest visited' acc
+      | some ci =>
+        let acc' := acc.insert n ci
+        let extra :=
+          match ci with
+          | .inductInfo v =>
+            -- Include the full mutual inductive family + constructors + recursors if present
+            let recName := mkRecName v.name
+            v.all ++ v.ctors ++ [recName]
+          | .ctorInfo v => [v.induct]
+          | .recInfo v => v.all
+          | _ => []
+        collectLocalNeededAux localMap (constantRefs ci ++ extra ++ rest) visited' acc'
+
+private def collectSelfLocalConstants (oleans : Array OleanEntry) :
+    IO (Std.HashMap Name ConstantInfo) := do
+  let mut localMap : Std.HashMap Name ConstantInfo := {}
+  for entry in oleans do
+    let (md, _) ← readModuleData entry.path
+    for c in md.constants do
+      if !c.isUnsafe && !c.isPartial then
+        localMap := localMap.insert c.name c
+  return localMap
+
+private def constantsCompatible (a : ConstantInfo) (b : ConstantInfo) : Bool :=
+  if a == b then
+    true
+  else
+    match a, b with
+    | .thmInfo va, .thmInfo vb =>
+      va.name == vb.name && va.levelParams == vb.levelParams && va.type == vb.type && va.all == vb.all
+    | _, _ => false
 
 private def replaySequence
     (baseEnv : Environment)
@@ -261,21 +405,22 @@ private def replaySequence
       allAdded := allAdded ++ added
   return .ok (env, allowed, allAdded)
 
-private def handleVerifyContext (req : Json) : IO Unit := do
-  let .ok sysroot := req.getObjValAs? String "sysroot" | failJson "missing sysroot"
-  let .ok depOleans := parseOleanEntries req "dep_oleans" | failJson "invalid dep_oleans"
-  let .ok selfOleans := parseOleanEntries req "self_oleans" | failJson "invalid self_oleans"
-  let .ok allowedAssumptions := parseNameArray req "allowed_assumptions" | failJson "invalid allowed_assumptions"
+private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit := do
+  let .ok sysroot := req.getObjValAs? String "sysroot" | failJson resp? "missing sysroot"
+  let .ok depOleans := parseOleanEntries req "dep_oleans" | failJson resp? "invalid dep_oleans"
+  let .ok selfOleans := parseOleanEntries req "self_oleans" | failJson resp? "invalid self_oleans"
+  let .ok allowedAssumptions := parseNameArray req "allowed_assumptions"
+    | failJson resp? "invalid allowed_assumptions"
 
   initSearchPath (System.FilePath.mk sysroot)
   let sysrootImports ← collectSysrootImports (depOleans ++ selfOleans)
   let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
 
   match ← replaySequence baseEnv depOleans {} false with
-  | .error err => failJson err
+  | .error err => failJson resp? err
   | .ok (depEnv, allowedMods, _) =>
     match ← replaySequence depEnv selfOleans allowedMods true with
-    | .error err => failJson err
+    | .error err => failJson resp? err
     | .ok (finalEnv, _, added) =>
       let mut allowedAx := standardAxioms
       for ax in allowedAssumptions do
@@ -284,31 +429,32 @@ private def handleVerifyContext (req : Json) : IO Unit := do
       for c in added do
         match c with
         | .axiomInfo _ =>
-          failJson s!"context artifact must not declare axiom '{c.name}'"
+          failJson resp? s!"context artifact must not declare axiom '{c.name}'"
           return
         | _ => pure ()
         match collectKernelAxioms finalEnv [c.name] with
         | .error err =>
-          failJson err
+          failJson resp? err
           return
         | .ok axs =>
           if let .error err := checkAxiomsAllowed axs allowedAx s!"context declaration '{c.name}'" then
-            failJson err
+            failJson resp? err
             return
           for ax in axs do
             usedAx := usedAx.insert ax
       let sortedAx := usedAx.toArray.qsort (fun a b => a.toString < b.toString)
-      okJson [("axioms", Json.arr (sortedAx.map (fun n => Json.str n.toString)))]
+      okJson resp? [("axioms", Json.arr (sortedAx.map (fun n => Json.str n.toString)))]
 
-private def handleVerifyAndSealStatement (req : Json) : IO Unit := do
-  let .ok sysroot := req.getObjValAs? String "sysroot" | failJson "missing sysroot"
-  let .ok depOleans := parseOleanEntries req "dep_oleans" | failJson "invalid dep_oleans"
-  let .ok helperOleans := parseOleanEntries req "helper_oleans" | failJson "invalid helper_oleans"
-  let .ok entryJson := req.getObjVal? "entrypoint_olean" | failJson "missing entrypoint_olean"
-  let .ok entrypointOlean := parseOleanEntry entryJson | failJson "invalid entrypoint_olean"
-  let .ok declStr := req.getObjValAs? String "declaration" | failJson "missing declaration"
-  let .ok sealedOutPath := req.getObjValAs? String "sealed_out_path" | failJson "missing sealed_out_path"
-  let .ok allowedAssumptions := parseNameArray req "allowed_assumptions" | failJson "invalid allowed_assumptions"
+private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : IO Unit := do
+  let .ok sysroot := req.getObjValAs? String "sysroot" | failJson resp? "missing sysroot"
+  let .ok depOleans := parseOleanEntries req "dep_oleans" | failJson resp? "invalid dep_oleans"
+  let .ok helperOleans := parseOleanEntries req "helper_oleans" | failJson resp? "invalid helper_oleans"
+  let .ok entryJson := req.getObjVal? "entrypoint_olean" | failJson resp? "missing entrypoint_olean"
+  let .ok entrypointOlean := parseOleanEntry entryJson | failJson resp? "invalid entrypoint_olean"
+  let .ok declStr := req.getObjValAs? String "declaration" | failJson resp? "missing declaration"
+  let .ok sealedOutPath := req.getObjValAs? String "sealed_out_path" | failJson resp? "missing sealed_out_path"
+  let .ok allowedAssumptions := parseNameArray req "allowed_assumptions"
+    | failJson resp? "invalid allowed_assumptions"
   let declName := parseName declStr
 
   initSearchPath (System.FilePath.mk sysroot)
@@ -317,10 +463,10 @@ private def handleVerifyAndSealStatement (req : Json) : IO Unit := do
   let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
 
   match ← replaySequence baseEnv depOleans {} false with
-  | .error err => failJson err
+  | .error err => failJson resp? err
   | .ok (depEnv, allowedAfterDeps, _) =>
     match ← replaySequence depEnv helperOleans allowedAfterDeps true with
-    | .error err => failJson err
+    | .error err => failJson resp? err
     | .ok (helperEnv, allowedAfterHelpers, helperAdded) =>
       let mut allowedPureAx := standardAxioms
       for ax in allowedAssumptions do
@@ -328,97 +474,91 @@ private def handleVerifyAndSealStatement (req : Json) : IO Unit := do
       for c in helperAdded do
         match c with
         | .axiomInfo _ =>
-          failJson s!"statement helper module must not declare axiom '{c.name}'"
+          failJson resp? s!"statement helper module must not declare axiom '{c.name}'"
           return
         | _ => pure ()
         match collectKernelAxioms helperEnv [c.name] with
         | .error err =>
-          failJson err
+          failJson resp? err
           return
         | .ok axs =>
           if let .error err := checkAxiomsAllowed axs allowedPureAx s!"statement helper '{c.name}'" then
-            failJson err
+            failJson resp? err
             return
 
-      -- Replay entrypoint excluding target declaration first to inspect helpers + target separately
       match ← replayOleanIntoEnv helperEnv entrypointOlean allowedAfterHelpers true (some declName) with
-      | .error err => failJson err
+      | .error err => failJson resp? err
       | .ok (envNoTarget, entryHelpers, targetInfo?) =>
         for c in entryHelpers do
           match c with
           | .axiomInfo _ =>
-            failJson s!"statement entrypoint must not declare extra axiom '{c.name}'"
+            failJson resp? s!"statement entrypoint must not declare extra axiom '{c.name}'"
             return
           | _ => pure ()
           match collectKernelAxioms envNoTarget [c.name] with
           | .error err =>
-            failJson err
+            failJson resp? err
             return
           | .ok axs =>
             if let .error err := checkAxiomsAllowed axs allowedPureAx s!"statement helper '{c.name}'" then
-              failJson err
+              failJson resp? err
               return
 
         let some targetInfo := targetInfo?
-          | failJson s!"statement declaration '{declName}' not found in '{entrypointOlean.moduleName}'"
+          | failJson resp? s!"statement declaration '{declName}' not found in '{entrypointOlean.moduleName}'"
             return
 
         if targetInfo.isUnsafe then
-          failJson s!"statement declaration '{declName}' is unsafe"
+          failJson resp? s!"statement declaration '{declName}' is unsafe"
           return
 
         match targetInfo with
         | .thmInfo _ => pure ()
         | .axiomInfo _ => pure ()
         | _ =>
-          failJson s!"statement declaration '{declName}' must be a theorem or axiom"
+          failJson resp? s!"statement declaration '{declName}' must be a theorem or axiom"
           return
 
-        -- Replay the target declaration itself to ensure its proof term (e.g. sorry) is kernel-valid
-        let targetMap : Std.HashMap Name ConstantInfo := ({} : Std.HashMap Name ConstantInfo).insert targetInfo.name targetInfo
+        let targetMap : Std.HashMap Name ConstantInfo :=
+          ({} : Std.HashMap Name ConstantInfo).insert targetInfo.name targetInfo
         let envFull ←
           try
             envNoTarget.replay targetMap
           catch e =>
-            failJson s!"kernel replay failed for statement '{declName}': {e.toString}"
+            failJson resp? s!"kernel replay failed for statement '{declName}': {e.toString}"
             return
 
-        -- Verify statement type is a Prop with zero metavariables
         match ← checkIsProp envNoTarget targetInfo.type with
         | .error err =>
-          failJson s!"statement '{declName}' type check failed: {err}"
+          failJson resp? s!"statement '{declName}' type check failed: {err}"
           return
         | .ok false =>
-          failJson s!"statement '{declName}' type is not in Prop"
+          failJson resp? s!"statement '{declName}' type is not in Prop"
           return
         | .ok true => pure ()
 
-        -- Verify statement TYPE purity (no sorryAx, no custom axioms, no ofReduceBool/trustCompiler)
         match collectKernelAxiomsOnExpr envNoTarget targetInfo.type with
         | .error err =>
-          failJson err
+          failJson resp? err
           return
         | .ok typeAxs =>
           if let .error err := checkAxiomsAllowed typeAxs allowedPureAx s!"statement type of '{declName}'" then
-            failJson err
+            failJson resp? err
             return
 
-        -- Verify statement body only uses standard axioms + sorryAx + itself (if axiom) + allowedAssumptions
         let mut allowedStmtAx := allowedPureAx.insert ``sorryAx
         allowedStmtAx := allowedStmtAx.insert declName
         match collectKernelAxioms envFull [declName] with
         | .error err =>
-          failJson err
+          failJson resp? err
           return
         | .ok stmtAxs =>
           if let .error err := checkAxiomsAllowed stmtAxs allowedStmtAx s!"statement '{declName}'" then
-            failJson err
+            failJson resp? err
             return
 
-          -- Write sealed assumption .olean containing ONLY verified helpers + axiom declName : targetInfo.type
-          -- First configure search path including already-verified workspace olean dir if provided
           let .ok oleanDirs := req.getObjValAs? (Array String) "verified_olean_dirs"
-            | failJson "missing verified_olean_dirs"
+            | failJson resp? "missing verified_olean_dirs"
           let extraPaths := oleanDirs.toList.map System.FilePath.mk
           initSearchPath (System.FilePath.mk sysroot) extraPaths
           let (entryMd, _) ← readModuleData entrypointOlean.path
@@ -432,7 +572,7 @@ private def handleVerifyAndSealStatement (req : Json) : IO Unit := do
             try
               sealEnv.replay helperMap
             catch e =>
-              failJson s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}"
+              failJson resp? s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}"
               return
           let axDecl := Declaration.axiomDecl {
             name := targetInfo.name
@@ -442,26 +582,27 @@ private def handleVerifyAndSealStatement (req : Json) : IO Unit := do
           }
           match sealEnv.addDeclCore 0 0 axDecl none with
           | .error _ =>
-            failJson s!"failed to add sealed axiom '{declName}'"
+            failJson resp? s!"failed to add sealed axiom '{declName}'"
             return
           | .ok sealedEnv =>
             writeModule sealedEnv sealedOutPath
-            okJson [
+            okJson resp? [
               ("declaration", Json.str declName.toString),
               ("axioms", Json.arr (stmtAxs.map (fun n => Json.str n.toString)))
             ]
 
-private def handleVerifyProof (req : Json) : IO Unit := do
-  let .ok sysroot := req.getObjValAs? String "sysroot" | failJson "missing sysroot"
-  let .ok depOleans := parseOleanEntries req "dep_oleans" | failJson "invalid dep_oleans"
-  let .ok selfOleans := parseOleanEntries req "self_oleans" | failJson "invalid self_oleans"
-  let .ok declStr := req.getObjValAs? String "declaration" | failJson "missing declaration"
-  let .ok mode := req.getObjValAs? String "mode" | failJson "missing mode"
-  let .ok allowedAssumptions := parseNameArray req "allowed_assumptions" | failJson "invalid allowed_assumptions"
+private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := do
+  let .ok sysroot := req.getObjValAs? String "sysroot" | failJson resp? "missing sysroot"
+  let .ok depOleans := parseOleanEntries req "dep_oleans" | failJson resp? "invalid dep_oleans"
+  let .ok selfOleans := parseOleanEntries req "self_oleans" | failJson resp? "invalid self_oleans"
+  let .ok declStr := req.getObjValAs? String "declaration" | failJson resp? "missing declaration"
+  let .ok mode := req.getObjValAs? String "mode" | failJson resp? "missing mode"
+  let .ok allowedAssumptions := parseNameArray req "allowed_assumptions"
+    | failJson resp? "invalid allowed_assumptions"
   let declName := parseName declStr
 
   if selfOleans.isEmpty then
-    failJson "self_oleans must not be empty"
+    failJson resp? "self_oleans must not be empty"
     return
 
   initSearchPath (System.FilePath.mk sysroot)
@@ -470,10 +611,10 @@ private def handleVerifyProof (req : Json) : IO Unit := do
   let mut targetSelfOleans : Array OleanEntry := #[]
   let mut targetDeclName : Name := .anonymous
   if mode == "proves" || mode == "refutes" then
-    let .ok targetJson := req.getObjVal? "target" | failJson "missing target specification"
-    let .ok tDeps := parseOleanEntries targetJson "dep_oleans" | failJson "invalid target.dep_oleans"
-    let .ok tSelf := parseOleanEntries targetJson "self_oleans" | failJson "invalid target.self_oleans"
-    let .ok tDecl := targetJson.getObjValAs? String "declaration" | failJson "missing target.declaration"
+    let .ok targetJson := req.getObjVal? "target" | failJson resp? "missing target specification"
+    let .ok tDeps := parseOleanEntries targetJson "dep_oleans" | failJson resp? "invalid target.dep_oleans"
+    let .ok tSelf := parseOleanEntries targetJson "self_oleans" | failJson resp? "invalid target.self_oleans"
+    let .ok tDecl := targetJson.getObjValAs? String "declaration" | failJson resp? "missing target.declaration"
     targetDepOleans := tDeps
     targetSelfOleans := tSelf
     targetDeclName := parseName tDecl
@@ -482,90 +623,87 @@ private def handleVerifyProof (req : Json) : IO Unit := do
   let sysrootImports ← collectSysrootImports allForSysroot
   let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
 
-  -- Step 1: Verify Proof artifact in isolation
+  -- Step 1: Verify Proof artifact in complete isolation
   match ← replaySequence baseEnv depOleans {} false with
-  | .error err => failJson err
+  | .error err => failJson resp? err
   | .ok (depEnv, allowedAfterDeps, _) =>
     match ← replaySequence depEnv selfOleans allowedAfterDeps true with
-    | .error err => failJson err
+    | .error err => failJson resp? err
     | .ok (proofEnv, _, proofAdded) =>
       let mut allowedAx := standardAxioms
       for ax in allowedAssumptions do
         allowedAx := allowedAx.insert ax
 
-      -- Reject any custom axiom declared anywhere in proof's own modules
       for c in proofAdded do
         match c with
         | .axiomInfo _ =>
-          failJson s!"proof artifact must not declare axiom '{c.name}'"
+          failJson resp? s!"proof artifact must not declare axiom '{c.name}'"
           return
         | _ => pure ()
 
-      -- Target declaration must live in entrypoint (last entry in selfOleans)
       let entrypoint := selfOleans.back!
       let (entryMd, _) ← readModuleData entrypoint.path
       let proofInfo? := entryMd.constants.find? (fun c => c.name == declName)
       let some proofInfo := proofInfo?
-        | failJson s!"declaration '{declName}' not found in entrypoint '{entrypoint.moduleName}'"
+        | failJson resp? s!"declaration '{declName}' not found in entrypoint '{entrypoint.moduleName}'"
           return
 
       match proofInfo with
       | .thmInfo _ => pure ()
       | .defnInfo _ => pure ()
       | _ =>
-        failJson s!"proof declaration '{declName}' must be a theorem or definition"
+        failJson resp? s!"proof declaration '{declName}' must be a theorem or definition"
         return
 
       match ← checkIsProp proofEnv proofInfo.type with
       | .error err =>
-        failJson s!"proof declaration '{declName}' type check failed: {err}"
+        failJson resp? s!"proof declaration '{declName}' type check failed: {err}"
         return
       | .ok false =>
-        failJson s!"proof declaration '{declName}' does not have type in Prop"
+        failJson resp? s!"proof declaration '{declName}' does not have type in Prop"
         return
       | .ok true => pure ()
 
-      -- Collect kernel axioms directly from replayed proofEnv
       let proofAxioms ←
         match collectKernelAxioms proofEnv [declName] with
         | .error err =>
-          failJson err
+          failJson resp? err
           return
         | .ok axs => pure axs
 
       if let .error err := checkAxiomsAllowed proofAxioms allowedAx s!"proof '{declName}'" then
-        failJson err
+        failJson resp? err
         return
 
-      -- Also ensure all helper declarations in proof's modules are axiom-clean
       for c in proofAdded do
         match collectKernelAxioms proofEnv [c.name] with
         | .error err =>
-          failJson err
+          failJson resp? err
           return
         | .ok axs =>
           if let .error err := checkAxiomsAllowed axs allowedAx s!"proof helper '{c.name}'" then
-            failJson err
+            failJson resp? err
             return
 
       if mode == "standalone" then
-        okJson [("axioms", Json.arr (proofAxioms.map (fun n => Json.str n.toString)))]
+        okJson resp? [("axioms", Json.arr (proofAxioms.map (fun n => Json.str n.toString)))]
         return
 
-      -- Step 2: Independently replay Target statement & run isDefEq inside unified envCheck
+      -- Step 2: Independently replay Target statement & run kernel-checked comparison in envCheck
       match ← replaySequence baseEnv targetDepOleans {} false with
-      | .error err => failJson s!"target dependency replay failed: {err}"
+      | .error err => failJson resp? s!"target dependency replay failed: {err}"
       | .ok (tDepEnv, tAllowedAfterDeps, _) =>
         match ← replaySequence tDepEnv targetSelfOleans tAllowedAfterDeps true with
-        | .error err => failJson s!"target statement replay failed: {err}"
+        | .error err => failJson resp? s!"target statement replay failed: {err}"
         | .ok (targetEnv, _, _) =>
           let some targetInfo := targetEnv.find? targetDeclName
-            | failJson s!"target declaration '{targetDeclName}' not found"
+            | failJson resp? s!"target declaration '{targetDeclName}' not found"
               return
 
           -- Build envCheck = baseEnv + deduplicated depOleans(T) + depOleans(P)
-          --   + T's constants excluding targetDeclName
-          --   + P's constants excluding declName
+          --   + ONLY local constants from T transitively needed by targetInfo.type
+          --   + ONLY local constants from P transitively needed by proofInfo.type
+          --     (allowing identical copied helper defs, failing closed on any conflict!)
           let mut mergedDeps : Array OleanEntry := #[]
           let mut seenDepPaths : Std.HashSet String := {}
           let mut seenDepMods : Std.HashMap Name String := {}
@@ -576,7 +714,7 @@ private def handleVerifyProof (req : Json) : IO Unit := do
               match seenDepMods[dep.moduleName]? with
               | some prevPath =>
                 if prevPath != dep.path then
-                  failJson s!"conflicting dependency module '{dep.moduleName}' between target and proof"
+                  failJson resp? s!"conflicting dependency module '{dep.moduleName}' between target and proof"
                   return
               | none =>
                 seenDepPaths := seenDepPaths.insert dep.path
@@ -584,36 +722,52 @@ private def handleVerifyProof (req : Json) : IO Unit := do
                 mergedDeps := mergedDeps.push dep
 
           match ← replaySequence baseEnv mergedDeps {} false with
-          | .error err => failJson s!"check environment dependency replay failed: {err}"
-          | .ok (checkEnv0, checkAllowed0, _) =>
-            let mut checkEnv := checkEnv0
-            let mut tCheckAllowed := checkAllowed0
-            -- Replay T's modules (skipping targetDeclName in T's entrypoint)
-            let tLastIdx := targetSelfOleans.size - 1
-            for idx in [:targetSelfOleans.size] do
-              let entry := targetSelfOleans[idx]!
-              let skip? := if idx == tLastIdx then some targetDeclName else none
-              match ← replayOleanIntoEnv checkEnv entry tCheckAllowed true skip? with
-              | .error err =>
-                failJson s!"check environment target replay failed: {err}"
-                return
-              | .ok (env', _, _) =>
-                checkEnv := env'
-                tCheckAllowed := tCheckAllowed.insert entry.moduleName
+          | .error err => failJson resp? s!"check environment dependency replay failed: {err}"
+          | .ok (checkEnv0, _, _) =>
+            let tLocalMap ← collectSelfLocalConstants targetSelfOleans
+            let tNeeded :=
+              (collectLocalNeededAux tLocalMap targetInfo.type.getUsedConstants.toList {} {})
+                |>.erase targetDeclName
+            let pLocalMap ← collectSelfLocalConstants selfOleans
+            let pNeeded :=
+              (collectLocalNeededAux pLocalMap proofInfo.type.getUsedConstants.toList {} {})
+                |>.erase declName
 
-            -- Replay P's modules (skipping declName in P's entrypoint)
-            let mut pCheckAllowed := checkAllowed0
-            let pLastIdx := selfOleans.size - 1
-            for idx in [:selfOleans.size] do
-              let entry := selfOleans[idx]!
-              let skip? := if idx == pLastIdx then some declName else none
-              match ← replayOleanIntoEnv checkEnv entry pCheckAllowed true skip? with
-              | .error err =>
-                failJson s!"check environment proof replay failed: {err}"
+            -- Replay T's type-needed local constants first
+            let mut tReplayMap : Std.HashMap Name ConstantInfo := {}
+            for (name, ci) in tNeeded.toList do
+              match checkEnv0.find? name with
+              | some existing =>
+                if !constantsCompatible existing ci then
+                  failJson resp? s!"conflicting definition for '{name}' in target check environment"
+                  return
+              | none =>
+                tReplayMap := tReplayMap.insert name ci
+
+            let checkEnv1 ←
+              try
+                checkEnv0.replay tReplayMap
+              catch e =>
+                failJson resp? s!"check environment target replay failed: {e.toString}"
                 return
-              | .ok (env', _, _) =>
-                checkEnv := env'
-                pCheckAllowed := pCheckAllowed.insert entry.moduleName
+
+            -- Replay P's type-needed local constants, allowing identical copied helpers
+            let mut pReplayMap : Std.HashMap Name ConstantInfo := {}
+            for (name, ci) in pNeeded.toList do
+              match checkEnv1.find? name with
+              | some existing =>
+                if !constantsCompatible existing ci then
+                  failJson resp? s!"conflicting definition for '{name}' between target and proof"
+                  return
+              | none =>
+                pReplayMap := pReplayMap.insert name ci
+
+            let checkEnv ←
+              try
+                checkEnv1.replay pReplayMap
+              catch e =>
+                failJson resp? s!"check environment proof replay failed: {e.toString}"
+                return
 
             let checkResult ←
               if mode == "proves" then
@@ -625,28 +779,32 @@ private def handleVerifyProof (req : Json) : IO Unit := do
 
             match checkResult with
             | .error err =>
-              failJson err
+              failJson resp? err
             | .ok false =>
               if mode == "proves" then
-                failJson s!"proof '{declName}' type is not definitionally equal to target '{targetDeclName}'"
+                failJson resp? s!"proof '{declName}' type is not definitionally equal to target '{targetDeclName}'"
               else
-                failJson s!"refutation '{declName}' does not prove negation of target '{targetDeclName}'"
+                failJson resp? s!"refutation '{declName}' does not prove negation of target '{targetDeclName}'"
             | .ok true =>
-              okJson [("axioms", Json.arr (proofAxioms.map (fun n => Json.str n.toString)))]
+              okJson resp? [("axioms", Json.arr (proofAxioms.map (fun n => Json.str n.toString)))]
 
 def runChecker (args : List String) : IO Unit := do
   match args with
   | [reqPath] =>
     let raw ← IO.FS.readFile reqPath
     match Json.parse raw with
-    | .error err => failJson s!"invalid checker request JSON: {err}"
+    | .error err => failJson none s!"invalid checker request JSON: {err}"
     | .ok req =>
+      let resp? : Option String :=
+        match req.getObjValAs? String "response_path" with
+        | .ok p => some p
+        | .error _ => none
       match req.getObjValAs? String "command" with
-      | .error err => failJson s!"missing command: {err}"
-      | .ok "verify_context" => handleVerifyContext req
-      | .ok "verify_and_seal_statement" => handleVerifyAndSealStatement req
-      | .ok "verify_proof" => handleVerifyProof req
-      | .ok other => failJson s!"unknown checker command '{other}'"
-  | _ => failJson "usage: checker <request.json>"
+      | .error err => failJson resp? s!"missing command: {err}"
+      | .ok "verify_context" => handleVerifyContext req resp?
+      | .ok "verify_and_seal_statement" => handleVerifyAndSealStatement req resp?
+      | .ok "verify_proof" => handleVerifyProof req resp?
+      | .ok other => failJson resp? s!"unknown checker command '{other}'"
+  | _ => failJson none "usage: checker <request.json>"
 
 end DiscoveryVerify

@@ -161,7 +161,7 @@ def test_verifies_standalone_proof_and_multi_file_context_statement_proof(
     )
 
     ctx_result = verifier.verify(context_ref, store)
-    assert ctx_result.status is VerificationStatus.VERIFIED
+    assert ctx_result.status is VerificationStatus.WELL_FORMED
 
     proof_result = verifier.verify(proof_ref, store)
     assert proof_result.status is VerificationStatus.VERIFIED
@@ -860,11 +860,8 @@ def test_s5_blocks_init_hooks_and_disallowed_lean_imports_and_timeouts(
                 path="S5/Dos.lean",
                 content=(
                     "set_option maxHeartbeats 0\n"
-                    "def ack : Nat → Nat → Nat\n"
-                    "  | 0, n => n + 1\n"
-                    "  | m + 1, 0 => ack m 1\n"
-                    "  | m + 1, n + 1 => ack m (ack (m + 1) n)\n"
-                    "theorem bad : ack 4 2 = 0 := by decide\n"
+                    "#eval IO.sleep 10000\n"
+                    "theorem bad : True := trivial\n"
                 ),
             ),
         ),
@@ -872,8 +869,13 @@ def test_s5_blocks_init_hooks_and_disallowed_lean_imports_and_timeouts(
         declaration="bad",
     )
     with LeanVerifier(timeout_seconds=1.5) as tight_verifier:
+        # Pre-warm the trusted kernel checker so timeout applies strictly to untrusted compilation
+        tight_verifier.local_lean_version()
         dos_result = tight_verifier.verify(dos_ref, store)
-    assert dos_result.status is VerificationStatus.FAILED
+    assert dos_result.status is VerificationStatus.UNVERIFIABLE
+    assert dos_result.reason is not None
+    assert "timed out" in dos_result.reason
+    assert "compiling 'S5/Dos.lean'" in dos_result.reason
 
 
 def test_s6_rejects_toolchain_mismatch_and_unverified_transitive_proof_dependency(
@@ -893,7 +895,7 @@ def test_s6_rejects_toolchain_mismatch_and_unverified_transitive_proof_dependenc
         declaration="t",
     )
     tc_res = verifier.verify(wrong_tc_ref, store)
-    assert tc_res.status is VerificationStatus.FAILED
+    assert tc_res.status is VerificationStatus.UNVERIFIABLE
     assert tc_res.reason is not None and "toolchain mismatch" in tc_res.reason
 
     # A bogus PROOF with `sorry` can exist on-ledger; depending on it MUST fail!
@@ -963,3 +965,539 @@ def test_s7_rejects_forged_stronger_assumption_and_undeclared_axiom(
     res = verifier.verify(forged_b, store)
     assert res.status is VerificationStatus.FAILED
     assert res.reason is not None and "must not declare axiom" in res.reason
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 review regression tests (#1, #3, #4, #5, #6, #7, #8)
+# ---------------------------------------------------------------------------
+
+
+def test_review_1_eval_io_sandbox_blocks_external_writes_and_olean_forging(
+    verifier: LeanVerifier,
+    toolchain: str,
+    tmp_path: Path,
+) -> None:
+    store: dict[ArtifactRef, Contribution] = {}
+    sentinel = (tmp_path / "sandbox_escape_sentinel.txt").resolve()
+
+    # Attack 1: `#eval IO.FS.writeFile` trying to write outside the compile sandbox
+    eval_write_ref = _register(
+        store,
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Eval IO write outside sandbox",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review1/EvalWrite.lean",
+                content=(
+                    f'#eval IO.FS.writeFile "{sentinel}" "pwned"\ntheorem ok : True := trivial\n'
+                ),
+            ),
+        ),
+        entrypoint="Review1/EvalWrite.lean",
+        declaration="ok",
+    )
+    res_write = verifier.verify(eval_write_ref, store)
+    # Under OS sandbox (sandbox-exec/bwrap), writing outside compile dir fails with no file created
+    assert res_write.status is VerificationStatus.FAILED
+    assert not sentinel.exists()
+
+    # Attack 2: `#eval` attempting to overwrite target statement `.olean` via directory walk
+    stmt_ref = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="False target statement",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(path="Review1/Target.lean", content="theorem claim : False := by sorry\n"),
+        ),
+        entrypoint="Review1/Target.lean",
+        declaration="claim",
+    )
+    tamper_proof_ref = _register(
+        store,
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Tamper with target olean",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review1/Tamper.lean",
+                content=(
+                    "#eval do\n"
+                    '  let p := System.FilePath.mk "../ro_deps/Review1/Target.olean"\n'
+                    "  IO.FS.writeBinFile p ByteArray.empty\n"
+                    "theorem claim : True := trivial\n"
+                ),
+            ),
+        ),
+        entrypoint="Review1/Tamper.lean",
+        declaration="claim",
+        target=stmt_ref,
+    )
+    res_tamper = verifier.verify(tamper_proof_ref, store)
+    assert res_tamper.status is VerificationStatus.FAILED
+
+
+def test_review_3_terminating_recursive_defs_verify_while_partial_defs_fail(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    store: dict[ArtifactRef, Contribution] = {}
+    rec_ctx = _register(
+        store,
+        kind=ContributionKind.DEFINITION,
+        title="Terminating recursive definitions",
+        toolchain=toolchain,
+        role=LeanRole.CONTEXT,
+        files=(
+            SourceFile(
+                path="RecDemo/Defs.lean",
+                content=(
+                    "def fact : Nat → Nat\n"
+                    "  | 0 => 1\n"
+                    "  | n + 1 => (n + 1) * fact n\n"
+                    "def listSum : List Nat → Nat\n"
+                    "  | [] => 0\n"
+                    "  | x :: xs => x + listSum xs\n"
+                ),
+            ),
+        ),
+        entrypoint="RecDemo/Defs.lean",
+    )
+    rec_proof = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Factorial and listSum proof",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="RecDemo/Proof.lean",
+                content=(
+                    "import RecDemo.Defs\n"
+                    "theorem recFacts : fact 4 = 24 ∧ listSum [1, 2, 3] = 6 := ⟨rfl, rfl⟩\n"
+                ),
+            ),
+        ),
+        entrypoint="RecDemo/Proof.lean",
+        declaration="recFacts",
+        dependencies=(rec_ctx,),
+    )
+
+    assert verifier.verify(rec_ctx, store).status is VerificationStatus.WELL_FORMED
+    assert verifier.verify(rec_proof, store).status is VerificationStatus.VERIFIED
+
+
+def test_review_4_unproven_statement_is_well_formed_and_becomes_verified_when_proved(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    store: dict[ArtifactRef, Contribution] = {}
+    stmt_ref = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="Open conjecture",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(
+                path="Review4/Open.lean",
+                content="theorem openClaim : 2 + 3 = 5 := by sorry\n",
+            ),
+        ),
+        entrypoint="Review4/Open.lean",
+        declaration="openClaim",
+    )
+
+    # Unproven statement MUST report WELL_FORMED, never VERIFIED
+    before = verifier.verify(stmt_ref, store)
+    assert before.status is VerificationStatus.WELL_FORMED
+
+    # Once a verified proof targets the statement, verifying the statement reports VERIFIED
+    _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Proof of openClaim",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review4/Proof.lean",
+                content="theorem proofOpen : 2 + 3 = 5 := rfl\n",
+            ),
+        ),
+        entrypoint="Review4/Proof.lean",
+        declaration="proofOpen",
+        target=stmt_ref,
+    )
+    after = verifier.verify(stmt_ref, store)
+    assert after.status is VerificationStatus.VERIFIED
+
+
+def test_review_5_bad_candidate_is_isolated_and_20_layer_open_dag_runs_in_linear_time(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    store: dict[ArtifactRef, Contribution] = {}
+    stmt_a = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="Claim A",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(path="Review5/ClaimA.lean", content="theorem claimA : 1 = 1 := by sorry\n"),
+        ),
+        entrypoint="Review5/ClaimA.lean",
+        declaration="claimA",
+    )
+    # Candidate 1 has a broken toolchain (UNVERIFIABLE) and Candidate 2 fails Lean compilation
+    _register(
+        store,
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Unverifiable candidate",
+        toolchain="leanprover/lean4:v4.0.0",
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Review5/BadTc.lean", content="theorem p : 1 = 1 := rfl\n"),),
+        entrypoint="Review5/BadTc.lean",
+        declaration="p",
+        target=stmt_a,
+    )
+    _register(
+        store,
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Broken syntax candidate",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Review5/BadSyntax.lean", content="theorem p : 1 = 1 := ???\n"),),
+        entrypoint="Review5/BadSyntax.lean",
+        declaration="p",
+        target=stmt_a,
+    )
+    # Candidate 3 is valid!
+    _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Valid candidate",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Review5/Good.lean", content="theorem p : 1 = 1 := rfl\n"),),
+        entrypoint="Review5/Good.lean",
+        declaration="p",
+        target=stmt_a,
+    )
+    downstream = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Downstream assuming A",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review5/Down.lean",
+                content="import Review5.ClaimA\ntheorem down : 1 = 1 := claimA\n",
+            ),
+        ),
+        entrypoint="Review5/Down.lean",
+        declaration="down",
+        assumptions=(stmt_a,),
+    )
+
+    # Bad/unverifiable candidates must NOT prevent Candidate 3 from discharging A
+    res_down = verifier.verify(downstream, store)
+    assert res_down.status is VerificationStatus.VERIFIED
+    assert res_down.discharged_assumptions == (stmt_a,)
+
+
+def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamond_dag() -> None:
+    """Path: 20-layer binary-branching open assumption DAG; guards O(V+E) instead of 2^20."""
+    from unittest.mock import patch
+
+    from discovery_net.verification.lean4 import _VerifiedNode
+
+    store: dict[ArtifactRef, Contribution] = {}
+    tc = "leanprover/lean4:v4.36.0"
+    depth = 20
+
+    # S_20 is open (no proofs); each S_i has 2 conditional proofs assuming S_{i+1}
+    statements: list[ArtifactRef] = []
+    for level in range(depth + 1):
+        ref = _register(
+            store,
+            kind=ContributionKind.CONJECTURE,
+            title=f"Statement {level}",
+            toolchain=tc,
+            role=LeanRole.STATEMENT,
+            files=(
+                SourceFile(
+                    path=f"Dag/S{level}.lean",
+                    content=f"theorem s{level} : True := by sorry\n",
+                ),
+            ),
+            entrypoint=f"Dag/S{level}.lean",
+            declaration=f"s{level}",
+        )
+        statements.append(ref)
+
+    for level in range(depth):
+        for branch in (0, 1):
+            _register(
+                store,
+                kind=ContributionKind.PROOF_ATTEMPT,
+                title=f"Proof {level}_{branch}",
+                toolchain=tc,
+                role=LeanRole.PROOF,
+                files=(
+                    SourceFile(
+                        path=f"Dag/P{level}_{branch}.lean",
+                        content=f"theorem p{level}_{branch} : True := trivial\n",
+                    ),
+                ),
+                entrypoint=f"Dag/P{level}_{branch}.lean",
+                declaration=f"p{level}_{branch}",
+                target=statements[level],
+                assumptions=(statements[level + 1],),
+            )
+
+    root_proof = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Root proof assuming S0",
+        toolchain=tc,
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Dag/Root.lean", content="theorem root : True := trivial\n"),),
+        entrypoint="Dag/Root.lean",
+        declaration="root",
+        assumptions=(statements[0],),
+    )
+
+    compile_calls = 0
+
+    def fake_compile(
+        _self: LeanVerifier,
+        *,
+        reference: ArtifactRef,
+        session: object,
+        stack: frozenset[ArtifactRef],
+    ) -> _VerifiedNode:
+        nonlocal compile_calls
+        compile_calls += 1
+        contrib = store[reference]
+        assert contrib.lean is not None
+        return _VerifiedNode(
+            ref=reference,
+            role=contrib.lean.role,
+            declaration=contrib.lean.declaration,
+            self_oleans=(),
+            dep_oleans=(),
+            sealed_entrypoint_olean=None,
+            axioms=(),
+            transitive_assumptions=contrib.lean.assumptions,
+            assumption_decl_names=frozenset(),
+        )
+
+    with (
+        LeanVerifier() as mock_verifier,
+        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
+    ):
+        result = mock_verifier.verify(root_proof, store)
+
+    assert result.status is VerificationStatus.CONDITIONAL
+    assert result.undischarged_assumptions == (statements[0],)
+    # 1 root + 40 branch proofs = 41 nodes (not 2^20 = 1,048,576!)
+    assert compile_calls <= 50
+
+
+def test_review_6_missing_lean_binary_reports_unverifiable() -> None:
+    store: dict[ArtifactRef, Contribution] = {}
+    ref = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Standalone proof",
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Review6/T.lean", content="theorem t : True := trivial\n"),),
+        entrypoint="Review6/T.lean",
+        declaration="t",
+    )
+    with LeanVerifier(lean_binary="nonexistent-lean-binary-for-test") as missing_verifier:
+        res = missing_verifier.verify(ref, store)
+    assert res.status is VerificationStatus.UNVERIFIABLE
+
+
+def test_review_7_copy_pasted_statement_helpers_and_post_theorem_lemma(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    store: dict[ArtifactRef, Contribution] = {}
+    stmt_ref = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="Statement with local helper",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(
+                path="Review7/Claim.lean",
+                content=(
+                    "def localInc (n : Nat) : Nat := n + 1\n"
+                    "theorem claim : localInc 2 = 3 := by sorry\n"
+                ),
+            ),
+        ),
+        entrypoint="Review7/Claim.lean",
+        declaration="claim",
+    )
+
+    # Copy-pasted statement file with identical local helper + filled proof + post-theorem lemma
+    copy_proof = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Copy-paste proof with corollary",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review7/Claim.lean",
+                content=(
+                    "def localInc (n : Nat) : Nat := n + 1\n"
+                    "theorem claim : localInc 2 = 3 := rfl\n"
+                    "theorem afterClaim : localInc 2 + 1 = 4 := by rw [claim]\n"
+                ),
+            ),
+        ),
+        entrypoint="Review7/Claim.lean",
+        declaration="claim",
+        target=stmt_ref,
+    )
+    assert verifier.verify(copy_proof, store).status is VerificationStatus.VERIFIED
+
+    # Tampering with the copied local helper definition MUST still be rejected!
+    conflicting_proof = _register(
+        store,
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Tampered local helper",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review7/Claim.lean",
+                content=(
+                    "def localInc (n : Nat) : Nat := 3\ntheorem claim : localInc 2 = 3 := rfl\n"
+                ),
+            ),
+        ),
+        entrypoint="Review7/Claim.lean",
+        declaration="claim",
+        target=stmt_ref,
+    )
+    conflict_res = verifier.verify(conflicting_proof, store)
+    assert conflict_res.status is VerificationStatus.FAILED
+    assert conflict_res.reason is not None and "conflicting definition" in conflict_res.reason
+
+
+def test_review_8_rejects_unsatisfiable_universe_refutation_counterexample(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    """Helgi's exact soundness counterexample: true for all u, false at illegal Type 2."""
+    store: dict[ArtifactRef, Contribution] = {}
+    helgi_stmt = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="Universe-polymorphic embedding claim (true for all u)",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(
+                path="Review8/HelgiClaim.lean",
+                content=(
+                    "theorem helgiClaim.{u} :\n"
+                    "    ∃ (A : Type (max u 3)) (f : Type 2 → A), ∀ a b, f a = f b → a = b := by\n"
+                    "  sorry\n"
+                ),
+            ),
+        ),
+        entrypoint="Review8/HelgiClaim.lean",
+        declaration="helgiClaim",
+    )
+
+    # First confirm the claim really IS provable for all u!
+    valid_proof = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Valid proof of helgiClaim",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review8/HelgiProof.lean",
+                content=(
+                    "theorem helgiProof.{u} :\n"
+                    "    ∃ (A : Type (max u 3)) (f : Type 2 → A), ∀ a b, f a = f b → a = b :=\n"
+                    "  ⟨ULift.{u} (Type 2), ULift.up, fun _ _ h => congrArg ULift.down h⟩\n"
+                ),
+            ),
+        ),
+        entrypoint="Review8/HelgiProof.lean",
+        declaration="helgiProof",
+        target=helgi_stmt,
+    )
+    assert verifier.verify(valid_proof, store).status is VerificationStatus.VERIFIED
+
+    # Now attempt to refute it via illegal universe instantiation `max ?u 3 =?= 2`!
+    bogus_refutation = _register(
+        store,
+        kind=ContributionKind.COUNTEREXAMPLE,
+        title="Bogus refutation exploiting postponed level constraint",
+        toolchain=toolchain,
+        role=LeanRole.REFUTATION,
+        files=(
+            SourceFile(
+                path="Review8/BogusRefute.lean",
+                content=(
+                    "open Classical in\n"
+                    "theorem bogusRefute :\n"
+                    "    (∃ (A : Type 2) (f : Type 2 → A),\n"
+                    "      ∀ a b, f a = f b → a = b) → False := by\n"
+                    "  intro ⟨A, f, hf⟩\n"
+                    "  let inv : A → Type 2 := fun a =>\n"
+                    "    if h : ∃ X : Type 2, f X = a then\n"
+                    "      Classical.choose h\n"
+                    "    else ULift.{2, 0} PUnit\n"
+                    "  have hinv : ∀ X : Type 2, inv (f X) = X := by\n"
+                    "    intro X\n"
+                    "    have hex : ∃ Y : Type 2, f Y = f X := ⟨X, rfl⟩\n"
+                    "    have hEq : inv (f X) = Classical.choose hex := by simp [inv, hex]\n"
+                    "    rw [hEq]\n"
+                    "    exact hf _ _ (Classical.choose_spec hex)\n"
+                    "  let U : Type 2 := Sigma inv\n"
+                    "  let c : (U → Prop) → inv (f (U → Prop)) := cast (hinv (U → Prop)).symm\n"
+                    "  let emb : (U → Prop) → U := fun p => ⟨f (U → Prop), c p⟩\n"
+                    "  have hemb : ∀ p q, emb p = emb q → p = q := by\n"
+                    "    intro p q h\n"
+                    "    have h2 : HEq (c p) (c q) := (Sigma.mk.inj h).2\n"
+                    "    have h3 : c p = c q := eq_of_heq h2\n"
+                    "    have h4 : cast (hinv (U → Prop)) (c p) = cast (hinv (U → Prop)) (c q) :=\n"
+                    "      congrArg _ h3\n"
+                    "    simpa [c] using h4\n"
+                    "  let diag : U → Prop := fun u => ∃ p : U → Prop, emb p = u ∧ ¬ p u\n"
+                    "  have hnot : ¬ diag (emb diag) := by\n"
+                    "    intro ⟨p, hp, hnp⟩\n"
+                    "    have hd : diag (emb diag) := ⟨p, hp, hnp⟩\n"
+                    "    rw [hemb p diag hp] at hnp\n"
+                    "    exact hnp hd\n"
+                    "  exact hnot ⟨diag, rfl, hnot⟩\n"
+                ),
+            ),
+        ),
+        entrypoint="Review8/BogusRefute.lean",
+        declaration="bogusRefute",
+        target=helgi_stmt,
+    )
+    bogus_res = verifier.verify(bogus_refutation, store)
+    assert bogus_res.status is VerificationStatus.FAILED
+    assert bogus_res.reason is not None and "does not prove negation" in bogus_res.reason

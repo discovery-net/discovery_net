@@ -58,10 +58,10 @@ def test_state_hash_has_fixed_vectors_for_ordered_entries() -> None:
         "658209c56cbbf49d7da1e00b6393fe444854670953c5e48cfa791f0fb750cb07"
     )
     assert first.state_hash().hex() == (
-        "6bc5d2c31d6e470b16ca4acca721607895680905ef5202ef596bf305c13e74f0"
+        "7a9035c712ac6ab9a2358f57580569804b1341794797663a71a897d7c94daff7"
     )
     assert second.state_hash().hex() == (
-        "830c2f9a4241195955c47bed93edb26f4f3f4903ec188dfcf5c0bc91bd56956f"
+        "cce7ef2f4b326a344633923526ebc1f965414c215119eb5e1094245a77ab26a8"
     )
 
 

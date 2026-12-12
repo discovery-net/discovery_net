@@ -414,7 +414,7 @@ def test_cli_submits_contribution_with_files_and_lean_spec(
     key_path = _write_private_key(tmp_path)
     helper_file = tmp_path / "helper.lean"
     main_file = tmp_path / "main.lean"
-    helper_file.write_text("def k : Nat := 2\n", encoding="utf-8")
+    helper_file.write_bytes(b"def k : Nat := 2\r\n")
     main_file.write_text("import CliDemo.Helper\ntheorem t : k = 2 := rfl\n", encoding="utf-8")
 
     submitter = MagicMock(spec=ArtifactSubmitter)
@@ -463,6 +463,7 @@ def test_cli_submits_contribution_with_files_and_lean_spec(
         "CliDemo/Helper.lean",
         "CliDemo/Main.lean",
     )
+    assert contribution.files[0].content == "def k : Nat := 2\r\n"
     assert contribution.lean == LeanSpec(
         toolchain="leanprover/lean4:v4.36.0",
         role=LeanRole.PROOF,

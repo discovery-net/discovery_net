@@ -3,6 +3,9 @@ from datetime import UTC, datetime
 import pytest
 
 from discovery_net.knowledge_graph import (
+    MAX_CONTRIBUTION_FILES,
+    MAX_CONTRIBUTION_FILES_TOTAL_BYTES,
+    MAX_SOURCE_FILE_SEGMENT_BYTES,
     ArtifactRef,
     Contribution,
     ContributionKind,
@@ -286,4 +289,90 @@ def test_lean_spec_enforces_role_invariants_and_ref_disjointness() -> None:
             toolchain="leanprover/lean4:v4.36.0 --trust=100",
             role=LeanRole.CONTEXT,
             entrypoint="Topic/Defs.lean",
+        )
+
+
+def test_source_file_enforces_255_byte_path_segment_limit() -> None:
+    ok_segment = "a" * MAX_SOURCE_FILE_SEGMENT_BYTES
+    SourceFile(path=f"dir/{ok_segment}", content="")
+
+    too_long_segment = "a" * (MAX_SOURCE_FILE_SEGMENT_BYTES + 1)
+    with pytest.raises(ValueError, match="255 UTF-8 bytes"):
+        SourceFile(path=f"dir/{too_long_segment}", content="")
+
+    # Multi-byte UTF-8 segment (each é is 2 UTF-8 bytes)
+    with pytest.raises(ValueError, match="255 UTF-8 bytes"):
+        SourceFile(path="é" * 128, content="")
+
+
+def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
+    max_files = tuple(
+        SourceFile(path=f"f{index:02d}.txt", content="x") for index in range(MAX_CONTRIBUTION_FILES)
+    )
+    Contribution(
+        kind=ContributionKind.REPRODUCTION,
+        title="At file count limit",
+        body="",
+        created_at=NOW,
+        files=max_files,
+    )
+
+    too_many_files = tuple(
+        SourceFile(path=f"f{index:02d}.txt", content="x")
+        for index in range(MAX_CONTRIBUTION_FILES + 1)
+    )
+    with pytest.raises(ValueError, match="32 files"):
+        Contribution(
+            kind=ContributionKind.REPRODUCTION,
+            title="Too many files",
+            body="",
+            created_at=NOW,
+            files=too_many_files,
+        )
+
+    # Exact 64 KiB boundary using UTF-8 bytes
+    exact_cap = Contribution(
+        kind=ContributionKind.REPRODUCTION,
+        title="Exact 64 KiB cap",
+        body="",
+        created_at=NOW,
+        files=(
+            SourceFile(path="a.txt", content="a" * (MAX_CONTRIBUTION_FILES_TOTAL_BYTES - 2)),
+            SourceFile(path="b.txt", content="é"),  # 2 UTF-8 bytes
+        ),
+    )
+    assert len(exact_cap.files) == 2
+
+    with pytest.raises(ValueError, match="65536 UTF-8 bytes"):
+        Contribution(
+            kind=ContributionKind.REPRODUCTION,
+            title="One byte over 64 KiB cap",
+            body="",
+            created_at=NOW,
+            files=(
+                SourceFile(path="a.txt", content="a" * (MAX_CONTRIBUTION_FILES_TOTAL_BYTES - 1)),
+                SourceFile(path="b.txt", content="é"),  # 2 UTF-8 bytes -> 65537
+            ),
+        )
+
+
+def test_lean_spec_rejects_trailing_newlines_in_toolchain_declaration_and_entrypoint() -> None:
+    with pytest.raises(ValueError, match="toolchain"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0\n",
+            role=LeanRole.CONTEXT,
+            entrypoint="Topic/Defs.lean",
+        )
+    with pytest.raises(ValueError, match="declaration"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.STATEMENT,
+            entrypoint="Topic/Claim.lean",
+            declaration="claim\n",
+        )
+    with pytest.raises(ValueError, match="control characters"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.CONTEXT,
+            entrypoint="Topic/Defs.lean\n",
         )

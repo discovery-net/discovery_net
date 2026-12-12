@@ -528,3 +528,49 @@ def test_same_tx_lean_cycle_detector_catches_mutual_references() -> None:
     )
 
     assert _has_same_tx_lean_cycle({ref_a: contrib_a, ref_b: contrib_b})
+
+
+def test_validator_caches_repeated_ledger_lookups_within_one_transaction() -> None:
+    context_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Shared defs",
+                role=LeanRole.CONTEXT,
+                path="Cache/Defs.lean",
+                content="def k : Nat := 1\n",
+            ),
+        )
+    )
+    ledger = append(LocalArtifactLedger(), context_tx, transaction_index=0)
+    context_ref = artifact_ref(context_tx.envelopes[0])
+
+    proof_envelopes = tuple(
+        envelope(
+            _lean_contribution(
+                title=f"Proof {index}",
+                role=LeanRole.PROOF,
+                path=f"Cache/Proof{index}.lean",
+                content=f"import Cache.Defs\ntheorem p{index} : k = 1 := rfl\n",
+                declaration=f"p{index}",
+                dependencies=(context_ref,),
+            )
+        )
+        for index in range(10)
+    )
+    batch_tx = sign_transaction(envelopes=proof_envelopes, private_key=PRIVATE_KEY)
+
+    lookup_counts: dict[ArtifactRef, int] = {}
+
+    class CountingLedger:
+        def envelope_by_ref(self, reference: ArtifactRef) -> SignedEnvelope | None:
+            lookup_counts[reference] = lookup_counts.get(reference, 0) + 1
+            return ledger.envelope_by_ref(reference)
+
+    result = TransactionValidator(expected_chain_id=CHAIN_ID).validate(
+        encode_transaction(batch_tx),
+        CountingLedger(),
+    )
+
+    assert result.code is TransactionCode.ACCEPTED
+    # Each proof references context_ref, but the committed envelope is fetched & decoded only once.
+    assert lookup_counts[context_ref] == 1

@@ -84,8 +84,8 @@ def test_contribution_payload_has_fixed_canonical_encoding() -> None:
     assert payload_type is PayloadType.CONTRIBUTION
     assert payload == (
         b'{"body":"All nontrivial zeros have real part one half.",'
-        b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
-        b'"lean":null,"title":"Riemann hypothesis"}'
+        b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
+        b'"title":"Riemann hypothesis"}'
     )
     assert decode_payload(payload_type, payload) == sample_contribution()
 
@@ -115,13 +115,13 @@ def test_signed_envelope_has_fixed_signing_bytes_and_round_trips() -> None:
     assert signing_payload == (
         b'{"chain_id":"discovery-net-devnet","payload":'
         b'{"body":"All nontrivial zeros have real part one half.",'
-        b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
-        b'"lean":null,"title":"Riemann hypothesis"},"payload_type":"contribution",'
+        b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
+        b'"title":"Riemann hypothesis"},"payload_type":"contribution",'
         b'"signer_public_key":"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"}'
     )
     assert envelope.signature.hex() == (
-        "94e17d335632386fa992a4b26f3d47d984857dd00cc65096743251f99dfe61a5"
-        "535a4bb43e937328573d5f45fc72f98c9f0cd436526376b15489c3e4b7883f0a"
+        "9584f4f0a4a5ffbd3e82a8315b15013efeddbfcc12200e99542ede8f427a29a6"
+        "0869b1a5dc3aa7a217930ac28e6e06cf13094bb31a77ec49f30272f54854200a"
     )
     assert decode_envelope(encoded) == envelope
     assert verify_envelope(envelope)
@@ -133,7 +133,7 @@ def test_artifact_reference_is_canonical_cid_for_the_signed_envelope() -> None:
     reference = artifact_ref(envelope)
     cid = CID.decode(reference)
 
-    assert reference == "bafkreibmdj7vdysfablwgkwcvyxt4pyztptwqgy3cs33k7r36r7oqse3te"
+    assert reference == "bafkreib4yjvxpcf3guleuc5d65bubag3x57etiz3ximbazly7qmj23ypdy"
     assert parse_artifact_ref(reference) == reference
     assert cid.version == 1
     assert cid.base.name == "base32"
@@ -335,15 +335,48 @@ def test_structured_lean_contribution_round_trips_canonically() -> None:
     assert verify_envelope(envelope)
 
 
-def test_wire_codec_rejects_v0_1_0_payload_missing_files_and_lean() -> None:
-    v01_payload = (
-        b'{"body":"All nontrivial zeros have real part one half.",'
-        b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
-        b'"title":"Riemann hypothesis"}'
+@pytest.mark.parametrize(
+    "noncanonical_payload",
+    [
+        (
+            b'{"body":"All nontrivial zeros have real part one half.",'
+            b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
+            b'"title":"Riemann hypothesis"}'
+        ),
+        (
+            b'{"body":"All nontrivial zeros have real part one half.",'
+            b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
+            b'"lean":null,"title":"Riemann hypothesis"}'
+        ),
+        (
+            b'{"body":"All nontrivial zeros have real part one half.",'
+            b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
+            b'"lean":null,"title":"Riemann hypothesis"}'
+        ),
+    ],
+)
+def test_wire_codec_rejects_explicit_empty_files_or_null_lean_as_noncanonical(
+    noncanonical_payload: bytes,
+) -> None:
+    with pytest.raises(CodecError, match="not canonical"):
+        decode_payload(PayloadType.CONTRIBUTION, noncanonical_payload)
+
+
+def test_wire_codec_omits_lean_when_only_files_are_present() -> None:
+    contribution = Contribution(
+        kind=ContributionKind.REPRODUCTION,
+        title="Script only",
+        body="Runs checks.",
+        created_at=CREATED_AT,
+        files=(SourceFile(path="check.py", content="assert True\n"),),
     )
 
-    with pytest.raises(CodecError, match="payload fields are invalid"):
-        decode_payload(PayloadType.CONTRIBUTION, v01_payload)
+    payload_type, payload = encode_payload(contribution)
+
+    assert payload_type is PayloadType.CONTRIBUTION
+    assert b'"files":' in payload
+    assert b'"lean":' not in payload
+    assert decode_payload(payload_type, payload) == contribution
 
 
 def test_lean_spec_encoding_rejects_non_cid_references() -> None:

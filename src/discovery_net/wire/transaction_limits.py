@@ -4,6 +4,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
+from discovery_net.knowledge_graph.models import (
+    MAX_CONTRIBUTION_FILES,
+    MAX_CONTRIBUTION_FILES_TOTAL_BYTES,
+    MAX_SOURCE_FILE_SEGMENT_BYTES,
+)
+
 
 class TransactionLimit(StrEnum):
     """The protocol resource bound exceeded by a transaction."""
@@ -26,6 +32,9 @@ class _TransactionLimits:
 
     maximum_encoded_bytes: int
     maximum_artifacts: int
+    maximum_contribution_files: int = MAX_CONTRIBUTION_FILES
+    maximum_contribution_file_bytes: int = MAX_CONTRIBUTION_FILES_TOTAL_BYTES
+    maximum_source_path_segment_bytes: int = MAX_SOURCE_FILE_SEGMENT_BYTES
 
     def require_encoded_size(self, transaction: bytes) -> None:
         """Reject transaction bytes larger than the protocol maximum."""

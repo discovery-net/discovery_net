@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import resource
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import weakref
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -23,6 +28,7 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     LeanRole,
+    SourceFile,
     validate_lean_module_path,
 )
 from discovery_net.node.store.artifact_ledger_store import ArtifactLedgerSnapshot
@@ -43,8 +49,10 @@ class VerificationStatus(StrEnum):
     """The deterministic verification outcome for one Lean contribution."""
 
     VERIFIED = "verified"
+    WELL_FORMED = "well_formed"
     CONDITIONAL = "conditional"
     FAILED = "failed"
+    UNVERIFIABLE = "unverifiable"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -137,6 +145,7 @@ def snapshot_contributions(snapshot: ArtifactLedgerSnapshot) -> dict[ArtifactRef
 class _OleanEntry:
     module: str
     path: Path
+    sha256: str
 
     def to_json(self) -> dict[str, str]:
         return {"module": self.module, "path": str(self.path)}
@@ -155,8 +164,12 @@ class _VerifiedNode:
     assumption_decl_names: frozenset[str]
 
 
-class _VerificationError(RuntimeError):
-    """Internal fail-closed verification error converted into VerificationResult.FAILED."""
+class _VerificationFailure(RuntimeError):
+    """Fail-closed semantic/soundness error mapped to VerificationStatus.FAILED."""
+
+
+class _UnverifiableError(RuntimeError):
+    """Operational/environment error mapped to VerificationStatus.UNVERIFIABLE."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,16 +183,32 @@ class _ToolchainInfo:
     checker_executable: Path | None
 
 
+@dataclass(slots=True)
+class _VerificationSession:
+    lookup: ContributionLookup
+    session_dir: Path
+    trusted_store_dir: Path
+    deadline: float
+    proofs_by_target: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
+    refutations_by_target: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
+    verified_cache: dict[ArtifactRef, _VerifiedNode]
+    result_cache: dict[ArtifactRef, VerificationResult]
+    statement_discharged_cache: dict[ArtifactRef, bool]
+    statement_refuted_cache: dict[ArtifactRef, bool]
+
+
 @final
 class LeanVerifier:
     """Verifies Lean 4 contributions via isolated compilation and kernel replay."""
 
     __slots__ = (
         "__weakref__",
+        "_checker_finalizer",
         "_checker_tempdir",
         "_lean_binary",
         "_timeout_seconds",
         "_toolchain_info",
+        "_total_timeout_seconds",
     )
 
     def __init__(
@@ -187,6 +216,7 @@ class LeanVerifier:
         *,
         lean_binary: str = "lean",
         timeout_seconds: float = 60.0,
+        total_timeout_seconds: float = 300.0,
     ) -> None:
         if not isinstance(lean_binary, str) or not lean_binary.strip():
             raise ValueError("lean_binary must not be blank")
@@ -196,19 +226,29 @@ class LeanVerifier:
             or timeout_seconds <= 0
         ):
             raise ValueError("timeout_seconds must be positive")
+        if (
+            not isinstance(total_timeout_seconds, (int, float))
+            or isinstance(total_timeout_seconds, bool)
+            or total_timeout_seconds <= 0
+        ):
+            raise ValueError("total_timeout_seconds must be positive")
         self._lean_binary = lean_binary
         self._timeout_seconds = float(timeout_seconds)
+        self._total_timeout_seconds = float(total_timeout_seconds)
         self._toolchain_info: _ToolchainInfo | None = None
         self._checker_tempdir: tempfile.TemporaryDirectory[str] | None = None
-        weakref.finalize(self, _cleanup_tempdir, self)
+        self._checker_finalizer: (
+            weakref.finalize[[tempfile.TemporaryDirectory[str]], LeanVerifier] | None
+        ) = None
 
     def close(self) -> None:
         """Release any temporary files created for the compiled kernel checker."""
-        if self._checker_tempdir is not None:
-            _set_tree_writable(Path(self._checker_tempdir.name))
-            self._checker_tempdir.cleanup()
-            self._checker_tempdir = None
-            self._toolchain_info = None
+        finalizer = self._checker_finalizer
+        self._checker_finalizer = None
+        self._checker_tempdir = None
+        self._toolchain_info = None
+        if finalizer is not None:
+            finalizer()
 
     def __enter__(self) -> LeanVerifier:
         return self
@@ -227,57 +267,70 @@ class LeanVerifier:
     ) -> VerificationResult:
         """Verify one Lean contribution and resolve any assumption discharges."""
         lookup = _as_lookup(contributions)
+        proofs_by_target, refutations_by_target = _index_candidates(lookup)
+        deadline = time.monotonic() + self._total_timeout_seconds
         with tempfile.TemporaryDirectory(prefix="discovery_net_verify_") as session_root:
             session_dir = Path(session_root)
-            verified_cache: dict[ArtifactRef, _VerifiedNode] = {}
-            result_cache: dict[ArtifactRef, VerificationResult] = {}
-            return self._verify_with_discharge(
-                reference=reference,
+            trusted_store_dir = session_dir / "trusted_oleans"
+            trusted_store_dir.mkdir(parents=True, exist_ok=True)
+            session = _VerificationSession(
                 lookup=lookup,
                 session_dir=session_dir,
-                verified_cache=verified_cache,
-                result_cache=result_cache,
+                trusted_store_dir=trusted_store_dir,
+                deadline=deadline,
+                proofs_by_target=proofs_by_target,
+                refutations_by_target=refutations_by_target,
+                verified_cache={},
+                result_cache={},
+                statement_discharged_cache={},
+                statement_refuted_cache={},
+            )
+            result, _ = self._verify_with_discharge(
+                reference=reference,
+                session=session,
                 discharge_stack=frozenset(),
             )
+            return result
 
     def _verify_with_discharge(
         self,
         *,
         reference: ArtifactRef,
-        lookup: ContributionLookup,
-        session_dir: Path,
-        verified_cache: dict[ArtifactRef, _VerifiedNode],
-        result_cache: dict[ArtifactRef, VerificationResult],
+        session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
-    ) -> VerificationResult:
-        cached_result = result_cache.get(reference)
+    ) -> tuple[VerificationResult, bool]:
+        cached_result = session.result_cache.get(reference)
         if cached_result is not None:
-            return cached_result
+            return cached_result, False
 
-        contribution = lookup.get(reference)
+        contribution = session.lookup.get(reference)
         if contribution is None:
-            return VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.FAILED,
-                reason=f"artifact '{reference}' was not found",
+            return (
+                VerificationResult(
+                    artifact_ref=reference,
+                    status=VerificationStatus.FAILED,
+                    reason=f"artifact '{reference}' was not found",
+                ),
+                False,
             )
         if contribution.lean is None:
-            return VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.FAILED,
-                reason=f"artifact '{reference}' does not declare a LeanSpec",
+            return (
+                VerificationResult(
+                    artifact_ref=reference,
+                    status=VerificationStatus.FAILED,
+                    reason=f"artifact '{reference}' does not declare a LeanSpec",
+                ),
+                False,
             )
         spec = contribution.lean
 
         try:
             node = self._compile_and_verify_node(
                 reference=reference,
-                lookup=lookup,
-                session_dir=session_dir,
-                verified_cache=verified_cache,
+                session=session,
                 stack=frozenset(),
             )
-        except _VerificationError as error:
+        except _VerificationFailure as error:
             failed = VerificationResult(
                 artifact_ref=reference,
                 status=VerificationStatus.FAILED,
@@ -286,42 +339,78 @@ class LeanVerifier:
                 target=spec.target,
                 reason=str(error),
             )
-            result_cache[reference] = failed
-            return failed
+            session.result_cache[reference] = failed
+            return failed, False
+        except _UnverifiableError as error:
+            unverifiable = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.UNVERIFIABLE,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                reason=str(error),
+            )
+            session.result_cache[reference] = unverifiable
+            return unverifiable, False
+        except Exception as error:
+            unverifiable = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.UNVERIFIABLE,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                reason=f"unexpected verifier error: {error}",
+            )
+            session.result_cache[reference] = unverifiable
+            return unverifiable, False
+
+        next_stack = discharge_stack | {reference}
+
+        if spec.role is LeanRole.STATEMENT:
+            return self._finalize_statement_result(
+                reference=reference,
+                contribution=contribution,
+                node=node,
+                session=session,
+                discharge_stack=next_stack,
+            )
+
+        base_success_status = (
+            VerificationStatus.WELL_FORMED
+            if spec.role is LeanRole.CONTEXT
+            else VerificationStatus.VERIFIED
+        )
 
         if not node.transitive_assumptions:
-            verified = VerificationResult(
+            outcome = VerificationResult(
                 artifact_ref=reference,
-                status=VerificationStatus.VERIFIED,
+                status=base_success_status,
                 role=spec.role,
                 declaration=spec.declaration,
                 target=spec.target,
                 axioms=node.axioms,
             )
-            result_cache[reference] = verified
-            return verified
+            session.result_cache[reference] = outcome
+            return outcome, False
 
-        next_stack = discharge_stack | {reference}
         discharged: list[ArtifactRef] = []
         undischarged: list[ArtifactRef] = []
         refuted: list[ArtifactRef] = []
+        hit_cycle = False
 
-        all_items = lookup.all_contributions()
         for assumed_ref in node.transitive_assumptions:
-            assumed_contrib = lookup.get(assumed_ref)
+            assumed_contrib = session.lookup.get(assumed_ref)
             if assumed_contrib is None:
                 undischarged.append(assumed_ref)
                 continue
 
-            if self._is_assumption_refuted(
+            is_refuted, refute_cycle = self._is_assumption_refuted(
                 assumed_ref=assumed_ref,
-                all_items=all_items,
-                lookup=lookup,
-                session_dir=session_dir,
-                verified_cache=verified_cache,
-                result_cache=result_cache,
+                session=session,
                 discharge_stack=next_stack,
-            ):
+            )
+            hit_cycle = hit_cycle or refute_cycle
+            if is_refuted:
                 refuted.append(assumed_ref)
                 continue
 
@@ -329,15 +418,13 @@ class LeanVerifier:
                 undischarged.append(assumed_ref)
                 continue
 
-            if self._is_assumption_discharged(
+            is_discharged, discharge_cycle = self._is_assumption_discharged(
                 assumed_ref=assumed_ref,
-                all_items=all_items,
-                lookup=lookup,
-                session_dir=session_dir,
-                verified_cache=verified_cache,
-                result_cache=result_cache,
+                session=session,
                 discharge_stack=next_stack,
-            ):
+            )
+            hit_cycle = hit_cycle or discharge_cycle
+            if is_discharged:
                 discharged.append(assumed_ref)
             else:
                 undischarged.append(assumed_ref)
@@ -369,7 +456,7 @@ class LeanVerifier:
         else:
             outcome = VerificationResult(
                 artifact_ref=reference,
-                status=VerificationStatus.VERIFIED,
+                status=base_success_status,
                 role=spec.role,
                 declaration=spec.declaration,
                 target=spec.target,
@@ -377,121 +464,194 @@ class LeanVerifier:
                 discharged_assumptions=tuple(discharged),
             )
 
-        if outcome.status is VerificationStatus.VERIFIED or not discharge_stack:
-            result_cache[reference] = outcome
-        return outcome
+        if outcome.status in {VerificationStatus.VERIFIED, VerificationStatus.WELL_FORMED} or (
+            not hit_cycle
+        ):
+            session.result_cache[reference] = outcome
+        return outcome, hit_cycle
+
+    def _finalize_statement_result(
+        self,
+        *,
+        reference: ArtifactRef,
+        contribution: Contribution,
+        node: _VerifiedNode,
+        session: _VerificationSession,
+        discharge_stack: frozenset[ArtifactRef],
+    ) -> tuple[VerificationResult, bool]:
+        assert contribution.lean is not None
+        spec = contribution.lean
+        is_refuted, refute_cycle = self._is_assumption_refuted(
+            assumed_ref=reference,
+            session=session,
+            discharge_stack=discharge_stack,
+        )
+        if is_refuted:
+            failed = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.FAILED,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                axioms=node.axioms,
+                refuted_assumptions=(reference,),
+                reason=f"statement '{reference}' was refuted",
+            )
+            session.result_cache[reference] = failed
+            return failed, False
+
+        if contribution.kind is ContributionKind.AXIOM:
+            well_formed = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.WELL_FORMED,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                axioms=node.axioms,
+            )
+            if not refute_cycle:
+                session.result_cache[reference] = well_formed
+            return well_formed, refute_cycle
+
+        is_discharged, discharge_cycle = self._is_assumption_discharged(
+            assumed_ref=reference,
+            session=session,
+            discharge_stack=discharge_stack,
+        )
+        hit_cycle = refute_cycle or discharge_cycle
+        if is_discharged:
+            verified = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.VERIFIED,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                axioms=node.axioms,
+            )
+            session.result_cache[reference] = verified
+            return verified, False
+
+        well_formed = VerificationResult(
+            artifact_ref=reference,
+            status=VerificationStatus.WELL_FORMED,
+            role=spec.role,
+            declaration=spec.declaration,
+            target=spec.target,
+            axioms=node.axioms,
+        )
+        if not hit_cycle:
+            session.result_cache[reference] = well_formed
+        return well_formed, hit_cycle
 
     def _is_assumption_refuted(
         self,
         *,
         assumed_ref: ArtifactRef,
-        all_items: tuple[tuple[ArtifactRef, Contribution], ...],
-        lookup: ContributionLookup,
-        session_dir: Path,
-        verified_cache: dict[ArtifactRef, _VerifiedNode],
-        result_cache: dict[ArtifactRef, VerificationResult],
+        session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
-    ) -> bool:
-        for candidate_ref, candidate in all_items:
+    ) -> tuple[bool, bool]:
+        cached = session.statement_refuted_cache.get(assumed_ref)
+        if cached is not None:
+            return cached, False
+
+        hit_cycle = False
+        for candidate_ref in session.refutations_by_target.get(assumed_ref, ()):
             if candidate_ref in discharge_stack:
+                hit_cycle = True
                 continue
-            if (
-                candidate.lean is None
-                or candidate.lean.role is not LeanRole.REFUTATION
-                or candidate.lean.target != assumed_ref
-            ):
+            try:
+                candidate_result, cand_cycle = self._verify_with_discharge(
+                    reference=candidate_ref,
+                    session=session,
+                    discharge_stack=discharge_stack | {assumed_ref},
+                )
+            except Exception:
                 continue
-            candidate_result = self._verify_with_discharge(
-                reference=candidate_ref,
-                lookup=lookup,
-                session_dir=session_dir,
-                verified_cache=verified_cache,
-                result_cache=result_cache,
-                discharge_stack=discharge_stack | {assumed_ref},
-            )
             if candidate_result.status is VerificationStatus.VERIFIED:
-                return True
-        return False
+                session.statement_refuted_cache[assumed_ref] = True
+                return True, False
+            hit_cycle = hit_cycle or cand_cycle
+
+        if not hit_cycle:
+            session.statement_refuted_cache[assumed_ref] = False
+        return False, hit_cycle
 
     def _is_assumption_discharged(
         self,
         *,
         assumed_ref: ArtifactRef,
-        all_items: tuple[tuple[ArtifactRef, Contribution], ...],
-        lookup: ContributionLookup,
-        session_dir: Path,
-        verified_cache: dict[ArtifactRef, _VerifiedNode],
-        result_cache: dict[ArtifactRef, VerificationResult],
+        session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
-    ) -> bool:
-        for candidate_ref, candidate in all_items:
+    ) -> tuple[bool, bool]:
+        cached = session.statement_discharged_cache.get(assumed_ref)
+        if cached is not None:
+            return cached, False
+
+        hit_cycle = False
+        for candidate_ref in session.proofs_by_target.get(assumed_ref, ()):
             if candidate_ref in discharge_stack:
+                hit_cycle = True
                 continue
-            if (
-                candidate.lean is None
-                or candidate.lean.role is not LeanRole.PROOF
-                or candidate.lean.target != assumed_ref
-            ):
+            try:
+                candidate_result, cand_cycle = self._verify_with_discharge(
+                    reference=candidate_ref,
+                    session=session,
+                    discharge_stack=discharge_stack | {assumed_ref},
+                )
+            except Exception:
                 continue
-            candidate_result = self._verify_with_discharge(
-                reference=candidate_ref,
-                lookup=lookup,
-                session_dir=session_dir,
-                verified_cache=verified_cache,
-                result_cache=result_cache,
-                discharge_stack=discharge_stack | {assumed_ref},
-            )
             if candidate_result.status is VerificationStatus.VERIFIED:
-                return True
-        return False
+                session.statement_discharged_cache[assumed_ref] = True
+                return True, False
+            hit_cycle = hit_cycle or cand_cycle
+
+        if not hit_cycle:
+            session.statement_discharged_cache[assumed_ref] = False
+        return False, hit_cycle
 
     def _compile_and_verify_node(
         self,
         *,
         reference: ArtifactRef,
-        lookup: ContributionLookup,
-        session_dir: Path,
-        verified_cache: dict[ArtifactRef, _VerifiedNode],
+        session: _VerificationSession,
         stack: frozenset[ArtifactRef],
     ) -> _VerifiedNode:
-        cached = verified_cache.get(reference)
+        cached = session.verified_cache.get(reference)
         if cached is not None:
             return cached
 
         if reference in stack:
-            raise _VerificationError(f"cyclic Lean reference involving '{reference}'")
+            raise _VerificationFailure(f"cyclic Lean reference involving '{reference}'")
 
-        contribution = lookup.get(reference)
+        contribution = session.lookup.get(reference)
         if contribution is None:
-            raise _VerificationError(f"missing referenced artifact '{reference}'")
+            raise _VerificationFailure(f"missing referenced artifact '{reference}'")
         if contribution.lean is None:
-            raise _VerificationError(f"referenced artifact '{reference}' is not a Lean artifact")
+            raise _VerificationFailure(f"referenced artifact '{reference}' is not a Lean artifact")
         spec = contribution.lean
 
-        toolchain = self._ensure_toolchain()
+        toolchain = self._ensure_toolchain(deadline=session.deadline)
         _require_matching_toolchain(spec.toolchain, toolchain.version)
 
         # Enforce unique `.lean` module paths and toolchain consistency across closure
-        self._check_closure_invariants(reference, lookup, expected_toolchain=spec.toolchain)
+        self._check_closure_invariants(reference, session.lookup, expected_toolchain=spec.toolchain)
 
         next_stack = stack | {reference}
 
         # Verify transitive dependencies (CONTEXT or PROOF)
         dep_nodes: list[_VerifiedNode] = []
         for dep_ref in spec.dependencies:
-            dep_contrib = lookup.get(dep_ref)
+            dep_contrib = session.lookup.get(dep_ref)
             if dep_contrib is None:
-                raise _VerificationError(f"missing dependency '{dep_ref}'")
+                raise _VerificationFailure(f"missing dependency '{dep_ref}'")
             if dep_contrib.lean is None or dep_contrib.lean.role not in _ALLOWED_DEPENDENCY_ROLES:
-                raise _VerificationError(
+                raise _VerificationFailure(
                     f"dependency '{dep_ref}' must be a Lean context or proof artifact"
                 )
             dep_nodes.append(
                 self._compile_and_verify_node(
                     reference=dep_ref,
-                    lookup=lookup,
-                    session_dir=session_dir,
-                    verified_cache=verified_cache,
+                    session=session,
                     stack=next_stack,
                 )
             )
@@ -499,19 +659,17 @@ class LeanVerifier:
         # Verify & seal assumptions (STATEMENT)
         assumption_nodes: list[_VerifiedNode] = []
         for assumed_ref in spec.assumptions:
-            assumed_contrib = lookup.get(assumed_ref)
+            assumed_contrib = session.lookup.get(assumed_ref)
             if assumed_contrib is None:
-                raise _VerificationError(f"missing assumption '{assumed_ref}'")
+                raise _VerificationFailure(f"missing assumption '{assumed_ref}'")
             if assumed_contrib.lean is None or assumed_contrib.lean.role is not LeanRole.STATEMENT:
-                raise _VerificationError(
+                raise _VerificationFailure(
                     f"assumption '{assumed_ref}' must be a Lean statement artifact"
                 )
             assumption_nodes.append(
                 self._compile_and_verify_node(
                     reference=assumed_ref,
-                    lookup=lookup,
-                    session_dir=session_dir,
-                    verified_cache=verified_cache,
+                    session=session,
                     stack=next_stack,
                 )
             )
@@ -519,22 +677,20 @@ class LeanVerifier:
         # Verify target statement independently (if present)
         target_node: _VerifiedNode | None = None
         if spec.target is not None:
-            target_contrib = lookup.get(spec.target)
+            target_contrib = session.lookup.get(spec.target)
             if target_contrib is None:
-                raise _VerificationError(f"missing target '{spec.target}'")
+                raise _VerificationFailure(f"missing target '{spec.target}'")
             if target_contrib.lean is None or target_contrib.lean.role is not LeanRole.STATEMENT:
-                raise _VerificationError(
+                raise _VerificationFailure(
                     f"target '{spec.target}' must be a Lean statement artifact"
                 )
             if target_contrib.lean.toolchain != spec.toolchain:
-                raise _VerificationError(
+                raise _VerificationFailure(
                     f"toolchain mismatch between '{reference}' and target '{spec.target}'"
                 )
             target_node = self._compile_and_verify_node(
                 reference=spec.target,
-                lookup=lookup,
-                session_dir=session_dir,
-                verified_cache=verified_cache,
+                session=session,
                 stack=next_stack,
             )
 
@@ -553,20 +709,34 @@ class LeanVerifier:
             if assumption_node.declaration is not None:
                 assumption_decl_names.add(assumption_node.declaration)
 
-        # Compile this artifact in an isolated directory
-        artifact_dir = session_dir / f"artifact_{len(verified_cache)}_{_safe_dir_label(reference)}"
+        # Compile this artifact in a separate throwaway directory (never exposing trusted store)
+        slot_name = f"artifact_{len(session.verified_cache)}_{_safe_dir_label(reference)}"
+        trusted_artifact_dir = session.trusted_store_dir / slot_name
+        trusted_artifact_dir.mkdir(parents=True, exist_ok=True)
         self_oleans = self._compile_artifact_files(
             contribution=contribution,
             dep_oleans=dep_oleans,
-            artifact_dir=artifact_dir,
+            trusted_out_dir=trusted_artifact_dir / "compiled",
             toolchain=toolchain,
+            deadline=session.deadline,
         )
 
+        # Verify SHA-256 integrity of every upstream/target .olean before running trusted checker
+        all_checked_entries: list[_OleanEntry] = [*dep_oleans, *self_oleans]
+        if target_node is not None:
+            all_checked_entries.extend(target_node.dep_oleans)
+            all_checked_entries.extend(target_node.self_oleans)
+        _verify_olean_digests(all_checked_entries)
+
         # Run trusted kernel checker (never imports untrusted .oleans)
+        checker_work_dir = session.session_dir / f"check_{slot_name}"
+        checker_work_dir.mkdir(parents=True, exist_ok=True)
+
         if spec.role is LeanRole.CONTEXT:
             response = self._run_checker(
                 toolchain=toolchain,
-                work_dir=artifact_dir,
+                work_dir=checker_work_dir,
+                deadline=session.deadline,
                 payload={
                     "command": "verify_context",
                     "sysroot": str(toolchain.sysroot),
@@ -590,14 +760,15 @@ class LeanVerifier:
             assert spec.declaration is not None
             helper_oleans = self_oleans[:-1]
             entrypoint_olean = self_oleans[-1]
-            sealed_root = artifact_dir / "sealed"
+            sealed_root = trusted_artifact_dir / "sealed"
             sealed_out = sealed_root / Path(spec.entrypoint).with_suffix(".olean")
             sealed_out.parent.mkdir(parents=True, exist_ok=True)
-            verified_deps_dir = artifact_dir / "verified_deps_for_seal"
+            verified_deps_dir = checker_work_dir / "verified_deps_for_seal"
             _materialize_oleans(verified_deps_dir, (*dep_oleans, *helper_oleans))
             response = self._run_checker(
                 toolchain=toolchain,
-                work_dir=artifact_dir,
+                work_dir=checker_work_dir,
+                deadline=session.deadline,
                 payload={
                     "command": "verify_and_seal_statement",
                     "sysroot": str(toolchain.sysroot),
@@ -619,6 +790,7 @@ class LeanVerifier:
                 sealed_entrypoint_olean=_OleanEntry(
                     module=entrypoint_olean.module,
                     path=sealed_out,
+                    sha256=_file_sha256(sealed_out),
                 ),
                 axioms=_extract_axioms(response),
                 transitive_assumptions=tuple(sorted(transitive_assumptions_set)),
@@ -650,7 +822,8 @@ class LeanVerifier:
                 }
             response = self._run_checker(
                 toolchain=toolchain,
-                work_dir=artifact_dir,
+                work_dir=checker_work_dir,
+                deadline=session.deadline,
                 payload=request,
             )
             node = _VerifiedNode(
@@ -665,7 +838,7 @@ class LeanVerifier:
                 assumption_decl_names=frozenset(assumption_decl_names),
             )
 
-        verified_cache[reference] = node
+        session.verified_cache[reference] = node
         return node
 
     def _check_closure_invariants(
@@ -680,17 +853,17 @@ class LeanVerifier:
 
         def walk(ref: ArtifactRef, path_stack: frozenset[ArtifactRef]) -> None:
             if ref in path_stack:
-                raise _VerificationError(f"cyclic Lean dependency involving '{ref}'")
+                raise _VerificationFailure(f"cyclic Lean dependency involving '{ref}'")
             if ref in visited:
                 return
             visited.add(ref)
             contribution = lookup.get(ref)
             if contribution is None:
-                raise _VerificationError(f"missing referenced artifact '{ref}'")
+                raise _VerificationFailure(f"missing referenced artifact '{ref}'")
             if contribution.lean is None:
-                raise _VerificationError(f"referenced artifact '{ref}' has no LeanSpec")
+                raise _VerificationFailure(f"referenced artifact '{ref}' has no LeanSpec")
             if contribution.lean.toolchain != expected_toolchain:
-                raise _VerificationError(
+                raise _VerificationFailure(
                     f"toolchain mismatch: '{ref}' pins '{contribution.lean.toolchain}', "
                     f"expected '{expected_toolchain}'"
                 )
@@ -700,11 +873,11 @@ class LeanVerifier:
                 try:
                     validate_lean_module_path(source_file.path)
                 except ValueError as error:
-                    raise _VerificationError(str(error)) from error
+                    raise _VerificationFailure(str(error)) from error
                 folded = source_file.path.casefold()
                 previous = seen_paths.get(folded)
                 if previous is not None and previous[0] != ref:
-                    raise _VerificationError(
+                    raise _VerificationFailure(
                         f"Lean module path collision on '{source_file.path}' "
                         f"between '{previous[0]}' and '{ref}'"
                     )
@@ -721,41 +894,47 @@ class LeanVerifier:
         *,
         contribution: Contribution,
         dep_oleans: tuple[_OleanEntry, ...],
-        artifact_dir: Path,
+        trusted_out_dir: Path,
         toolchain: _ToolchainInfo,
+        deadline: float,
     ) -> tuple[_OleanEntry, ...]:
         assert contribution.lean is not None
-        src_dir = artifact_dir / "src"
-        out_dir = artifact_dir / "out"
-        dep_dir = artifact_dir / "deps"
-        home_dir = artifact_dir / "home"
-        src_dir.mkdir(parents=True, exist_ok=True)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        home_dir.mkdir(parents=True, exist_ok=True)
-
         lean_files = tuple(f for f in contribution.files if f.path.endswith(".lean"))
-        for source_file in lean_files:
-            destination = src_dir / source_file.path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_text(source_file.content, encoding="utf-8")
-
         ordered_paths = _order_artifact_lean_files(
             lean_files=lean_files,
             entrypoint=contribution.lean.entrypoint,
         )
 
-        _materialize_oleans(dep_dir, dep_oleans)
-        _set_tree_readonly(dep_dir)
-        try:
-            compiled: list[_OleanEntry] = []
-            lean_path = os.pathsep.join((str(toolchain.libdir), str(dep_dir), str(out_dir)))
-            clean_env = _clean_subprocess_env(lean_path=lean_path, home_dir=home_dir)
-            for rel_path in ordered_paths:
-                src_file = src_dir / rel_path
-                out_olean = out_dir / Path(rel_path).with_suffix(".olean")
-                out_olean.parent.mkdir(parents=True, exist_ok=True)
-                self._run_lean_process(
-                    args=(
+        # Throwaway directory completely separate from session_dir & trusted_store_dir.
+        # Keep read-only dependency copies in `ro_deps` outside writable `work`.
+        with tempfile.TemporaryDirectory(prefix="discovery_net_untrusted_") as untrusted_root:
+            compile_root = Path(untrusted_root).resolve()
+            ro_deps_dir = compile_root / "ro_deps"
+            work_dir = compile_root / "work"
+            src_dir = work_dir / "src"
+            out_dir = work_dir / "out"
+            home_dir = work_dir / "home"
+            ro_deps_dir.mkdir(parents=True, exist_ok=True)
+            src_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            home_dir.mkdir(parents=True, exist_ok=True)
+
+            for source_file in lean_files:
+                destination = src_dir / source_file.path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(source_file.content, encoding="utf-8")
+
+            _materialize_oleans(ro_deps_dir, dep_oleans)
+            _set_tree_readonly(ro_deps_dir)
+            try:
+                compiled: list[_OleanEntry] = []
+                lean_path = os.pathsep.join((str(toolchain.libdir), str(ro_deps_dir), str(out_dir)))
+                clean_env = _clean_subprocess_env(lean_path=lean_path, home_dir=home_dir)
+                for rel_path in ordered_paths:
+                    src_file = src_dir / rel_path
+                    out_olean = out_dir / Path(rel_path).with_suffix(".olean")
+                    out_olean.parent.mkdir(parents=True, exist_ok=True)
+                    raw_args = (
                         toolchain.lean_exe,
                         f"--root={src_dir}",
                         "-D",
@@ -765,25 +944,52 @@ class LeanVerifier:
                         "-o",
                         str(out_olean),
                         str(src_file),
-                    ),
-                    cwd=src_dir,
-                    env=clean_env,
-                    label=f"compiling '{rel_path}'",
-                )
-                compiled.append(_OleanEntry(module=_path_to_module(rel_path), path=out_olean))
-            return tuple(compiled)
-        finally:
-            _set_tree_writable(dep_dir)
+                    )
+                    sandboxed_args = _wrap_with_os_sandbox(
+                        raw_args,
+                        writable_dir=work_dir,
+                        ro_deps_dir=ro_deps_dir,
+                        sysroot=toolchain.sysroot,
+                    )
+                    self._run_lean_process(
+                        args=sandboxed_args,
+                        cwd=src_dir,
+                        env=clean_env,
+                        label=f"compiling '{rel_path}'",
+                        deadline=deadline,
+                        failure_is_unverifiable=False,
+                    )
+                    if not out_olean.is_file():
+                        raise _VerificationFailure(
+                            f"Lean did not produce expected olean for '{rel_path}'"
+                        )
+                    trusted_olean = trusted_out_dir / Path(rel_path).with_suffix(".olean")
+                    trusted_olean.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(out_olean, trusted_olean)
+                    compiled.append(
+                        _OleanEntry(
+                            module=_path_to_module(rel_path),
+                            path=trusted_olean,
+                            sha256=_file_sha256(trusted_olean),
+                        )
+                    )
+                return tuple(compiled)
+            finally:
+                _set_tree_writable(ro_deps_dir)
 
     def _run_checker(
         self,
         *,
         toolchain: _ToolchainInfo,
         work_dir: Path,
+        deadline: float,
         payload: dict[str, object],
     ) -> dict[str, object]:
         request_path = work_dir / "checker_request.json"
-        request_path.write_text(json.dumps(payload), encoding="utf-8")
+        response_path = work_dir / "checker_response.json"
+        request_payload = dict(payload)
+        request_payload["response_path"] = str(response_path)
+        request_path.write_text(json.dumps(request_payload), encoding="utf-8")
         home_dir = work_dir / "checker_home"
         home_dir.mkdir(parents=True, exist_ok=True)
         lean_path = os.pathsep.join((str(toolchain.libdir), str(toolchain.checker_dir)))
@@ -801,46 +1007,50 @@ class LeanVerifier:
                 str(toolchain.checker_runner),
                 str(request_path),
             )
-        stdout = self._run_lean_process(
+        self._run_lean_process(
             args=checker_args,
             cwd=toolchain.checker_dir,
             env=clean_env,
             label="running kernel checker",
+            deadline=deadline,
+            failure_is_unverifiable=True,
         )
-        lines = [line for line in stdout.splitlines() if line.strip()]
-        if not lines:
-            raise _VerificationError("kernel checker produced empty output")
+        if not response_path.is_file():
+            raise _UnverifiableError("kernel checker did not write a response file")
+        raw_response = response_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw_response:
+            raise _UnverifiableError("kernel checker produced an empty response")
         try:
-            decoded: object = json.loads(lines[-1])
+            decoded: object = json.loads(raw_response)
         except json.JSONDecodeError as error:
-            raise _VerificationError(
-                f"kernel checker returned malformed output: {lines[-1]}"
+            raise _UnverifiableError(
+                f"kernel checker returned malformed output: {raw_response[:200]}"
             ) from error
         if not isinstance(decoded, dict):
-            raise _VerificationError("kernel checker returned non-object JSON")
+            raise _UnverifiableError("kernel checker returned non-object JSON")
         if decoded.get("ok") is not True:
             reason = decoded.get("reason")
-            raise _VerificationError(
+            raise _VerificationFailure(
                 str(reason) if isinstance(reason, str) and reason else "kernel check failed"
             )
         return decoded
 
-    def _ensure_toolchain(self) -> _ToolchainInfo:
+    def _ensure_toolchain(self, *, deadline: float | None = None) -> _ToolchainInfo:
         if self._toolchain_info is not None:
             return self._toolchain_info
 
         version_out = self._run_simple_lean_query(("--version",))
         match = _LEAN_VERSION_RE.search(version_out)
         if match is None:
-            raise _VerificationError(f"could not parse Lean version from: {version_out.strip()}")
+            raise _UnverifiableError(f"could not parse Lean version from: {version_out.strip()}")
         version = match.group(1)
-        sysroot = Path(self._run_simple_lean_query(("--print-prefix",)).strip())
-        libdir = Path(self._run_simple_lean_query(("--print-libdir",)).strip())
+        sysroot = Path(self._run_simple_lean_query(("--print-prefix",)).strip()).resolve()
+        libdir = Path(self._run_simple_lean_query(("--print-libdir",)).strip()).resolve()
         direct_lean = sysroot / "bin" / "lean"
         lean_exe = str(direct_lean) if direct_lean.is_file() else self._lean_binary
 
         tempdir = tempfile.TemporaryDirectory(prefix="discovery_net_checker_")
-        checker_dir = Path(tempdir.name)
+        checker_dir = Path(tempdir.name).resolve()
         checker_src = checker_dir / CHECKER_MODULE_PATH
         checker_src.parent.mkdir(parents=True, exist_ok=True)
         checker_source = load_checker_lean_source()
@@ -854,6 +1064,7 @@ class LeanVerifier:
         clean_env = _clean_subprocess_env(lean_path=str(libdir), home_dir=home_dir)
         checker_executable: Path | None = None
         leanc_path = sysroot / "bin" / "leanc"
+        checker_build_timeout = max(self._timeout_seconds, 60.0)
         try:
             if leanc_path.is_file():
                 native_src = checker_dir / "DiscoveryVerify" / "NativeMain.lean"
@@ -876,6 +1087,9 @@ class LeanVerifier:
                         cwd=checker_dir,
                         env=clean_env,
                         label="emitting trusted kernel checker C code",
+                        deadline=deadline,
+                        failure_is_unverifiable=True,
+                        timeout_override=checker_build_timeout,
                     )
                     self._run_lean_process(
                         args=(
@@ -889,9 +1103,12 @@ class LeanVerifier:
                         cwd=checker_dir,
                         env=clean_env,
                         label="compiling trusted kernel checker binary",
+                        deadline=deadline,
+                        failure_is_unverifiable=True,
+                        timeout_override=checker_build_timeout,
                     )
                     checker_executable = exe_path
-                except _VerificationError:
+                except (_VerificationFailure, _UnverifiableError):
                     checker_executable = None
 
             if checker_executable is None:
@@ -906,13 +1123,17 @@ class LeanVerifier:
                     cwd=checker_dir,
                     env=clean_env,
                     label="building trusted kernel checker",
+                    deadline=deadline,
+                    failure_is_unverifiable=True,
+                    timeout_override=checker_build_timeout,
                 )
         except Exception:
-            tempdir.cleanup()
+            _cleanup_tempdir_obj(tempdir)
             raise
 
         _set_tree_readonly(checker_dir, preserve_executable=True)
         self._checker_tempdir = tempdir
+        self._checker_finalizer = weakref.finalize(self, _cleanup_tempdir_obj, tempdir)
         self._toolchain_info = _ToolchainInfo(
             version=version,
             sysroot=sysroot,
@@ -930,17 +1151,18 @@ class LeanVerifier:
                 (self._lean_binary, *flags),
                 capture_output=True,
                 check=False,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15.0,
             )
         except OSError as error:
-            raise _VerificationError(
+            raise _UnverifiableError(
                 f"Lean binary '{self._lean_binary}' is not executable: {error}"
             ) from error
         except subprocess.TimeoutExpired as error:
-            raise _VerificationError("timed out querying Lean toolchain") from error
+            raise _UnverifiableError("timed out querying Lean toolchain") from error
         if completed.returncode != 0:
-            raise _VerificationError(
+            raise _UnverifiableError(
                 f"Lean toolchain query failed: {(completed.stderr or completed.stdout).strip()}"
             )
         return completed.stdout
@@ -952,8 +1174,20 @@ class LeanVerifier:
         cwd: Path,
         env: dict[str, str],
         label: str,
+        deadline: float | None,
+        failure_is_unverifiable: bool,
+        timeout_override: float | None = None,
     ) -> str:
-        cpu_limit = max(1, math.ceil(self._timeout_seconds))
+        call_timeout = self._timeout_seconds if timeout_override is None else timeout_override
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _UnverifiableError(
+                    f"overall verification time budget exhausted before {label}"
+                )
+            call_timeout = min(call_timeout, remaining)
+
+        cpu_limit = max(1, math.ceil(call_timeout))
 
         def _apply_limits() -> None:
             soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
@@ -968,29 +1202,143 @@ class LeanVerifier:
                 env=env,
                 capture_output=True,
                 check=False,
-                text=True,
-                timeout=self._timeout_seconds,
+                encoding="utf-8",
+                errors="replace",
+                timeout=call_timeout,
                 preexec_fn=_apply_limits,
             )
         except OSError as error:
-            raise _VerificationError(f"failed {label}: {error}") from error
+            raise _UnverifiableError(f"failed {label}: {error}") from error
         except subprocess.TimeoutExpired as error:
-            raise _VerificationError(
-                f"Lean process timed out after {self._timeout_seconds:g}s while {label}"
+            raise _UnverifiableError(
+                f"Lean process timed out after {call_timeout:g}s while {label}"
             ) from error
 
         if completed.returncode != 0:
+            if completed.returncode in {-signal.SIGXCPU, 128 + signal.SIGXCPU}:
+                raise _UnverifiableError(
+                    f"Lean process timed out (CPU limit {cpu_limit}s) while {label}"
+                )
             details = (completed.stderr or completed.stdout).strip()
             snippet = details[:600] if details else f"exit code {completed.returncode}"
-            raise _VerificationError(f"Lean failed while {label}: {snippet}")
+            if failure_is_unverifiable:
+                raise _UnverifiableError(f"Lean checker error while {label}: {snippet}")
+            raise _VerificationFailure(f"Lean failed while {label}: {snippet}")
         return completed.stdout
 
 
-def _cleanup_tempdir(verifier: LeanVerifier) -> None:
-    tempdir = verifier._checker_tempdir
-    if tempdir is not None:
-        _set_tree_writable(Path(tempdir.name))
-        tempdir.cleanup()
+def _cleanup_tempdir_obj(tempdir: tempfile.TemporaryDirectory[str]) -> None:
+    _set_tree_writable(Path(tempdir.name))
+    tempdir.cleanup()
+
+
+def _index_candidates(
+    lookup: ContributionLookup,
+) -> tuple[dict[ArtifactRef, tuple[ArtifactRef, ...]], dict[ArtifactRef, tuple[ArtifactRef, ...]]]:
+    proofs: defaultdict[ArtifactRef, list[ArtifactRef]] = defaultdict(list)
+    refutations: defaultdict[ArtifactRef, list[ArtifactRef]] = defaultdict(list)
+    for ref, contrib in lookup.all_contributions():
+        if contrib.lean is None or contrib.lean.target is None:
+            continue
+        if contrib.lean.role is LeanRole.PROOF:
+            proofs[contrib.lean.target].append(ref)
+        elif contrib.lean.role is LeanRole.REFUTATION:
+            refutations[contrib.lean.target].append(ref)
+    return (
+        {target: tuple(refs) for target, refs in proofs.items()},
+        {target: tuple(refs) for target, refs in refutations.items()},
+    )
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _verify_olean_digests(entries: list[_OleanEntry]) -> None:
+    seen: set[Path] = set()
+    for entry in entries:
+        if entry.path in seen:
+            continue
+        seen.add(entry.path)
+        if not entry.path.is_file() or _file_sha256(entry.path) != entry.sha256:
+            raise _VerificationFailure(
+                f"integrity check failed for compiled module '{entry.module}'"
+            )
+
+
+def _wrap_with_os_sandbox(
+    args: tuple[str, ...],
+    *,
+    writable_dir: Path,
+    ro_deps_dir: Path,
+    sysroot: Path,
+) -> tuple[str, ...]:
+    """Run untrusted Lean compilation in an OS sandbox when available."""
+    if sys.platform == "darwin" and shutil.which("sandbox-exec") is not None:
+        profile = _macos_seatbelt_profile(
+            writable_dir=writable_dir,
+            ro_deps_dir=ro_deps_dir,
+            sysroot=sysroot,
+        )
+        return ("sandbox-exec", "-p", profile, *args)
+    if sys.platform.startswith("linux") and shutil.which("bwrap") is not None:
+        return (
+            "bwrap",
+            "--unshare-net",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            str(ro_deps_dir.resolve()),
+            str(ro_deps_dir.resolve()),
+            "--bind",
+            str(writable_dir.resolve()),
+            str(writable_dir.resolve()),
+            "--ro-bind",
+            str(sysroot.resolve()),
+            str(sysroot.resolve()),
+            "--",
+            *args,
+        )
+    return args
+
+
+def _seatbelt_quote(path: Path) -> str:
+    escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _macos_seatbelt_profile(*, writable_dir: Path, ro_deps_dir: Path, sysroot: Path) -> str:
+    # Deny-default Seatbelt profile restricting untrusted Lean elaboration:
+    # - Denies network access
+    # - Allows reading only system BSD runtime (`bsd.sb`), Lean sysroot, ro_deps, and work dir
+    # - Allows writing ONLY inside `writable_dir` and `/dev/null`
+    writable_real = writable_dir.resolve()
+    ro_deps_real = ro_deps_dir.resolve()
+    sysroot_real = sysroot.resolve()
+    return "\n".join(
+        (
+            "(version 1)",
+            "(deny default)",
+            '(import "bsd.sb")',
+            "(deny network*)",
+            "(allow process-exec process-fork)",
+            (
+                "(allow file-read* "
+                f"(subpath {_seatbelt_quote(sysroot_real)}) "
+                f"(subpath {_seatbelt_quote(ro_deps_real)}) "
+                f"(subpath {_seatbelt_quote(writable_real)}))"
+            ),
+            f'(allow file-write* (subpath {_seatbelt_quote(writable_real)}) (literal "/dev/null"))',
+        )
+    )
 
 
 def _normalize_toolchain_version(toolchain: str) -> str:
@@ -1005,7 +1353,7 @@ def _normalize_toolchain_version(toolchain: str) -> str:
 def _require_matching_toolchain(pinned: str, local_version: str) -> None:
     normalized = _normalize_toolchain_version(pinned)
     if normalized != local_version:
-        raise _VerificationError(
+        raise _UnverifiableError(
             f"toolchain mismatch: artifact pins '{pinned}' (version {normalized}), "
             f"local Lean is {local_version}"
         )
@@ -1026,20 +1374,17 @@ def _extract_imports(content: str) -> tuple[str, ...]:
 
 def _order_artifact_lean_files(
     *,
-    lean_files: tuple[object, ...],
+    lean_files: tuple[SourceFile, ...],
     entrypoint: str,
 ) -> tuple[str, ...]:
-    from discovery_net.knowledge_graph import SourceFile
-
-    typed_files = tuple(f for f in lean_files if isinstance(f, SourceFile))
-    mod_to_path = {_path_to_module(f.path): f.path for f in typed_files}
+    mod_to_path = {_path_to_module(f.path): f.path for f in lean_files}
     deps: dict[str, tuple[str, ...]] = {}
-    for source_file in typed_files:
+    for source_file in lean_files:
         local_deps = tuple(
             mod_to_path[mod] for mod in _extract_imports(source_file.content) if mod in mod_to_path
         )
         if source_file.path != entrypoint and entrypoint in local_deps:
-            raise _VerificationError(
+            raise _VerificationFailure(
                 f"helper file '{source_file.path}' must not import entrypoint '{entrypoint}'"
             )
         deps[source_file.path] = local_deps
@@ -1051,7 +1396,7 @@ def _order_artifact_lean_files(
     def visit(path: str) -> None:
         current_state = state.get(path, 0)
         if current_state == 1:
-            raise _VerificationError(f"cyclic intra-artifact Lean import involving '{path}'")
+            raise _VerificationFailure(f"cyclic intra-artifact Lean import involving '{path}'")
         if current_state == 2:
             return
         state[path] = 1
@@ -1060,7 +1405,7 @@ def _order_artifact_lean_files(
         state[path] = 2
         order.append(path)
 
-    for source_file in typed_files:
+    for source_file in lean_files:
         if source_file.path != entrypoint:
             visit(source_file.path)
     visit(entrypoint)
@@ -1078,7 +1423,7 @@ def _collect_upstream_oleans(
         existing = seen.get(entry.module)
         if existing is not None:
             if existing != entry.path:
-                raise _VerificationError(
+                raise _VerificationFailure(
                     f"conflicting compiled modules for '{entry.module}' in dependency closure"
                 )
             return

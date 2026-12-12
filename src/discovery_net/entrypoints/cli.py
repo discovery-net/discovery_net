@@ -220,6 +220,7 @@ def _verify(arguments: argparse.Namespace) -> int:
     with LeanVerifier(
         lean_binary=arguments.lean_binary,
         timeout_seconds=arguments.timeout_seconds,
+        total_timeout_seconds=arguments.total_timeout_seconds,
     ) as verifier:
         result = verifier.verify(arguments.artifact_ref, index)
     _write_output(_VerificationOutput.from_result(result))
@@ -248,7 +249,7 @@ def _load_source_files(entries: Sequence[tuple[str, Path]]) -> tuple[SourceFile,
         if target_path in seen_paths:
             raise ValueError(f"duplicate file path: {target_path}")
         seen_paths.add(target_path)
-        loaded.append(SourceFile(path=target_path, content=local_path.read_text(encoding="utf-8")))
+        loaded.append(SourceFile(path=target_path, content=local_path.read_bytes().decode("utf-8")))
     loaded.sort(key=lambda source_file: source_file.path)
     return tuple(loaded)
 
@@ -558,6 +559,12 @@ def _argument_parser() -> argparse.ArgumentParser:
         type=float,
         default=60.0,
         help="wall-clock timeout in seconds per Lean subprocess (default: 60.0)",
+    )
+    verify.add_argument(
+        "--total-timeout-seconds",
+        type=float,
+        default=300.0,
+        help="overall wall-clock verification budget in seconds (default: 300.0)",
     )
     verify.add_argument("artifact_ref", type=_artifact_reference)
     return parser

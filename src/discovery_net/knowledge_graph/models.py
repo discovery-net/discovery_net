@@ -14,12 +14,16 @@ from discovery_net.knowledge_graph.identifiers import ArtifactRef
 RESERVED_LEAN_ROOT_MODULES: Final[frozenset[str]] = frozenset(
     {"Init", "Lean", "Lake", "Std", "DiscoveryVerify"}
 )
+MAX_CONTRIBUTION_FILES: Final[int] = 32
+MAX_CONTRIBUTION_FILES_TOTAL_BYTES: Final[int] = 64 * 1024
+MAX_SOURCE_FILE_SEGMENT_BYTES: Final[int] = 255
+
 _RESERVED_LEAN_ROOTS_FOLDED: Final[frozenset[str]] = frozenset(
     name.casefold() for name in RESERVED_LEAN_ROOT_MODULES
 )
-_LEAN_MODULE_SEGMENT_RE: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_LEAN_DECL_SEGMENT_RE: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*$")
-_LEAN_TOOLCHAIN_RE: Final = re.compile(r"^[A-Za-z0-9._/:+-]+$")
+_LEAN_MODULE_SEGMENT_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LEAN_DECL_SEGMENT_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_']*")
+_LEAN_TOOLCHAIN_RE: Final = re.compile(r"[A-Za-z0-9._/:+-]+")
 
 
 def _require_non_blank(value: str, field_name: str) -> None:
@@ -50,6 +54,10 @@ def validate_source_file_path(path: str) -> None:
     for segment in segments:
         if not segment or segment in {".", ".."}:
             raise ValueError("path must not contain empty, '.', or '..' segments")
+        if len(segment.encode("utf-8")) > MAX_SOURCE_FILE_SEGMENT_BYTES:
+            raise ValueError(
+                f"path segment must not exceed {MAX_SOURCE_FILE_SEGMENT_BYTES} UTF-8 bytes"
+            )
 
 
 def validate_lean_module_path(path: str) -> None:
@@ -59,7 +67,7 @@ def validate_lean_module_path(path: str) -> None:
         raise ValueError("Lean module path must end with '.lean'")
     stem = path[: -len(".lean")]
     segments = stem.split("/")
-    if any(not _LEAN_MODULE_SEGMENT_RE.match(segment) for segment in segments):
+    if any(_LEAN_MODULE_SEGMENT_RE.fullmatch(segment) is None for segment in segments):
         raise ValueError(f"Lean module path contains an invalid module segment: {path}")
     if segments[0].casefold() in _RESERVED_LEAN_ROOTS_FOLDED:
         raise ValueError(f"Lean module path uses a reserved top-level module: {segments[0]}")
@@ -68,7 +76,7 @@ def validate_lean_module_path(path: str) -> None:
 def _validate_lean_toolchain(value: str) -> None:
     _require_non_blank(value, "toolchain")
     if (
-        not _LEAN_TOOLCHAIN_RE.match(value)
+        _LEAN_TOOLCHAIN_RE.fullmatch(value) is None
         or ".." in value
         or value.startswith("/")
         or value.endswith("/")
@@ -79,7 +87,7 @@ def _validate_lean_toolchain(value: str) -> None:
 def _validate_lean_declaration(value: str) -> None:
     _require_non_blank(value, "declaration")
     segments = value.split(".")
-    if any(not _LEAN_DECL_SEGMENT_RE.match(segment) for segment in segments):
+    if any(_LEAN_DECL_SEGMENT_RE.fullmatch(segment) is None for segment in segments):
         raise ValueError("declaration must be a valid dot-separated Lean identifier")
 
 
@@ -183,9 +191,18 @@ class Contribution:
 
         if not isinstance(self.files, tuple):
             raise TypeError("files must be a tuple")
+        if len(self.files) > MAX_CONTRIBUTION_FILES:
+            raise ValueError(f"files must not exceed {MAX_CONTRIBUTION_FILES} files")
+        total_bytes = 0
         for source_file in self.files:
             if not isinstance(source_file, SourceFile):
                 raise TypeError("files must contain SourceFile values")
+            total_bytes += len(source_file.content.encode("utf-8"))
+        if total_bytes > MAX_CONTRIBUTION_FILES_TOTAL_BYTES:
+            raise ValueError(
+                f"files total content must not exceed "
+                f"{MAX_CONTRIBUTION_FILES_TOTAL_BYTES} UTF-8 bytes"
+            )
         for previous, current in pairwise(self.files):
             if previous.path == current.path:
                 raise ValueError("files must not contain duplicate paths")

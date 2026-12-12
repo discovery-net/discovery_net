@@ -97,20 +97,15 @@ class TransactionValidator:
             for reference, artifact in zip(references, decoded_artifacts, strict=True)
             if isinstance(artifact, Contribution)
         }
+        # Cache decoded ledger lookups per transaction so repeated references stay O(tx).
+        resolved_cache: dict[ArtifactRef, Contribution | None] = dict(included_contributions)
+
         for reference, artifact in zip(references, decoded_artifacts, strict=True):
             if isinstance(artifact, ContributionRelation):
                 if (
-                    _resolve_contribution(
-                        artifact.from_contribution,
-                        artifacts,
-                        included_contributions,
-                    )
+                    _resolve_contribution(artifact.from_contribution, artifacts, resolved_cache)
                     is None
-                    or _resolve_contribution(
-                        artifact.to_contribution,
-                        artifacts,
-                        included_contributions,
-                    )
+                    or _resolve_contribution(artifact.to_contribution, artifacts, resolved_cache)
                     is None
                 ):
                     return TransactionResult(code=TransactionCode.MISSING_REFERENCE)
@@ -120,7 +115,7 @@ class TransactionValidator:
                 reference,
                 artifact,
                 artifacts,
-                included_contributions,
+                resolved_cache,
             )
             if lean_code is not None:
                 return TransactionResult(code=lean_code)
@@ -134,25 +129,25 @@ class TransactionValidator:
 def _resolve_contribution(
     reference: ArtifactRef,
     artifacts: ArtifactLedgerLookup,
-    included_contributions: dict[ArtifactRef, Contribution],
+    resolved_cache: dict[ArtifactRef, Contribution | None],
 ) -> Contribution | None:
-    included = included_contributions.get(reference)
-    if included is not None:
-        return included
+    if reference in resolved_cache:
+        return resolved_cache[reference]
     envelope = artifacts.envelope_by_ref(reference)
     if envelope is None:
+        resolved_cache[reference] = None
         return None
     decoded = decode_payload(envelope.payload_type, envelope.payload)
-    if not isinstance(decoded, Contribution):
-        return None
-    return decoded
+    result = decoded if isinstance(decoded, Contribution) else None
+    resolved_cache[reference] = result
+    return result
 
 
 def _validate_lean_references(
     reference: ArtifactRef,
     contribution: Contribution,
     artifacts: ArtifactLedgerLookup,
-    included_contributions: dict[ArtifactRef, Contribution],
+    resolved_cache: dict[ArtifactRef, Contribution | None],
 ) -> TransactionCode | None:
     spec = contribution.lean
     if spec is None:
@@ -167,21 +162,21 @@ def _validate_lean_references(
         return TransactionCode.INVALID_TRANSACTION
 
     for dep_ref in spec.dependencies:
-        target_contrib = _resolve_contribution(dep_ref, artifacts, included_contributions)
+        target_contrib = _resolve_contribution(dep_ref, artifacts, resolved_cache)
         if target_contrib is None:
             return TransactionCode.MISSING_REFERENCE
         if target_contrib.lean is None or target_contrib.lean.role not in _ALLOWED_DEPENDENCY_ROLES:
             return TransactionCode.INVALID_TRANSACTION
 
     for assumption_ref in spec.assumptions:
-        target_contrib = _resolve_contribution(assumption_ref, artifacts, included_contributions)
+        target_contrib = _resolve_contribution(assumption_ref, artifacts, resolved_cache)
         if target_contrib is None:
             return TransactionCode.MISSING_REFERENCE
         if target_contrib.lean is None or target_contrib.lean.role is not LeanRole.STATEMENT:
             return TransactionCode.INVALID_TRANSACTION
 
     if spec.target is not None:
-        target_contrib = _resolve_contribution(spec.target, artifacts, included_contributions)
+        target_contrib = _resolve_contribution(spec.target, artifacts, resolved_cache)
         if target_contrib is None:
             return TransactionCode.MISSING_REFERENCE
         if target_contrib.lean is None or target_contrib.lean.role is not LeanRole.STATEMENT:
