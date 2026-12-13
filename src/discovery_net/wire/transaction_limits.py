@@ -9,6 +9,7 @@ from discovery_net.knowledge_graph.models import (
     MAX_CONTRIBUTION_FILES_TOTAL_BYTES,
     MAX_LEAN_ASSUMPTIONS,
     MAX_LEAN_DEPENDENCIES,
+    MAX_LEAN_FILENAME_BYTES,
     MAX_SOURCE_FILE_PATH_BYTES,
     MAX_SOURCE_FILE_SEGMENT_BYTES,
 )
@@ -39,6 +40,7 @@ class _TransactionLimits:
     maximum_contribution_file_bytes: int = MAX_CONTRIBUTION_FILES_TOTAL_BYTES
     maximum_source_path_segment_bytes: int = MAX_SOURCE_FILE_SEGMENT_BYTES
     maximum_source_path_bytes: int = MAX_SOURCE_FILE_PATH_BYTES
+    maximum_lean_filename_bytes: int = MAX_LEAN_FILENAME_BYTES
     maximum_lean_dependencies: int = MAX_LEAN_DEPENDENCIES
     maximum_lean_assumptions: int = MAX_LEAN_ASSUMPTIONS
 

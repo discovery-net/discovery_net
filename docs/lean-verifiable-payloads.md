@@ -61,6 +61,7 @@ To keep on-ledger contributions bounded and deterministic across all nodes:
 - Maximum files per contribution: **`32`** (`MAX_CONTRIBUTION_FILES`)
 - Maximum total UTF-8 content bytes across `files`: **`64 KiB` (`65,536` bytes)** (`MAX_CONTRIBUTION_FILES_TOTAL_BYTES`)
 - Maximum UTF-8 bytes per path segment: **`255` bytes** (`MAX_SOURCE_FILE_SEGMENT_BYTES`, POSIX `NAME_MAX`)
+- Maximum UTF-8 bytes for a `.lean` filename (final path segment): **`232` bytes** (`MAX_LEAN_FILENAME_BYTES`, leaving headroom below `NAME_MAX` for `.olean.private`, `.olean.server`, and Lean temporary compiler output files)
 - Maximum total UTF-8 bytes per file path: **`512` bytes** (`MAX_SOURCE_FILE_PATH_BYTES`, avoiding macOS/Linux `PATH_MAX` divergence)
 - Maximum `LeanSpec.dependencies`: **`64`** (`MAX_LEAN_DEPENDENCIES`)
 - Maximum `LeanSpec.assumptions`: **`64`** (`MAX_LEAN_ASSUMPTIONS`)
@@ -110,4 +111,23 @@ CometBFT ABCI transaction validation stays fast, pure, and deterministic — **n
    - `statement` artifacts are verified for kernel `type : Prop` and pure types, then sealed via `Lean.writeModule` into a `.olean` containing only verified helper definitions plus `axiom <decl> : <type>`.
    - `proof` targeting `A` checks symmetric kernel definitional equality (`Environment.addDeclCore` with bijective `levelParams` renaming and zero metavariables) inside a unified check environment that deduplicates identical helper definitions copied from `A` and supports post-theorem helper lemmas referencing the main theorem.
    - `refutation` targeting `A` resolves any universe-level parameters (grounding unassigned level metavariables to `Level.zero`) and verifies the constructed refutation term (`T.{ls...} → False`) directly in the Lean 4 kernel (`Environment.addDeclCore`).
-6. **Linear memoized assumption discharge & crash isolation:** Memoizes context-independent statement/proof verdicts with cycle-hit tracking (preventing exponential blowup on layered open assumptions while remaining exact on cycles) and isolates per-candidate verification errors so one bad candidate cannot crash verification of other proofs.
+6. **Linear memoized assumption discharge & crash isolation:** Memoizes context-independent statement/proof verdicts with cycle-hit tracking (preventing exponential blowup on layered open assumptions while remaining exact on cycles) and isolates per-candidate verification errors so one bad candidate cannot crash verification of other proofs. If no candidate discharges/refutes a statement and at least one candidate was `unverifiable` (e.g., hit a timeout or environment error), the inconclusive reason is surfaced as `unverifiable` on the statement and any dependent proofs.
+7. **Lean 4 `module` system support:** When a Lean file uses the `module` header (e.g. `public theorem`), the verifier copies (`O_NOFOLLOW`), SHA-256 verifies, and loads `.olean`, `.olean.server`, and `.olean.private` via `Lean.readModuleDataParts`, auditing imports and forbidden extensions across all parts while replaying the complete kernel constants from `.olean.private`.
+
+## CLI Verification & Agent Guidance
+
+Submit Lean contributions with `--file TARGET_PATH=LOCAL_FILE` (repeatable) and `--lean-*` flags, and verify committed artifacts read-only against a local SQLite ledger:
+
+```bash
+# Default mode: exits 0 for `verified` OR `well_formed` (e.g., valid context, axiom, or open conjecture)
+discovery-net verify --ledger-path ./ledger.sqlite <artifact_ref>
+
+# Strict mode: exits 0 ONLY when status is strictly `verified`
+discovery-net verify --ledger-path ./ledger.sqlite --require-verified <artifact_ref>
+```
+
+### Important Rules for Autonomous Agents & CI
+
+- **Use `--require-verified` when checking whether a claim is proved:** Without `--require-verified`, an unproven open conjecture (`role: "statement"`) or `context` returns `"status": "well_formed"` with exit code `0`. With `--require-verified`, `"well_formed"` exits `1`, so only unconditionally discharged proofs, proved statements, and verified refutations exit `0`.
+- **Always inspect `role` and `target` in the JSON output:** A verified `refutation` (`role: "refutation"`, `status: "verified"`) also exits `0`—even with `--require-verified`—because the refutation proof itself succeeded, meaning `target` was **disproved**, not proved. Never infer that `target` is true solely from a `0` exit code without checking `role` and `target`.
+- **Distinguish `well_formed` / `conditional` from `unverifiable`:** `"status": "unverifiable"` (exit `1`) means verification could not complete on this machine (e.g., missing `lean`, missing/blocked OS sandbox, toolchain mismatch, or a candidate proof hit `--timeout-seconds` / `--total-timeout-seconds`). Check `reason` before treating a claim as unproven.

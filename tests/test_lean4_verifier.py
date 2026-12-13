@@ -2042,3 +2042,45 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
     ):
         assert mock_verifier.verify(stmt, store).status is VerificationStatus.VERIFIED
         assert mock_verifier.verify(downstream, store).status is VerificationStatus.VERIFIED
+
+
+def test_review_15_max_length_lean_filename_verifies_for_plain_and_module_files(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    """232-byte `.lean` filenames must compile cleanly with room for `.olean.private`."""
+    from discovery_net.knowledge_graph import MAX_LEAN_FILENAME_BYTES
+
+    store: dict[ArtifactRef, Contribution] = {}
+    long_plain = ("P" * (MAX_LEAN_FILENAME_BYTES - len(".lean"))) + ".lean"
+    long_mod = ("M" * (MAX_LEAN_FILENAME_BYTES - len(".lean"))) + ".lean"
+
+    plain_ref = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Max-length plain Lean filename",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(path=f"Review15/{long_plain}", content="theorem ok : True := trivial\n"),
+        ),
+        entrypoint=f"Review15/{long_plain}",
+        declaration="ok",
+    )
+    mod_ref = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Max-length module Lean filename",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path=f"Review15/{long_mod}",
+                content="module\n\npublic theorem okMod : True := trivial\n",
+            ),
+        ),
+        entrypoint=f"Review15/{long_mod}",
+        declaration="okMod",
+    )
+    assert verifier.verify(plain_ref, store).status is VerificationStatus.VERIFIED
+    assert verifier.verify(mod_ref, store).status is VerificationStatus.VERIFIED

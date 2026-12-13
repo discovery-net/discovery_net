@@ -7,6 +7,7 @@ from discovery_net.knowledge_graph import (
     MAX_CONTRIBUTION_FILES_TOTAL_BYTES,
     MAX_LEAN_ASSUMPTIONS,
     MAX_LEAN_DEPENDENCIES,
+    MAX_LEAN_FILENAME_BYTES,
     MAX_SOURCE_FILE_PATH_BYTES,
     MAX_SOURCE_FILE_SEGMENT_BYTES,
     ArtifactRef,
@@ -451,3 +452,17 @@ def test_lean_spec_enforces_reference_caps_and_rejects_root_or_underscore_segmen
                 entrypoint="Topic/Claim.lean",
                 declaration=bad_decl,
             )
+
+    max_lean_name = ("A" * (MAX_LEAN_FILENAME_BYTES - len(".lean"))) + ".lean"
+    assert len(max_lean_name.encode("utf-8")) == MAX_LEAN_FILENAME_BYTES
+    LeanSpec(
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.CONTEXT,
+        entrypoint=f"Topic/{max_lean_name}",
+    )
+    with pytest.raises(ValueError, match=f"{MAX_LEAN_FILENAME_BYTES} UTF-8 bytes"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.CONTEXT,
+            entrypoint=f"Topic/A{max_lean_name}",
+        )

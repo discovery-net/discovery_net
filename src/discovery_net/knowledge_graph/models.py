@@ -18,6 +18,7 @@ MAX_CONTRIBUTION_FILES: Final[int] = 32
 MAX_CONTRIBUTION_FILES_TOTAL_BYTES: Final[int] = 64 * 1024
 MAX_SOURCE_FILE_SEGMENT_BYTES: Final[int] = 255
 MAX_SOURCE_FILE_PATH_BYTES: Final[int] = 512
+MAX_LEAN_FILENAME_BYTES: Final[int] = 232
 MAX_LEAN_DEPENDENCIES: Final[int] = 64
 MAX_LEAN_ASSUMPTIONS: Final[int] = 64
 
@@ -71,6 +72,9 @@ def validate_lean_module_path(path: str) -> None:
     validate_source_file_path(path)
     if not path.endswith(".lean"):
         raise ValueError("Lean module path must end with '.lean'")
+    filename = path.rsplit("/", maxsplit=1)[-1]
+    if len(filename.encode("utf-8")) > MAX_LEAN_FILENAME_BYTES:
+        raise ValueError(f"Lean filename must not exceed {MAX_LEAN_FILENAME_BYTES} UTF-8 bytes")
     stem = path[: -len(".lean")]
     segments = stem.split("/")
     if any(
