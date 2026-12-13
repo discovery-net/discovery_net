@@ -82,16 +82,35 @@ private def checkImports (md : ModuleData) (modName : Name) (allowedWorkspace : 
       throw s!"module '{modName}' imports disallowed module '{imp.module}'"
   return sysroot
 
-private def collectSysrootImports (oleans : Array OleanEntry) : IO (Array Import) := do
+private def readFullModuleData (path : String) :
+    IO (Except String (ModuleData × Array ModuleData)) := do
+  let mFile := System.FilePath.mk path
+  let (main, _) ← readModuleData mFile
+  if !main.isModule then
+    return .ok (main, #[main])
+  let sFile := OLeanLevel.server.adjustFileName mFile
+  let pFile := OLeanLevel.private.adjustFileName mFile
+  if !(← sFile.pathExists) || !(← pFile.pathExists) then
+    return .error s!"module '{path}' is missing .olean.server or .olean.private companion files"
+  let parts ← readModuleDataParts #[mFile, sFile, pFile]
+  let allMds := parts.map (·.1)
+  match parts[2]? with
+  | some (priv, _) => return .ok (priv, allMds)
+  | none => return .error s!"module '{path}' failed to load .olean.private companion data"
+
+private def collectSysrootImports (oleans : Array OleanEntry) : IO (Except String (Array Import)) := do
   let mut seen : Std.HashSet Name := Std.HashSet.ofList [`Init]
   let mut imports : Array Import := #[{ module := `Init }]
   for entry in oleans do
-    let (md, _) ← readModuleData entry.path
-    for imp in md.imports do
-      if isTrustedSysrootModule imp.module && !seen.contains imp.module then
-        seen := seen.insert imp.module
-        imports := imports.push { module := imp.module }
-  return imports
+    match ← readFullModuleData entry.path with
+    | .error err => return .error err
+    | .ok (_, allMds) =>
+      for md in allMds do
+        for imp in md.imports do
+          if isTrustedSysrootModule imp.module && !seen.contains imp.module then
+            seen := seen.insert imp.module
+            imports := imports.push { module := imp.module }
+  return .ok imports
 
 private def replayOleanIntoEnv
     (env : Environment)
@@ -100,11 +119,15 @@ private def replayOleanIntoEnv
     (enforceUserRules : Bool)
     (skipDecl? : Option Name := none) :
     IO (Except String (Environment × Array ConstantInfo × Option ConstantInfo)) := do
-  let (md, _) ← readModuleData entry.path
-  if let .error err := checkForbiddenExtensions md entry.moduleName then
-    return .error err
-  if let .error err := checkImports md entry.moduleName allowedWorkspace then
-    return .error err
+  let (md, allMds) ←
+    match ← readFullModuleData entry.path with
+    | .error err => return .error err
+    | .ok res => pure res
+  for partMd in allMds do
+    if let .error err := checkForbiddenExtensions partMd entry.moduleName then
+      return .error err
+    if let .error err := checkImports partMd entry.moduleName allowedWorkspace then
+      return .error err
   let mut safeDefnNames : Std.HashSet Name := {}
   for c in md.constants do
     match c with
@@ -422,14 +445,16 @@ private partial def collectLocalNeededAux
         collectLocalNeededAux localMap (constantRefs ci ++ extra ++ rest) visited' acc'
 
 private def collectSelfLocalConstants (oleans : Array OleanEntry) :
-    IO (Std.HashMap Name ConstantInfo) := do
+    IO (Except String (Std.HashMap Name ConstantInfo)) := do
   let mut localMap : Std.HashMap Name ConstantInfo := {}
   for entry in oleans do
-    let (md, _) ← readModuleData entry.path
-    for c in md.constants do
-      if !c.isUnsafe && !c.isPartial then
-        localMap := localMap.insert c.name c
-  return localMap
+    match ← readFullModuleData entry.path with
+    | .error err => return .error err
+    | .ok (md, _) =>
+      for c in md.constants do
+        if !c.isUnsafe && !c.isPartial then
+          localMap := localMap.insert c.name c
+  return .ok localMap
 
 private def constantsCompatible (a : ConstantInfo) (b : ConstantInfo) : Bool :=
   if a == b then
@@ -466,7 +491,12 @@ private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit :
     | failJson resp? "invalid allowed_assumptions"
 
   initSearchPath (System.FilePath.mk sysroot)
-  let sysrootImports ← collectSysrootImports (depOleans ++ selfOleans)
+  let sysrootImports ←
+    match ← collectSysrootImports (depOleans ++ selfOleans) with
+    | .error err =>
+      failJson resp? err
+      return
+    | .ok imps => pure imps
   let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
 
   match ← replaySequence baseEnv depOleans {} false with
@@ -512,7 +542,12 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
 
   initSearchPath (System.FilePath.mk sysroot)
   let allOle := depOleans ++ helperOleans ++ #[entrypointOlean]
-  let sysrootImports ← collectSysrootImports allOle
+  let sysrootImports ←
+    match ← collectSysrootImports allOle with
+    | .error err =>
+      failJson resp? err
+      return
+    | .ok imps => pure imps
   let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
 
   match ← replaySequence baseEnv depOleans {} false with
@@ -614,8 +649,19 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
             | failJson resp? "missing verified_olean_dirs"
           let extraPaths := oleanDirs.toList.map System.FilePath.mk
           initSearchPath (System.FilePath.mk sysroot) extraPaths
-          let (entryMd, _) ← readModuleData entrypointOlean.path
-          let sealImports := entryMd.imports.map (fun imp => { module := imp.module : Import })
+          let (_, entryAllMds) ←
+            match ← readFullModuleData entrypointOlean.path with
+            | .error err =>
+              failJson resp? err
+              return
+            | .ok res => pure res
+          let mut seenSealImp : Std.HashSet Name := {}
+          let mut sealImports : Array Import := #[]
+          for partMd in entryAllMds do
+            for imp in partMd.imports do
+              if !seenSealImp.contains imp.module then
+                seenSealImp := seenSealImp.insert imp.module
+                sealImports := sealImports.push { module := imp.module }
           let mut sealEnv ← importModules sealImports {} 0 (loadExts := false)
           sealEnv := sealEnv.setMainModule entrypointOlean.moduleName
           let mut helperMap : Std.HashMap Name ConstantInfo := {}
@@ -673,7 +719,12 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
     targetDeclName := parseName tDecl
 
   let allForSysroot := depOleans ++ selfOleans ++ targetDepOleans ++ targetSelfOleans
-  let sysrootImports ← collectSysrootImports allForSysroot
+  let sysrootImports ←
+    match ← collectSysrootImports allForSysroot with
+    | .error err =>
+      failJson resp? err
+      return
+    | .ok imps => pure imps
   let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
 
   -- Step 1: Verify Proof artifact in complete isolation
@@ -701,7 +752,12 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
       | _ => pure ()
 
       let entrypoint := selfOleans.back!
-      let (entryMd, _) ← readModuleData entrypoint.path
+      let (entryMd, _) ←
+        match ← readFullModuleData entrypoint.path with
+        | .error err =>
+          failJson resp? err
+          return
+        | .ok res => pure res
       if !entryMd.constants.any (fun c => c.name == declName) then
         failJson resp? s!"declaration '{declName}' not found in entrypoint '{entrypoint.moduleName}'"
         return
@@ -788,11 +844,21 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
           match ← replaySequence baseEnv mergedDeps {} false with
           | .error err => failJson resp? s!"check environment dependency replay failed: {err}"
           | .ok (checkEnv0, _, _) =>
-            let tLocalMap ← collectSelfLocalConstants targetSelfOleans
+            let tLocalMap ←
+              match ← collectSelfLocalConstants targetSelfOleans with
+              | .error err =>
+                failJson resp? err
+                return
+              | .ok m => pure m
             let tNeeded :=
               (collectLocalNeededAux tLocalMap targetInfo.type.getUsedConstants.toList {} {})
                 |>.erase targetDeclName
-            let pLocalMap ← collectSelfLocalConstants selfOleans
+            let pLocalMap ←
+              match ← collectSelfLocalConstants selfOleans with
+              | .error err =>
+                failJson resp? err
+                return
+              | .ok m => pure m
             let pNeeded :=
               (collectLocalNeededAux pLocalMap proofInfo.type.getUsedConstants.toList {} {})
                 |>.erase declName

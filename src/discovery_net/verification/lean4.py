@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import resource
 import shutil
 import signal
 import stat
@@ -16,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import weakref
 from collections import defaultdict
 from collections.abc import Mapping
@@ -42,9 +42,20 @@ from discovery_net.verification._checker_source import (
 from discovery_net.wire import artifact_ref as envelope_artifact_ref
 from discovery_net.wire import decode_payload
 
+_resource: types.ModuleType | None
+try:
+    import resource as _resource_module
+except ImportError:  # pragma: no cover - Windows
+    _resource = None
+else:
+    _resource = _resource_module
+
 _LEAN_VERSION_RE: Final = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)")
-_IMPORT_LINE_RE: Final = re.compile(r"^\s*(?:(?:public|private)\s+)?import\s+([A-Za-z0-9_.]+)")
+_IMPORT_LINE_RE: Final = re.compile(
+    r"^\s*(?:(?:public|private)\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z0-9_.]+)"
+)
 _ALLOWED_DEPENDENCY_ROLES: Final = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
+_OLEAN_MODULE_SIDECAR_SUFFIXES: Final[tuple[str, ...]] = (".server", ".private")
 _BUDGET_EXHAUSTED_MARKER: Final = "overall verification time budget exhausted"
 _LINUX_BWRAP_SYSTEM_RO_PATHS: Final[tuple[str, ...]] = (
     "/usr",
@@ -161,6 +172,7 @@ class _OleanEntry:
     module: str
     path: Path
     sha256: str
+    sidecars: tuple[tuple[str, Path, str], ...] = ()
 
     def to_json(self) -> dict[str, str]:
         return {"module": self.module, "path": str(self.path)}
@@ -416,10 +428,12 @@ class LeanVerifier:
                 session.result_cache[reference] = outcome
                 return outcome, False
 
-            discharged, undischarged, refuted, hit_cycle = self._evaluate_assumptions(
-                assumptions=node.transitive_assumptions,
-                session=session,
-                discharge_stack=next_stack,
+            discharged, undischarged, refuted, inconclusive_reasons, hit_cycle = (
+                self._evaluate_assumptions(
+                    assumptions=node.transitive_assumptions,
+                    session=session,
+                    discharge_stack=next_stack,
+                )
             )
         except _UnverifiableError as error:
             unverifiable = VerificationResult(
@@ -446,6 +460,18 @@ class LeanVerifier:
                 refuted_assumptions=refuted,
                 reason=f"assumed statement refuted: {', '.join(refuted)}",
             )
+        elif inconclusive_reasons:
+            outcome = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.UNVERIFIABLE,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                axioms=node.axioms,
+                undischarged_assumptions=undischarged,
+                discharged_assumptions=discharged,
+                reason="; ".join(inconclusive_reasons),
+            )
         elif undischarged:
             outcome = VerificationResult(
                 artifact_ref=reference,
@@ -469,7 +495,7 @@ class LeanVerifier:
             )
 
         if outcome.status in {VerificationStatus.VERIFIED, VerificationStatus.WELL_FORMED} or (
-            not hit_cycle
+            outcome.status is not VerificationStatus.UNVERIFIABLE and not hit_cycle
         ):
             session.result_cache[reference] = outcome
         return outcome, hit_cycle
@@ -480,10 +506,17 @@ class LeanVerifier:
         assumptions: tuple[ArtifactRef, ...],
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
-    ) -> tuple[tuple[ArtifactRef, ...], tuple[ArtifactRef, ...], tuple[ArtifactRef, ...], bool]:
+    ) -> tuple[
+        tuple[ArtifactRef, ...],
+        tuple[ArtifactRef, ...],
+        tuple[ArtifactRef, ...],
+        tuple[str, ...],
+        bool,
+    ]:
         discharged: list[ArtifactRef] = []
         undischarged: list[ArtifactRef] = []
         refuted: list[ArtifactRef] = []
+        inconclusive_reasons: list[str] = []
         hit_cycle = False
 
         for assumed_ref in assumptions:
@@ -493,7 +526,7 @@ class LeanVerifier:
                 undischarged.append(assumed_ref)
                 continue
 
-            is_refuted, refute_cycle = self._is_assumption_refuted(
+            is_refuted, refute_cycle, refute_inconclusive = self._is_assumption_refuted(
                 assumed_ref=assumed_ref,
                 session=session,
                 discharge_stack=discharge_stack,
@@ -502,12 +535,16 @@ class LeanVerifier:
             if is_refuted:
                 refuted.append(assumed_ref)
                 continue
+            if refute_inconclusive is not None:
+                inconclusive_reasons.append(refute_inconclusive)
+                undischarged.append(assumed_ref)
+                continue
 
             if assumed_contrib.kind is ContributionKind.AXIOM:
                 undischarged.append(assumed_ref)
                 continue
 
-            is_discharged, discharge_cycle = self._is_assumption_discharged(
+            is_discharged, discharge_cycle, discharge_inconclusive = self._is_assumption_discharged(
                 assumed_ref=assumed_ref,
                 session=session,
                 discharge_stack=discharge_stack,
@@ -516,9 +553,17 @@ class LeanVerifier:
             if is_discharged:
                 discharged.append(assumed_ref)
             else:
+                if discharge_inconclusive is not None:
+                    inconclusive_reasons.append(discharge_inconclusive)
                 undischarged.append(assumed_ref)
 
-        return tuple(discharged), tuple(undischarged), tuple(refuted), hit_cycle
+        return (
+            tuple(discharged),
+            tuple(undischarged),
+            tuple(refuted),
+            tuple(inconclusive_reasons),
+            hit_cycle,
+        )
 
     def _finalize_statement_result(
         self,
@@ -531,7 +576,7 @@ class LeanVerifier:
     ) -> tuple[VerificationResult, bool]:
         assert contribution.lean is not None
         spec = contribution.lean
-        is_refuted, refute_cycle = self._is_assumption_refuted(
+        is_refuted, refute_cycle, refute_inconclusive = self._is_assumption_refuted(
             assumed_ref=reference,
             session=session,
             discharge_stack=discharge_stack,
@@ -553,12 +598,14 @@ class LeanVerifier:
         dep_discharged: tuple[ArtifactRef, ...] = ()
         dep_undischarged: tuple[ArtifactRef, ...] = ()
         dep_refuted: tuple[ArtifactRef, ...] = ()
+        dep_inconclusive: tuple[str, ...] = ()
         dep_cycle = False
         if node.transitive_assumptions:
             (
                 dep_discharged,
                 dep_undischarged,
                 dep_refuted,
+                dep_inconclusive,
                 dep_cycle,
             ) = self._evaluate_assumptions(
                 assumptions=node.transitive_assumptions,
@@ -581,6 +628,21 @@ class LeanVerifier:
                 if not (refute_cycle or dep_cycle):
                     session.result_cache[reference] = failed
                 return failed, refute_cycle or dep_cycle
+            if dep_inconclusive:
+                return (
+                    VerificationResult(
+                        artifact_ref=reference,
+                        status=VerificationStatus.UNVERIFIABLE,
+                        role=spec.role,
+                        declaration=spec.declaration,
+                        target=spec.target,
+                        axioms=node.axioms,
+                        undischarged_assumptions=dep_undischarged,
+                        discharged_assumptions=dep_discharged,
+                        reason="; ".join(dep_inconclusive),
+                    ),
+                    refute_cycle or dep_cycle,
+                )
             if dep_undischarged:
                 conditional = VerificationResult(
                     artifact_ref=reference,
@@ -596,6 +658,21 @@ class LeanVerifier:
                     session.result_cache[reference] = conditional
                 return conditional, refute_cycle or dep_cycle
 
+        if refute_inconclusive is not None:
+            return (
+                VerificationResult(
+                    artifact_ref=reference,
+                    status=VerificationStatus.UNVERIFIABLE,
+                    role=spec.role,
+                    declaration=spec.declaration,
+                    target=spec.target,
+                    axioms=node.axioms,
+                    discharged_assumptions=dep_discharged,
+                    reason=refute_inconclusive,
+                ),
+                refute_cycle or dep_cycle,
+            )
+
         if contribution.kind is ContributionKind.AXIOM:
             well_formed = VerificationResult(
                 artifact_ref=reference,
@@ -610,7 +687,7 @@ class LeanVerifier:
                 session.result_cache[reference] = well_formed
             return well_formed, refute_cycle or dep_cycle
 
-        is_discharged, discharge_cycle = self._is_assumption_discharged(
+        is_discharged, discharge_cycle, discharge_inconclusive = self._is_assumption_discharged(
             assumed_ref=reference,
             session=session,
             discharge_stack=discharge_stack,
@@ -628,6 +705,21 @@ class LeanVerifier:
             )
             session.result_cache[reference] = verified
             return verified, False
+
+        if discharge_inconclusive is not None:
+            return (
+                VerificationResult(
+                    artifact_ref=reference,
+                    status=VerificationStatus.UNVERIFIABLE,
+                    role=spec.role,
+                    declaration=spec.declaration,
+                    target=spec.target,
+                    axioms=node.axioms,
+                    discharged_assumptions=dep_discharged,
+                    reason=discharge_inconclusive,
+                ),
+                hit_cycle,
+            )
 
         well_formed = VerificationResult(
             artifact_ref=reference,
@@ -648,12 +740,13 @@ class LeanVerifier:
         assumed_ref: ArtifactRef,
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, str | None]:
         cached = session.statement_refuted_cache.get(assumed_ref)
         if cached is not None:
-            return cached, False
+            return cached, False, None
 
         hit_cycle = False
+        first_inconclusive: str | None = None
         for candidate_ref in session.refutations_by_target.get(assumed_ref, ()):
             _check_session_deadline(session)
             if candidate_ref in discharge_stack:
@@ -672,19 +765,21 @@ class LeanVerifier:
                 continue
             if candidate_result.status is VerificationStatus.VERIFIED:
                 session.statement_refuted_cache[assumed_ref] = True
-                return True, False
+                return True, False, None
             _check_session_deadline(session)
-            if (
-                candidate_result.status is VerificationStatus.UNVERIFIABLE
-                and candidate_result.reason is not None
-                and _BUDGET_EXHAUSTED_MARKER in candidate_result.reason
-            ):
-                raise _UnverifiableError(candidate_result.reason)
+            if candidate_result.status is VerificationStatus.UNVERIFIABLE:
+                detail = candidate_result.reason or "unverifiable candidate refutation"
+                if _BUDGET_EXHAUSTED_MARKER in detail:
+                    raise _UnverifiableError(detail)
+                if first_inconclusive is None:
+                    first_inconclusive = (
+                        f"inconclusive refutation '{candidate_ref}' for '{assumed_ref}': {detail}"
+                    )
             hit_cycle = hit_cycle or cand_cycle
 
-        if not hit_cycle:
+        if not hit_cycle and first_inconclusive is None:
             session.statement_refuted_cache[assumed_ref] = False
-        return False, hit_cycle
+        return False, hit_cycle, first_inconclusive
 
     def _is_assumption_discharged(
         self,
@@ -692,12 +787,13 @@ class LeanVerifier:
         assumed_ref: ArtifactRef,
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, str | None]:
         cached = session.statement_discharged_cache.get(assumed_ref)
         if cached is not None:
-            return cached, False
+            return cached, False, None
 
         hit_cycle = False
+        first_inconclusive: str | None = None
         for candidate_ref in session.proofs_by_target.get(assumed_ref, ()):
             _check_session_deadline(session)
             if candidate_ref in discharge_stack:
@@ -716,19 +812,21 @@ class LeanVerifier:
                 continue
             if candidate_result.status is VerificationStatus.VERIFIED:
                 session.statement_discharged_cache[assumed_ref] = True
-                return True, False
+                return True, False, None
             _check_session_deadline(session)
-            if (
-                candidate_result.status is VerificationStatus.UNVERIFIABLE
-                and candidate_result.reason is not None
-                and _BUDGET_EXHAUSTED_MARKER in candidate_result.reason
-            ):
-                raise _UnverifiableError(candidate_result.reason)
+            if candidate_result.status is VerificationStatus.UNVERIFIABLE:
+                detail = candidate_result.reason or "unverifiable candidate proof"
+                if _BUDGET_EXHAUSTED_MARKER in detail:
+                    raise _UnverifiableError(detail)
+                if first_inconclusive is None:
+                    first_inconclusive = (
+                        f"inconclusive proof '{candidate_ref}' for '{assumed_ref}': {detail}"
+                    )
             hit_cycle = hit_cycle or cand_cycle
 
-        if not hit_cycle:
+        if not hit_cycle and first_inconclusive is None:
             session.statement_discharged_cache[assumed_ref] = False
-        return False, hit_cycle
+        return False, hit_cycle, first_inconclusive
 
     def _compile_and_verify_node(
         self,
@@ -1095,11 +1193,26 @@ class LeanVerifier:
                         root_dir=out_dir,
                         rel_path=rel_path,
                     )
+                    sidecars: list[tuple[str, Path, str]] = []
+                    for suffix in _OLEAN_MODULE_SIDECAR_SUFFIXES:
+                        out_sidecar = out_olean.with_name(out_olean.name + suffix)
+                        if out_sidecar.exists() or out_sidecar.is_symlink():
+                            trusted_sidecar = trusted_olean.with_name(trusted_olean.name + suffix)
+                            _copy_regular_file_nofollow(
+                                out_sidecar,
+                                trusted_sidecar,
+                                root_dir=out_dir,
+                                rel_path=f"{rel_path}{suffix}",
+                            )
+                            sidecars.append(
+                                (suffix, trusted_sidecar, _file_sha256(trusted_sidecar))
+                            )
                     compiled.append(
                         _OleanEntry(
                             module=_path_to_module(rel_path),
                             path=trusted_olean,
                             sha256=_file_sha256(trusted_olean),
+                            sidecars=tuple(sidecars),
                         )
                     )
                 return tuple(compiled)
@@ -1363,11 +1476,17 @@ class LeanVerifier:
 
         cpu_limit = max(1, math.ceil(call_timeout))
 
-        def _apply_limits() -> None:
-            soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
-            target = cpu_limit if hard == resource.RLIM_INFINITY else min(cpu_limit, hard)
-            if soft == resource.RLIM_INFINITY or target < soft:
-                resource.setrlimit(resource.RLIMIT_CPU, (target, hard))
+        preexec: object | None = None
+        if _resource is not None and os.name == "posix":
+            res_mod = _resource
+
+            def _apply_limits() -> None:
+                soft, hard = res_mod.getrlimit(res_mod.RLIMIT_CPU)
+                target = cpu_limit if hard == res_mod.RLIM_INFINITY else min(cpu_limit, hard)
+                if soft == res_mod.RLIM_INFINITY or target < soft:
+                    res_mod.setrlimit(res_mod.RLIMIT_CPU, (target, hard))
+
+            preexec = _apply_limits
 
         proc: subprocess.Popen[str] | None = None
         try:
@@ -1379,8 +1498,8 @@ class LeanVerifier:
                 stderr=subprocess.PIPE,
                 encoding="utf-8",
                 errors="replace",
-                start_new_session=True,
-                preexec_fn=_apply_limits,
+                start_new_session=(os.name == "posix"),
+                preexec_fn=preexec if callable(preexec) else None,
             )
             stdout, stderr = proc.communicate(timeout=call_timeout)
             returncode = proc.returncode
@@ -1395,7 +1514,8 @@ class LeanVerifier:
                 _kill_process_group(proc)
 
         if returncode != 0:
-            if returncode in {-signal.SIGXCPU, 128 + signal.SIGXCPU}:
+            sigxcpu = getattr(signal, "SIGXCPU", None)
+            if isinstance(sigxcpu, int) and returncode in {-sigxcpu, 128 + sigxcpu}:
                 raise _UnverifiableError(
                     f"Lean process timed out (CPU limit {cpu_limit}s) while {label}"
                 )
@@ -1444,6 +1564,11 @@ def _verify_olean_digests(entries: list[_OleanEntry]) -> None:
             raise _VerificationFailure(
                 f"integrity check failed for compiled module '{entry.module}'"
             )
+        for suffix, sidecar_path, sidecar_sha256 in entry.sidecars:
+            if not sidecar_path.is_file() or _file_sha256(sidecar_path) != sidecar_sha256:
+                raise _VerificationFailure(
+                    f"integrity check failed for compiled module '{entry.module}' ({suffix})"
+                )
 
 
 def _check_session_deadline(session: _VerificationSession) -> None:
@@ -1452,8 +1577,11 @@ def _check_session_deadline(session: _VerificationSession) -> None:
 
 
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if callable(killpg) and isinstance(sigkill, int):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            killpg(proc.pid, sigkill)
     if proc.poll() is None:
         with contextlib.suppress(OSError):
             proc.kill()
@@ -1704,6 +1832,8 @@ def _materialize_oleans(target_dir: Path, entries: tuple[_OleanEntry, ...]) -> N
         destination = target_dir / rel_path
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(entry.path, destination)
+        for suffix, sidecar_path, _ in entry.sidecars:
+            shutil.copyfile(sidecar_path, destination.with_name(destination.name + suffix))
 
 
 def _set_tree_readonly(root: Path, *, preserve_executable: bool = False) -> None:

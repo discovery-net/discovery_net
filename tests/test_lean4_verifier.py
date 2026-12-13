@@ -1814,3 +1814,231 @@ def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: 
         # Must NOT bind host root `/` read-only (which would expose $HOME secrets).
         for idx in range(len(wrapped) - 2):
             assert not (wrapped[idx] == "--ro-bind" and wrapped[idx + 1] == "/")
+
+
+def test_review_13_lean_module_system_public_theorem_and_attacks(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    """Lean 4 `module` files with `public theorem` must verify via `.olean.private`."""
+    store: dict[ArtifactRef, Contribution] = {}
+
+    standalone_mod = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Standalone module public theorem",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review13/Standalone.lean",
+                content="module\n\npublic theorem modProof : 2 + 2 = 4 := rfl\n",
+            ),
+        ),
+        entrypoint="Review13/Standalone.lean",
+        declaration="modProof",
+    )
+    standalone_res = verifier.verify(standalone_mod, store)
+    assert standalone_res.status is VerificationStatus.VERIFIED, standalone_res.reason
+
+    mod_ctx = _register(
+        store,
+        kind=ContributionKind.FORMALIZATION,
+        title="Module context",
+        toolchain=toolchain,
+        role=LeanRole.CONTEXT,
+        files=(
+            SourceFile(
+                path="Review13/Defs.lean",
+                content="module\n\n@[expose] public def dbl (n : Nat) : Nat := n + n\n",
+            ),
+        ),
+        entrypoint="Review13/Defs.lean",
+    )
+    assert verifier.verify(mod_ctx, store).status is VerificationStatus.WELL_FORMED
+
+    mod_stmt = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="Module statement",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(
+                path="Review13/Claim.lean",
+                content=(
+                    "module\n\n"
+                    "public import Review13.Defs\n\n"
+                    "public theorem dblTwo : dbl 2 = 4 := by sorry\n"
+                ),
+            ),
+        ),
+        entrypoint="Review13/Claim.lean",
+        declaration="dblTwo",
+        dependencies=(mod_ctx,),
+    )
+    assert verifier.verify(mod_stmt, store).status is VerificationStatus.WELL_FORMED
+
+    mod_proof = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Module proof of statement",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review13/Proof.lean",
+                content=(
+                    "module\n\n"
+                    "public import Review13.Defs\n\n"
+                    "public theorem dblTwoProof : dbl 2 = 4 := rfl\n"
+                ),
+            ),
+        ),
+        entrypoint="Review13/Proof.lean",
+        declaration="dblTwoProof",
+        target=mod_stmt,
+        dependencies=(mod_ctx,),
+    )
+    assert verifier.verify(mod_proof, store).status is VerificationStatus.VERIFIED
+    assert verifier.verify(mod_stmt, store).status is VerificationStatus.VERIFIED
+
+    # Attack: `module` proof using `sorry` must still FAIL (not pass as axiom stub!).
+    mod_sorry = _register(
+        store,
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Module proof with sorry",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review13/FakeSorry.lean",
+                content="module\n\npublic theorem fake : False := by sorry\n",
+            ),
+        ),
+        entrypoint="Review13/FakeSorry.lean",
+        declaration="fake",
+    )
+    sorry_res = verifier.verify(mod_sorry, store)
+    assert sorry_res.status is VerificationStatus.FAILED
+    assert sorry_res.reason is not None and "sorryAx" in sorry_res.reason
+
+    # Attack: `module` proof smuggling `private import Lean` must still FAIL.
+    mod_priv_lean = _register(
+        store,
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Module proof with private import Lean",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review13/PrivLean.lean",
+                content="module\n\nimport Lean\n\npublic theorem ok : True := trivial\n",
+            ),
+        ),
+        entrypoint="Review13/PrivLean.lean",
+        declaration="ok",
+    )
+    priv_lean_res = verifier.verify(mod_priv_lean, store)
+    assert priv_lean_res.status is VerificationStatus.FAILED
+    assert priv_lean_res.reason is not None and "disallowed module" in priv_lean_res.reason
+
+
+def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
+    from unittest.mock import patch
+
+    from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
+
+    store: dict[ArtifactRef, Contribution] = {}
+    tc = "leanprover/lean4:v4.36.0"
+    stmt = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="Statement with slow proof",
+        toolchain=tc,
+        role=LeanRole.STATEMENT,
+        files=(SourceFile(path="Review14/S.lean", content="theorem s : True := by sorry\n"),),
+        entrypoint="Review14/S.lean",
+        declaration="s",
+    )
+    timed_out_proof = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Proof hitting per-process timeout",
+        toolchain=tc,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(path="Review14/SlowP.lean", content="theorem slowP : True := trivial\n"),
+        ),
+        entrypoint="Review14/SlowP.lean",
+        declaration="slowP",
+        target=stmt,
+    )
+    downstream = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Downstream assuming S",
+        toolchain=tc,
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Review14/Down.lean", content="theorem down : True := trivial\n"),),
+        entrypoint="Review14/Down.lean",
+        declaration="down",
+        assumptions=(stmt,),
+    )
+
+    def fake_compile(
+        _self: LeanVerifier,
+        *,
+        reference: ArtifactRef,
+        session: object,
+        stack: frozenset[ArtifactRef],
+    ) -> _VerifiedNode:
+        del session, stack
+        if reference == timed_out_proof:
+            raise _UnverifiableError("Lean process timed out after 60s while compiling")
+        contrib = store[reference]
+        assert contrib.lean is not None
+        return _VerifiedNode(
+            ref=reference,
+            role=contrib.lean.role,
+            declaration=contrib.lean.declaration,
+            self_oleans=(),
+            dep_oleans=(),
+            sealed_entrypoint_olean=None,
+            axioms=(),
+            transitive_assumptions=contrib.lean.assumptions,
+            assumption_decl_names=frozenset(),
+        )
+
+    with (
+        LeanVerifier() as mock_verifier,
+        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
+    ):
+        stmt_res = mock_verifier.verify(stmt, store)
+        down_res = mock_verifier.verify(downstream, store)
+
+    assert stmt_res.status is VerificationStatus.UNVERIFIABLE
+    assert stmt_res.reason is not None and "timed out after 60s" in stmt_res.reason
+    assert down_res.status is VerificationStatus.UNVERIFIABLE
+    assert down_res.reason is not None and "timed out after 60s" in down_res.reason
+
+    # Adding a second valid proof must still discharge S and unblock downstream!
+    _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Fast valid proof",
+        toolchain=tc,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(path="Review14/FastP.lean", content="theorem fastP : True := trivial\n"),
+        ),
+        entrypoint="Review14/FastP.lean",
+        declaration="fastP",
+        target=stmt,
+    )
+    with (
+        LeanVerifier() as mock_verifier,
+        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
+    ):
+        assert mock_verifier.verify(stmt, store).status is VerificationStatus.VERIFIED
+        assert mock_verifier.verify(downstream, store).status is VerificationStatus.VERIFIED
