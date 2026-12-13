@@ -59,12 +59,13 @@ class SeedArtifactLedgerReader:
         )
 
 
-def seeded_inspector_service() -> InspectorService:
+def seeded_inspector_service(*, verify_lean: bool = False) -> InspectorService:
     """Build an inspector service backed entirely by deterministic seed data."""
     snapshot = seed_ledger_snapshot()
     return InspectorService(
         node_source=SeedNodeObservationSource(observation=_seed_node(snapshot.height)),
         ledger_reader=SeedArtifactLedgerReader(snapshot=snapshot),
+        verify_lean=verify_lean,
     )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from functools import partial
 from http import HTTPStatus
@@ -17,8 +18,9 @@ from discovery_net.inspector.service import InspectorService
 from discovery_net.wire import parse_artifact_ref
 
 _STATIC_TYPES: Final = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/classic/": ("index.html", "text/html; charset=utf-8"),
+    "/": ("dashboard/index.html", "text/html; charset=utf-8"),
+    "/index.html": ("dashboard/index.html", "text/html; charset=utf-8"),
     "/inspector.css": ("inspector.css", "text/css; charset=utf-8"),
     "/inspector.js": ("inspector.js", "text/javascript; charset=utf-8"),
     "/vendor/cytoscape/cytoscape.min.js": (
@@ -48,7 +50,7 @@ _STATIC_TYPES: Final = {
 }
 _CONTENT_SECURITY_POLICY: Final = (
     "default-src 'none'; script-src 'self'; style-src 'self'; "
-    "font-src 'self'; img-src 'self' data:; connect-src 'self'; "
+    "worker-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; "
     "base-uri 'none'; frame-ancestors 'none'"
 )
 _KATEX_FONT_TYPES: Final = {
@@ -62,7 +64,7 @@ _KATEX_FONT_TYPES: Final = {
 class InspectorServer:
     """Hosts one local read-only inspector service and its browser interface."""
 
-    __slots__ = ("_server",)
+    __slots__ = ("_server", "_service")
 
     def __init__(
         self,
@@ -82,6 +84,7 @@ class InspectorServer:
         if not 0 <= listen_port <= 65535:
             raise ValueError("listen_port must be between 0 and 65535")
 
+        self._service = service
         handler = partial(_InspectorRequestHandler, service=service)
         self._server = ThreadingHTTPServer((listen_host, listen_port), handler)
 
@@ -110,6 +113,7 @@ class InspectorServer:
 
     def __exit__(self, *_error: object) -> None:
         self._server.server_close()
+        self._service.close()
 
 
 class _InspectorRequestHandler(BaseHTTPRequestHandler):
@@ -128,6 +132,9 @@ class _InspectorRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/node":
             self._model(self._service.node_snapshot)
             return
+        if path == "/api/lean":
+            self._model(self._service.lean_snapshot)
+            return
         if path == "/api/graph":
             self._graph(request.query)
             return
@@ -138,16 +145,21 @@ class _InspectorRequestHandler(BaseHTTPRequestHandler):
         if path.startswith(contribution_prefix):
             self._contribution(path.removeprefix(contribution_prefix))
             return
-        static = _STATIC_TYPES.get(path)
+        static = _STATIC_TYPES.get(path) or _dashboard_asset(path)
         if static is None:
             static = _katex_font(path)
         if static is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
         name, content_type = static
+        try:
+            content = _static_resource(name)
+        except FileNotFoundError:
+            self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
         self._response(
             HTTPStatus.OK,
-            _static_resource(name),
+            content,
             content_type=content_type,
             cache_control="no-cache",
         )
@@ -256,6 +268,23 @@ class _InspectorRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
+
+
+_ASSET_TYPES: Final = {
+    "js": "text/javascript; charset=utf-8",
+    "css": "text/css; charset=utf-8",
+    "woff": "font/woff",
+    "woff2": "font/woff2",
+    "svg": "image/svg+xml",
+}
+
+
+def _dashboard_asset(path: str) -> tuple[str, str] | None:
+    # Only let the browser address emitted files, never arbitrary package paths.
+    match = re.fullmatch(r"/dashboard/assets/[a-zA-Z0-9_.-]+\.(js|css|woff2?|svg)", path)
+    if match is None:
+        return None
+    return path[1:], _ASSET_TYPES[match[1]]
 
 
 def _static_resource(name: str) -> bytes:

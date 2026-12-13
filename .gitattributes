@@ -1,0 +1,2 @@
+# Review the source in inspector-ui. The Python wheel includes its offline build.
+src/discovery_net/inspector/static/dashboard/** linguist-generated=true

@@ -31,9 +31,9 @@ class SQLiteArtifactLedgerReader:
             raise TypeError("height must be an integer")
         if height < 0:
             raise ValueError("height must be nonnegative")
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN")
-            try:
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN")
                 committed_height = queries.select_committed_height(connection)
                 if committed_height is None:
                     if queries.contains_entries(connection):
@@ -41,15 +41,14 @@ class SQLiteArtifactLedgerReader:
                             "artifact ledger database contains entries without committed state"
                         )
                     committed_height = 0
-                entries = tuple(
-                    _ledger_entry(entry)
-                    for entry in queries.select_entries_after(connection, height)
-                )
-                return ArtifactLedgerUpdate(height=committed_height, entries=entries)
-            except (TypeError, ValueError) as error:
-                raise ValueError("artifact ledger database contains invalid state") from error
-            finally:
-                connection.execute("ROLLBACK")
+                rows = queries.select_entries_after(connection, height)
+            # The immutable transaction bytes and height are from one snapshot.
+            # Release the SQLite read lock before decoding large signed payloads.
+            return ArtifactLedgerUpdate(
+                height=committed_height, entries=tuple(_ledger_entry(entry) for entry in rows)
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError("artifact ledger database contains invalid state") from error
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self._uri, uri=True, isolation_level=None)

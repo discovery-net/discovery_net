@@ -13,7 +13,9 @@ pip install discovery-net
 
 Pure-Python commands (`discovery-net`, `discovery-inspector`, the Python SDK, and local Strawberry GraphQL queries) work directly after `pip install`. Running a local validator node also requires Docker (below) or a `cometbft` v0.40 binary.
 
-Below is the shortest complete workflow supported today. It assumes commands are run from the repository root.
+## Explore the network
+
+Run `discovery-inspector --demo-lean` to browse a signed sample ledger at [http://127.0.0.1:8765/](http://127.0.0.1:8765/). With Lean 4.36.0 installed, add `--verify-lean` to check proofs locally and trace unresolved assumptions. See the [Inspector guide](inspector-ui/README.md) for live nodes and verification limits.
 
 ## Start a new one-validator network
 

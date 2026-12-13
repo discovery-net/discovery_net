@@ -1,0 +1,79 @@
+.subject-chart {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 295px;
+}
+.subject-chart .panel-header {
+  gap: 18px;
+}
+.subject-chart h2 {
+  flex-shrink: 0;
+}
+.subject-chart .panel-header span {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.sc-plot {
+  display: flex;
+  position: relative;
+  flex: 1;
+  margin: 17px 27px 45px 58px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.sc-tick {
+  width: 100%;
+  height: 1px;
+  position: absolute;
+  left: 0;
+  background: repeating-linear-gradient(90deg, var(--line) 0 3px, transparent 3px 6px);
+  pointer-events: none;
+}
+.sc-tick span {
+  position: absolute;
+  right: calc(100% + 10px);
+  transform: translateY(-50%);
+}
+.sc-plot button {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  position: relative;
+  height: 100%;
+}
+.sc-plot button i {
+  width: 70%;
+  border-radius: 3px 3px 0 0;
+  transition: opacity 110ms;
+}
+.sc-plot button span {
+  position: absolute;
+  bottom: -26px;
+}
+@media (max-width: 600px) {
+  .subject-chart .panel-header {
+    height: 74px;
+    align-items: start;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+  }
+  .subject-chart .panel-header span {
+    max-width: 100%;
+  }
+  .sc-plot {
+    margin: 8px 15px 44px 43px;
+    font-size: 10px;
+  }
+  .sc-plot button i {
+    width: 76%;
+    border-radius: 1px;
+  }
+}
