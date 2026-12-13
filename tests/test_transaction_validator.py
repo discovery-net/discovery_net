@@ -7,10 +7,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from discovery_net.knowledge_graph import (
     Artifact,
+    ArtifactRef,
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 from discovery_net.node import (
     AppendOutcome,
@@ -20,6 +24,7 @@ from discovery_net.node import (
     TransactionResult,
     TransactionValidator,
 )
+from discovery_net.node.transaction_validator import _has_same_tx_lean_cycle
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
     SignedEnvelope,
@@ -304,3 +309,268 @@ def test_relation_endpoints_must_be_contributions_not_other_relation_artifacts()
 def test_validator_requires_a_nonblank_chain_id(chain_id: str) -> None:
     with pytest.raises(ValueError, match="expected_chain_id"):
         TransactionValidator(expected_chain_id=chain_id)
+
+
+def _lean_contribution(
+    *,
+    title: str,
+    role: LeanRole,
+    path: str,
+    content: str,
+    declaration: str | None = None,
+    target: ArtifactRef | None = None,
+    dependencies: tuple[ArtifactRef, ...] = (),
+    assumptions: tuple[ArtifactRef, ...] = (),
+) -> Contribution:
+    return Contribution(
+        kind=ContributionKind.FORMALIZATION,
+        title=title,
+        body="",
+        created_at=CREATED_AT,
+        files=(SourceFile(path=path, content=content),),
+        lean=LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=role,
+            entrypoint=path,
+            declaration=declaration,
+            target=target,
+            dependencies=dependencies,
+            assumptions=assumptions,
+        ),
+    )
+
+
+def test_accepts_same_transaction_context_statement_and_proof_chain() -> None:
+    context_env = envelope(
+        _lean_contribution(
+            title="Shared defs",
+            role=LeanRole.CONTEXT,
+            path="Topic/Defs.lean",
+            content="def myVal : Nat := 1\n",
+        )
+    )
+    context_ref = artifact_ref(context_env)
+    statement_env = envelope(
+        _lean_contribution(
+            title="Claim A",
+            role=LeanRole.STATEMENT,
+            path="Topic/ClaimA.lean",
+            content="import Topic.Defs\ntheorem claimA : myVal = 1 := by sorry\n",
+            declaration="claimA",
+            dependencies=(context_ref,),
+        )
+    )
+    statement_ref = artifact_ref(statement_env)
+    proof_env = envelope(
+        _lean_contribution(
+            title="Proof of A",
+            role=LeanRole.PROOF,
+            path="Topic/ProofA.lean",
+            content="import Topic.Defs\ntheorem proofA : myVal = 1 := rfl\n",
+            declaration="proofA",
+            target=statement_ref,
+            dependencies=(context_ref,),
+        )
+    )
+    transaction = sign_transaction(
+        envelopes=(context_env, statement_env, proof_env),
+        private_key=PRIVATE_KEY,
+    )
+
+    assert validate(encode_transaction(transaction)).code is TransactionCode.ACCEPTED
+
+
+def test_rejects_missing_lean_dependency_target_or_assumption() -> None:
+    missing_ref = artifact_ref(envelope(contribution("Uncommitted")))
+
+    for role, kwargs in (
+        (
+            LeanRole.PROOF,
+            {"declaration": "p", "dependencies": (missing_ref,)},
+        ),
+        (
+            LeanRole.PROOF,
+            {"declaration": "p", "assumptions": (missing_ref,)},
+        ),
+        (
+            LeanRole.REFUTATION,
+            {"declaration": "r", "target": missing_ref},
+        ),
+    ):
+        tx = signed_transaction(
+            (
+                _lean_contribution(
+                    title="Missing ref",
+                    role=role,
+                    path="Topic/Missing.lean",
+                    content="theorem p : True := trivial\n",
+                    **kwargs,
+                ),
+            )
+        )
+        assert validate(encode_transaction(tx)).code is TransactionCode.MISSING_REFERENCE
+
+
+def test_rejects_lean_dependency_pointing_to_non_lean_or_statement() -> None:
+    prose_tx = signed_transaction((contribution("Plain prose"),))
+    statement_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Claim A",
+                role=LeanRole.STATEMENT,
+                path="Topic/ClaimA.lean",
+                content="theorem claimA : True := by sorry\n",
+                declaration="claimA",
+            ),
+        )
+    )
+    ledger = append(LocalArtifactLedger(), prose_tx, transaction_index=0)
+    ledger = append(ledger, statement_tx, transaction_index=1)
+    prose_ref = artifact_ref(prose_tx.envelopes[0])
+    statement_ref = artifact_ref(statement_tx.envelopes[0])
+
+    for bad_dep in (prose_ref, statement_ref):
+        tx = signed_transaction(
+            (
+                _lean_contribution(
+                    title="Bad dep",
+                    role=LeanRole.PROOF,
+                    path="Topic/BadDep.lean",
+                    content="theorem p : True := trivial\n",
+                    declaration="p",
+                    dependencies=(bad_dep,),
+                ),
+            )
+        )
+        assert validate(encode_transaction(tx), ledger).code is TransactionCode.INVALID_TRANSACTION
+
+
+def test_rejects_lean_target_or_assumption_pointing_to_context_or_proof() -> None:
+    context_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Defs",
+                role=LeanRole.CONTEXT,
+                path="Topic/Defs.lean",
+                content="def x : Nat := 1\n",
+            ),
+        )
+    )
+    proof_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Standalone proof",
+                role=LeanRole.PROOF,
+                path="Topic/P.lean",
+                content="theorem p : True := trivial\n",
+                declaration="p",
+            ),
+        )
+    )
+    ledger = append(LocalArtifactLedger(), context_tx, transaction_index=0)
+    ledger = append(ledger, proof_tx, transaction_index=1)
+    context_ref = artifact_ref(context_tx.envelopes[0])
+    proof_ref = artifact_ref(proof_tx.envelopes[0])
+
+    for bad_ref in (context_ref, proof_ref):
+        bad_target_tx = signed_transaction(
+            (
+                _lean_contribution(
+                    title="Bad target",
+                    role=LeanRole.PROOF,
+                    path="Topic/BadTarget.lean",
+                    content="theorem q : True := trivial\n",
+                    declaration="q",
+                    target=bad_ref,
+                ),
+            )
+        )
+        bad_assumption_tx = signed_transaction(
+            (
+                _lean_contribution(
+                    title="Bad assumption",
+                    role=LeanRole.PROOF,
+                    path="Topic/BadAssume.lean",
+                    content="theorem q : True := trivial\n",
+                    declaration="q",
+                    assumptions=(bad_ref,),
+                ),
+            )
+        )
+        assert (
+            validate(encode_transaction(bad_target_tx), ledger).code
+            is TransactionCode.INVALID_TRANSACTION
+        )
+        assert (
+            validate(encode_transaction(bad_assumption_tx), ledger).code
+            is TransactionCode.INVALID_TRANSACTION
+        )
+
+
+def test_same_tx_lean_cycle_detector_catches_mutual_references() -> None:
+    ref_a = ArtifactRef("bafkreibm6jg3ux5qumhcn2b3flc3tyu6dmlb4xa7u5bf44yegnrjhc4yeq")
+    ref_b = ArtifactRef("bafkreif2akiscaildc3up25n4nhiiu5cl2f3l5xptmm5x4ncug5ue5o3am")
+    contrib_a = _lean_contribution(
+        title="A",
+        role=LeanRole.PROOF,
+        path="Cycle/A.lean",
+        content="theorem a : True := trivial\n",
+        declaration="a",
+        dependencies=(ref_b,),
+    )
+    contrib_b = _lean_contribution(
+        title="B",
+        role=LeanRole.PROOF,
+        path="Cycle/B.lean",
+        content="theorem b : True := trivial\n",
+        declaration="b",
+        dependencies=(ref_a,),
+    )
+
+    assert _has_same_tx_lean_cycle({ref_a: contrib_a, ref_b: contrib_b})
+
+
+def test_validator_caches_repeated_ledger_lookups_within_one_transaction() -> None:
+    context_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Shared defs",
+                role=LeanRole.CONTEXT,
+                path="Cache/Defs.lean",
+                content="def k : Nat := 1\n",
+            ),
+        )
+    )
+    ledger = append(LocalArtifactLedger(), context_tx, transaction_index=0)
+    context_ref = artifact_ref(context_tx.envelopes[0])
+
+    proof_envelopes = tuple(
+        envelope(
+            _lean_contribution(
+                title=f"Proof {index}",
+                role=LeanRole.PROOF,
+                path=f"Cache/Proof{index}.lean",
+                content=f"import Cache.Defs\ntheorem p{index} : k = 1 := rfl\n",
+                declaration=f"p{index}",
+                dependencies=(context_ref,),
+            )
+        )
+        for index in range(10)
+    )
+    batch_tx = sign_transaction(envelopes=proof_envelopes, private_key=PRIVATE_KEY)
+
+    lookup_counts: dict[ArtifactRef, int] = {}
+
+    class CountingLedger:
+        def envelope_by_ref(self, reference: ArtifactRef) -> SignedEnvelope | None:
+            lookup_counts[reference] = lookup_counts.get(reference, 0) + 1
+            return ledger.envelope_by_ref(reference)
+
+    result = TransactionValidator(expected_chain_id=CHAIN_ID).validate(
+        encode_transaction(batch_tx),
+        CountingLedger(),
+    )
+
+    assert result.code is TransactionCode.ACCEPTED
+    # Each proof references context_ref, but the committed envelope is fetched & decoded only once.
+    assert lookup_counts[context_ref] == 1

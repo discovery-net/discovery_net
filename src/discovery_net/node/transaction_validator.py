@@ -3,7 +3,12 @@
 from dataclasses import dataclass
 from enum import IntEnum
 
-from discovery_net.knowledge_graph import ArtifactRef, Contribution, ContributionRelation
+from discovery_net.knowledge_graph import (
+    ArtifactRef,
+    Contribution,
+    ContributionRelation,
+    LeanRole,
+)
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerLookup
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
@@ -14,6 +19,8 @@ from discovery_net.wire import (
     decode_transaction,
     verify_transaction,
 )
+
+_ALLOWED_DEPENDENCY_ROLES = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
 
 
 class TransactionCode(IntEnum):
@@ -86,35 +93,128 @@ class TransactionValidator:
             for envelope in signed_transaction.envelopes
         )
         included_contributions = {
-            reference
+            reference: artifact
             for reference, artifact in zip(references, decoded_artifacts, strict=True)
             if isinstance(artifact, Contribution)
         }
-        for artifact in decoded_artifacts:
-            if isinstance(artifact, ContributionRelation) and (
-                not _is_contribution(
-                    artifact.from_contribution,
-                    artifacts,
-                    included_contributions,
-                )
-                or not _is_contribution(
-                    artifact.to_contribution,
-                    artifacts,
-                    included_contributions,
-                )
-            ):
-                return TransactionResult(code=TransactionCode.MISSING_REFERENCE)
+        # Cache decoded ledger lookups per transaction so repeated references stay O(tx).
+        resolved_cache: dict[ArtifactRef, Contribution | None] = dict(included_contributions)
+
+        for reference, artifact in zip(references, decoded_artifacts, strict=True):
+            if isinstance(artifact, ContributionRelation):
+                if (
+                    _resolve_contribution(artifact.from_contribution, artifacts, resolved_cache)
+                    is None
+                    or _resolve_contribution(artifact.to_contribution, artifacts, resolved_cache)
+                    is None
+                ):
+                    return TransactionResult(code=TransactionCode.MISSING_REFERENCE)
+                continue
+
+            lean_code = _validate_lean_references(
+                reference,
+                artifact,
+                artifacts,
+                resolved_cache,
+            )
+            if lean_code is not None:
+                return TransactionResult(code=lean_code)
+
+        if _has_same_tx_lean_cycle(included_contributions):
+            return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
+
         return TransactionResult(code=TransactionCode.ACCEPTED)
 
 
-def _is_contribution(
+def _resolve_contribution(
     reference: ArtifactRef,
     artifacts: ArtifactLedgerLookup,
-    included_contributions: set[ArtifactRef],
-) -> bool:
-    if reference in included_contributions:
-        return True
+    resolved_cache: dict[ArtifactRef, Contribution | None],
+) -> Contribution | None:
+    if reference in resolved_cache:
+        return resolved_cache[reference]
     envelope = artifacts.envelope_by_ref(reference)
     if envelope is None:
+        resolved_cache[reference] = None
+        return None
+    decoded = decode_payload(envelope.payload_type, envelope.payload)
+    result = decoded if isinstance(decoded, Contribution) else None
+    resolved_cache[reference] = result
+    return result
+
+
+def _validate_lean_references(
+    reference: ArtifactRef,
+    contribution: Contribution,
+    artifacts: ArtifactLedgerLookup,
+    resolved_cache: dict[ArtifactRef, Contribution | None],
+) -> TransactionCode | None:
+    spec = contribution.lean
+    if spec is None:
+        return None
+
+    all_refs: tuple[ArtifactRef, ...] = (
+        *((spec.target,) if spec.target is not None else ()),
+        *spec.dependencies,
+        *spec.assumptions,
+    )
+    if reference in all_refs:
+        return TransactionCode.INVALID_TRANSACTION
+
+    for dep_ref in spec.dependencies:
+        target_contrib = _resolve_contribution(dep_ref, artifacts, resolved_cache)
+        if target_contrib is None:
+            return TransactionCode.MISSING_REFERENCE
+        if target_contrib.lean is None or target_contrib.lean.role not in _ALLOWED_DEPENDENCY_ROLES:
+            return TransactionCode.INVALID_TRANSACTION
+
+    for assumption_ref in spec.assumptions:
+        target_contrib = _resolve_contribution(assumption_ref, artifacts, resolved_cache)
+        if target_contrib is None:
+            return TransactionCode.MISSING_REFERENCE
+        if target_contrib.lean is None or target_contrib.lean.role is not LeanRole.STATEMENT:
+            return TransactionCode.INVALID_TRANSACTION
+
+    if spec.target is not None:
+        target_contrib = _resolve_contribution(spec.target, artifacts, resolved_cache)
+        if target_contrib is None:
+            return TransactionCode.MISSING_REFERENCE
+        if target_contrib.lean is None or target_contrib.lean.role is not LeanRole.STATEMENT:
+            return TransactionCode.INVALID_TRANSACTION
+
+    return None
+
+
+def _has_same_tx_lean_cycle(included_contributions: dict[ArtifactRef, Contribution]) -> bool:
+    adjacency: dict[ArtifactRef, tuple[ArtifactRef, ...]] = {}
+    for reference, contribution in included_contributions.items():
+        spec = contribution.lean
+        if spec is None:
+            continue
+        neighbors = tuple(
+            ref
+            for ref in (
+                *((spec.target,) if spec.target is not None else ()),
+                *spec.dependencies,
+                *spec.assumptions,
+            )
+            if ref in included_contributions
+        )
+        if neighbors:
+            adjacency[reference] = neighbors
+
+    # 0 = unvisited, 1 = visiting, 2 = visited
+    state: dict[ArtifactRef, int] = {}
+
+    def dfs(node: ArtifactRef) -> bool:
+        state[node] = 1
+        for neighbor in adjacency.get(node, ()):
+            neighbor_state = state.get(neighbor, 0)
+            if neighbor_state == 1:
+                return True
+            if neighbor_state == 0 and dfs(neighbor):
+                return True
+        state[node] = 2
         return False
-    return isinstance(decode_payload(envelope.payload_type, envelope.payload), Contribution)
+
+    return any(state.get(node, 0) == 0 and dfs(node) for node in adjacency)

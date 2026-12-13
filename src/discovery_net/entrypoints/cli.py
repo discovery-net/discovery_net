@@ -16,14 +16,18 @@ from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints.graphql import GraphQLQueryExecutor
 from discovery_net.indexing import IndexedArtifact, KnowledgeGraphIndex
+from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
-from discovery_net.node import SQLiteArtifactLedgerStore
+from discovery_net.node import ArtifactLedgerSnapshot
 from discovery_net.query import KnowledgeGraphQueries
 from discovery_net.submission import (
     ArtifactSubmitter,
@@ -31,6 +35,7 @@ from discovery_net.submission import (
     OutgoingRelation,
     SubmissionError,
 )
+from discovery_net.verification import LeanVerifier, VerificationResult, VerificationStatus
 from discovery_net.wire import PayloadType, parse_artifact_ref
 
 _DEFAULT_COMETBFT_RPC_URL = "http://127.0.0.1:26657"
@@ -87,6 +92,36 @@ class _GraphQLOutput(BaseModel):
     errors: tuple[dict[str, object], ...]
 
 
+class _VerificationOutput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    artifact_ref: ArtifactRef
+    status: VerificationStatus
+    role: LeanRole | None
+    declaration: str | None
+    target: ArtifactRef | None
+    axioms: tuple[str, ...]
+    undischarged_assumptions: tuple[ArtifactRef, ...]
+    discharged_assumptions: tuple[ArtifactRef, ...]
+    refuted_assumptions: tuple[ArtifactRef, ...]
+    reason: str | None
+
+    @classmethod
+    def from_result(cls, result: VerificationResult) -> _VerificationOutput:
+        return cls(
+            artifact_ref=result.artifact_ref,
+            status=result.status,
+            role=result.role,
+            declaration=result.declaration,
+            target=result.target,
+            axioms=result.axioms,
+            undischarged_assumptions=result.undischarged_assumptions,
+            discharged_assumptions=result.discharged_assumptions,
+            refuted_assumptions=result.refuted_assumptions,
+            reason=result.reason,
+        )
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run one Discovery Net command and return its process exit code."""
     parsed = _argument_parser().parse_args(arguments)
@@ -95,6 +130,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return _submit(parsed)
         if parsed.command == "query":
             return _query(parsed)
+        if parsed.command == "verify":
+            return _verify(parsed)
         return _graphql(parsed)
     except (OSError, sqlite3.Error, TypeError, ValueError, SubmissionError) as error:
         _write_error(error)
@@ -108,12 +145,16 @@ def _submit(arguments: argparse.Namespace) -> int:
         cometbft_rpc_url=arguments.rpc_url,
     )
     if arguments.submission == "contribution":
+        files = _load_source_files(arguments.files)
+        lean_spec = _build_lean_spec(arguments)
         receipt = submitter.submit_contribution(
             Contribution(
                 kind=arguments.kind,
                 title=arguments.title,
                 body=arguments.body,
                 created_at=datetime.now(UTC),
+                files=files,
+                lean=lean_spec,
             ),
             relations=(
                 *(
@@ -175,15 +216,91 @@ def _graphql(arguments: argparse.Namespace) -> int:
     return 0 if execution.succeeded else 1
 
 
-def _load_queries(ledger_path: Path) -> KnowledgeGraphQueries:
+def _verify(arguments: argparse.Namespace) -> int:
+    index = _load_index(arguments.ledger_path)
+    with LeanVerifier(
+        lean_binary=arguments.lean_binary,
+        timeout_seconds=arguments.timeout_seconds,
+        total_timeout_seconds=arguments.total_timeout_seconds,
+    ) as verifier:
+        result = verifier.verify(arguments.artifact_ref, index)
+    _write_output(_VerificationOutput.from_result(result))
+    if arguments.require_verified:
+        return 0 if result.status is VerificationStatus.VERIFIED else 1
+    return (
+        0 if result.status in {VerificationStatus.VERIFIED, VerificationStatus.WELL_FORMED} else 1
+    )
+
+
+def _load_index(ledger_path: Path) -> KnowledgeGraphIndex:
     if not ledger_path.is_file():
         raise FileNotFoundError(f"artifact ledger does not exist: {ledger_path}")
 
-    snapshot = SQLiteArtifactLedgerStore(path=ledger_path).load()
+    update = SQLiteArtifactLedgerReader(path=ledger_path).updates_after(0)
     index = KnowledgeGraphIndex()
-    if snapshot is not None:
-        index.refresh(snapshot)
-    return KnowledgeGraphQueries(index=index)
+    if update.height > 0 or update.entries:
+        index.refresh(ArtifactLedgerSnapshot(height=update.height, entries=update.entries))
+    return index
+
+
+def _load_queries(ledger_path: Path) -> KnowledgeGraphQueries:
+    return KnowledgeGraphQueries(index=_load_index(ledger_path))
+
+
+def _load_source_files(entries: Sequence[tuple[str, Path]]) -> tuple[SourceFile, ...]:
+    seen_paths: set[str] = set()
+    loaded: list[SourceFile] = []
+    for target_path, local_path in entries:
+        if target_path in seen_paths:
+            raise ValueError(f"duplicate file path: {target_path}")
+        seen_paths.add(target_path)
+        loaded.append(SourceFile(path=target_path, content=local_path.read_bytes().decode("utf-8")))
+    loaded.sort(key=lambda source_file: source_file.path)
+    return tuple(loaded)
+
+
+def _build_lean_spec(arguments: argparse.Namespace) -> LeanSpec | None:
+    scalar_fields = (
+        arguments.lean_toolchain,
+        arguments.lean_role,
+        arguments.lean_entrypoint,
+        arguments.lean_declaration,
+        arguments.lean_target,
+    )
+    if (
+        not any(field is not None for field in scalar_fields)
+        and not arguments.lean_dependencies
+        and not arguments.lean_assumptions
+    ):
+        return None
+    if (
+        arguments.lean_toolchain is None
+        or arguments.lean_role is None
+        or arguments.lean_entrypoint is None
+    ):
+        raise ValueError(
+            "Lean submissions require --lean-toolchain, --lean-role, and --lean-entrypoint"
+        )
+    dependencies = _sorted_unique_cli_refs(arguments.lean_dependencies, "dependency")
+    assumptions = _sorted_unique_cli_refs(arguments.lean_assumptions, "assumption")
+    return LeanSpec(
+        toolchain=arguments.lean_toolchain,
+        role=arguments.lean_role,
+        entrypoint=arguments.lean_entrypoint,
+        declaration=arguments.lean_declaration,
+        target=arguments.lean_target,
+        dependencies=dependencies,
+        assumptions=assumptions,
+    )
+
+
+def _sorted_unique_cli_refs(
+    refs: Sequence[ArtifactRef],
+    label: str,
+) -> tuple[ArtifactRef, ...]:
+    if len(set(refs)) != len(refs):
+        raise ValueError(f"duplicate Lean {label} reference")
+    return tuple(sorted(refs))
 
 
 def _execute_query(
@@ -252,7 +369,64 @@ def _argument_parser() -> argparse.ArgumentParser:
         help="mathematical or organizational role of the contribution",
     )
     contribution.add_argument("--title", required=True, help="short contribution title")
-    contribution.add_argument("--body", required=True, help="contribution body")
+    contribution.add_argument(
+        "--body",
+        default="",
+        help="contribution prose body (defaults to empty string when attaching source files)",
+    )
+    contribution.add_argument(
+        "--file",
+        dest="files",
+        action="append",
+        default=[],
+        type=_file_argument,
+        metavar="TARGET_PATH=LOCAL_FILE",
+        help=(
+            "embed a UTF-8 source file at canonical relative POSIX path TARGET_PATH "
+            "(use namespaced paths like Topic/Defs.lean for reusable Lean modules); may be repeated"
+        ),
+    )
+    contribution.add_argument(
+        "--lean-toolchain",
+        help="pinned Lean 4 toolchain identifier (e.g. leanprover/lean4:v4.36.0)",
+    )
+    contribution.add_argument(
+        "--lean-role",
+        type=LeanRole,
+        choices=tuple(LeanRole),
+        help="Lean 4 verification role",
+    )
+    contribution.add_argument(
+        "--lean-entrypoint",
+        help="canonical `.lean` file path inside --file entries",
+    )
+    contribution.add_argument(
+        "--lean-declaration",
+        help="target Lean declaration name inside the entrypoint module",
+    )
+    contribution.add_argument(
+        "--lean-target",
+        type=_artifact_reference,
+        help="statement contribution CID proved or refuted by this artifact",
+    )
+    contribution.add_argument(
+        "--lean-dependency",
+        dest="lean_dependencies",
+        action="append",
+        default=[],
+        type=_artifact_reference,
+        metavar="CONTRIBUTION_REF",
+        help="upstream Lean context/proof CID imported by this artifact; may be repeated",
+    )
+    contribution.add_argument(
+        "--lean-assumption",
+        dest="lean_assumptions",
+        action="append",
+        default=[],
+        type=_artifact_reference,
+        metavar="CONTRIBUTION_REF",
+        help="upstream Lean statement CID assumed without proof; may be repeated",
+    )
     contribution.add_argument(
         "--outgoing",
         action="append",
@@ -370,6 +544,41 @@ def _argument_parser() -> argparse.ArgumentParser:
         help="operation to execute when the document contains multiple operations",
     )
     graphql.add_argument("document", help="GraphQL query document")
+
+    verify = commands.add_parser(
+        "verify",
+        help="verify a Lean 4 contribution in a local ledger",
+        description="Deterministically verify a committed Lean 4 contribution and its assumptions.",
+    )
+    verify.add_argument(
+        "--ledger-path",
+        required=True,
+        type=Path,
+        help="path to the local SQLite artifact ledger",
+    )
+    verify.add_argument(
+        "--lean-binary",
+        default="lean",
+        help="path to the local Lean 4 executable (default: lean)",
+    )
+    verify.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=60.0,
+        help="wall-clock timeout in seconds per Lean subprocess (default: 60.0)",
+    )
+    verify.add_argument(
+        "--total-timeout-seconds",
+        type=float,
+        default=300.0,
+        help="overall wall-clock verification budget in seconds (default: 300.0)",
+    )
+    verify.add_argument(
+        "--require-verified",
+        action="store_true",
+        help="exit non-zero unless status is strictly 'verified' (rejecting 'well_formed')",
+    )
+    verify.add_argument("artifact_ref", type=_artifact_reference)
     return parser
 
 
@@ -436,6 +645,13 @@ def _relation_argument(value: str) -> tuple[RelationKind, ArtifactRef]:
         return RelationKind(kind_value), parse_artifact_ref(reference_value)
     except (TypeError, ValueError) as error:
         raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _file_argument(value: str) -> tuple[str, Path]:
+    target_path, separator, local_path = value.partition("=")
+    if not separator or not target_path or not local_path:
+        raise argparse.ArgumentTypeError("file must use TARGET_PATH=LOCAL_FILE")
+    return target_path, Path(local_path)
 
 
 def _load_private_key(path: Path) -> Ed25519PrivateKey:

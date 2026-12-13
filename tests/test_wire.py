@@ -12,7 +12,10 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 from discovery_net.wire import (
     CodecError,
@@ -295,3 +298,102 @@ def test_relation_encoding_rejects_a_non_cid_reference() -> None:
 
     with pytest.raises(CodecError, match="artifact fields are invalid"):
         encode_payload(relation)
+
+
+def test_structured_lean_contribution_round_trips_canonically() -> None:
+    dep_ref = artifact_ref(signed(area_contribution()))
+    target_ref = artifact_ref(signed(sample_contribution()))
+    contribution = Contribution(
+        kind=ContributionKind.THEOREM,
+        title="Trivial Lean theorem",
+        body="Proves True.",
+        created_at=CREATED_AT,
+        files=(
+            SourceFile(path="Demo/Helper.lean", content="def helperProp : Prop := True\n"),
+            SourceFile(
+                path="Demo/Proof.lean",
+                content="import Demo.Helper\ntheorem demoProof : helperProp := trivial\n",
+            ),
+        ),
+        lean=LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Demo/Proof.lean",
+            declaration="demoProof",
+            target=target_ref,
+            dependencies=(dep_ref,),
+        ),
+    )
+
+    payload_type, payload = encode_payload(contribution)
+
+    assert payload_type is PayloadType.CONTRIBUTION
+    assert decode_payload(payload_type, payload) == contribution
+
+    envelope = signed(contribution)
+    assert decode_envelope(encode_envelope(envelope)) == envelope
+    assert verify_envelope(envelope)
+
+
+@pytest.mark.parametrize(
+    "noncanonical_payload",
+    [
+        (
+            b'{"body":"All nontrivial zeros have real part one half.",'
+            b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
+            b'"title":"Riemann hypothesis"}'
+        ),
+        (
+            b'{"body":"All nontrivial zeros have real part one half.",'
+            b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
+            b'"lean":null,"title":"Riemann hypothesis"}'
+        ),
+        (
+            b'{"body":"All nontrivial zeros have real part one half.",'
+            b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
+            b'"lean":null,"title":"Riemann hypothesis"}'
+        ),
+    ],
+)
+def test_wire_codec_rejects_explicit_empty_files_or_null_lean_as_noncanonical(
+    noncanonical_payload: bytes,
+) -> None:
+    with pytest.raises(CodecError, match="not canonical"):
+        decode_payload(PayloadType.CONTRIBUTION, noncanonical_payload)
+
+
+def test_wire_codec_omits_lean_when_only_files_are_present() -> None:
+    contribution = Contribution(
+        kind=ContributionKind.REPRODUCTION,
+        title="Script only",
+        body="Runs checks.",
+        created_at=CREATED_AT,
+        files=(SourceFile(path="check.py", content="assert True\n"),),
+    )
+
+    payload_type, payload = encode_payload(contribution)
+
+    assert payload_type is PayloadType.CONTRIBUTION
+    assert b'"files":' in payload
+    assert b'"lean":' not in payload
+    assert decode_payload(payload_type, payload) == contribution
+
+
+def test_lean_spec_encoding_rejects_non_cid_references() -> None:
+    contribution = Contribution(
+        kind=ContributionKind.PROOF_ATTEMPT,
+        title="Bad CID",
+        body="",
+        created_at=CREATED_AT,
+        files=(SourceFile(path="Demo/Bad.lean", content="theorem t : True := trivial\n"),),
+        lean=LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Demo/Bad.lean",
+            declaration="t",
+            target=ArtifactRef("not-a-cid"),
+        ),
+    )
+
+    with pytest.raises(CodecError, match="artifact fields are invalid"):
+        encode_payload(contribution)

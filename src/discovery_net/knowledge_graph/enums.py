@@ -54,3 +54,12 @@ class RelationKind(StrEnum):
     RETRACTS = "retracts"
     CORRECTS = "corrects"
     ENDORSES = "endorses"
+
+
+class LeanRole(StrEnum):
+    """The formal verification role of a Lean 4 contribution."""
+
+    CONTEXT = "context"
+    STATEMENT = "statement"
+    PROOF = "proof"
+    REFUTATION = "refutation"
