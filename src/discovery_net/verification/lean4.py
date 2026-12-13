@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -10,6 +11,7 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +45,19 @@ from discovery_net.wire import decode_payload
 _LEAN_VERSION_RE: Final = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)")
 _IMPORT_LINE_RE: Final = re.compile(r"^\s*(?:(?:public|private)\s+)?import\s+([A-Za-z0-9_.]+)")
 _ALLOWED_DEPENDENCY_ROLES: Final = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
+_BUDGET_EXHAUSTED_MARKER: Final = "overall verification time budget exhausted"
+_LINUX_BWRAP_SYSTEM_RO_PATHS: Final[tuple[str, ...]] = (
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/lib32",
+    "/bin",
+    "/sbin",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+)
 
 
 class VerificationStatus(StrEnum):
@@ -203,6 +218,7 @@ class LeanVerifier:
 
     __slots__ = (
         "__weakref__",
+        "_allow_unsandboxed",
         "_checker_finalizer",
         "_checker_tempdir",
         "_lean_binary",
@@ -217,24 +233,30 @@ class LeanVerifier:
         lean_binary: str = "lean",
         timeout_seconds: float = 60.0,
         total_timeout_seconds: float = 300.0,
+        allow_unsandboxed: bool = False,
     ) -> None:
         if not isinstance(lean_binary, str) or not lean_binary.strip():
             raise ValueError("lean_binary must not be blank")
         if (
             not isinstance(timeout_seconds, (int, float))
             or isinstance(timeout_seconds, bool)
+            or not math.isfinite(timeout_seconds)
             or timeout_seconds <= 0
         ):
-            raise ValueError("timeout_seconds must be positive")
+            raise ValueError("timeout_seconds must be a finite positive number")
         if (
             not isinstance(total_timeout_seconds, (int, float))
             or isinstance(total_timeout_seconds, bool)
+            or not math.isfinite(total_timeout_seconds)
             or total_timeout_seconds <= 0
         ):
-            raise ValueError("total_timeout_seconds must be positive")
+            raise ValueError("total_timeout_seconds must be a finite positive number")
+        if not isinstance(allow_unsandboxed, bool):
+            raise TypeError("allow_unsandboxed must be a bool")
         self._lean_binary = lean_binary
         self._timeout_seconds = float(timeout_seconds)
         self._total_timeout_seconds = float(total_timeout_seconds)
+        self._allow_unsandboxed = allow_unsandboxed
         self._toolchain_info: _ToolchainInfo | None = None
         self._checker_tempdir: tempfile.TemporaryDirectory[str] | None = None
         self._checker_finalizer: (
@@ -366,22 +388,76 @@ class LeanVerifier:
 
         next_stack = discharge_stack | {reference}
 
-        if spec.role is LeanRole.STATEMENT:
-            return self._finalize_statement_result(
-                reference=reference,
-                contribution=contribution,
-                node=node,
+        try:
+            if spec.role is LeanRole.STATEMENT:
+                return self._finalize_statement_result(
+                    reference=reference,
+                    contribution=contribution,
+                    node=node,
+                    session=session,
+                    discharge_stack=next_stack,
+                )
+
+            base_success_status = (
+                VerificationStatus.WELL_FORMED
+                if spec.role is LeanRole.CONTEXT
+                else VerificationStatus.VERIFIED
+            )
+
+            if not node.transitive_assumptions:
+                outcome = VerificationResult(
+                    artifact_ref=reference,
+                    status=base_success_status,
+                    role=spec.role,
+                    declaration=spec.declaration,
+                    target=spec.target,
+                    axioms=node.axioms,
+                )
+                session.result_cache[reference] = outcome
+                return outcome, False
+
+            discharged, undischarged, refuted, hit_cycle = self._evaluate_assumptions(
+                assumptions=node.transitive_assumptions,
                 session=session,
                 discharge_stack=next_stack,
             )
+        except _UnverifiableError as error:
+            unverifiable = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.UNVERIFIABLE,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                axioms=node.axioms,
+                reason=str(error),
+            )
+            return unverifiable, False
 
-        base_success_status = (
-            VerificationStatus.WELL_FORMED
-            if spec.role is LeanRole.CONTEXT
-            else VerificationStatus.VERIFIED
-        )
-
-        if not node.transitive_assumptions:
+        if refuted:
+            outcome = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.FAILED,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                axioms=node.axioms,
+                undischarged_assumptions=undischarged,
+                discharged_assumptions=discharged,
+                refuted_assumptions=refuted,
+                reason=f"assumed statement refuted: {', '.join(refuted)}",
+            )
+        elif undischarged:
+            outcome = VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.CONDITIONAL,
+                role=spec.role,
+                declaration=spec.declaration,
+                target=spec.target,
+                axioms=node.axioms,
+                undischarged_assumptions=undischarged,
+                discharged_assumptions=discharged,
+            )
+        else:
             outcome = VerificationResult(
                 artifact_ref=reference,
                 status=base_success_status,
@@ -389,16 +465,29 @@ class LeanVerifier:
                 declaration=spec.declaration,
                 target=spec.target,
                 axioms=node.axioms,
+                discharged_assumptions=discharged,
             )
-            session.result_cache[reference] = outcome
-            return outcome, False
 
+        if outcome.status in {VerificationStatus.VERIFIED, VerificationStatus.WELL_FORMED} or (
+            not hit_cycle
+        ):
+            session.result_cache[reference] = outcome
+        return outcome, hit_cycle
+
+    def _evaluate_assumptions(
+        self,
+        *,
+        assumptions: tuple[ArtifactRef, ...],
+        session: _VerificationSession,
+        discharge_stack: frozenset[ArtifactRef],
+    ) -> tuple[tuple[ArtifactRef, ...], tuple[ArtifactRef, ...], tuple[ArtifactRef, ...], bool]:
         discharged: list[ArtifactRef] = []
         undischarged: list[ArtifactRef] = []
         refuted: list[ArtifactRef] = []
         hit_cycle = False
 
-        for assumed_ref in node.transitive_assumptions:
+        for assumed_ref in assumptions:
+            _check_session_deadline(session)
             assumed_contrib = session.lookup.get(assumed_ref)
             if assumed_contrib is None:
                 undischarged.append(assumed_ref)
@@ -407,7 +496,7 @@ class LeanVerifier:
             is_refuted, refute_cycle = self._is_assumption_refuted(
                 assumed_ref=assumed_ref,
                 session=session,
-                discharge_stack=next_stack,
+                discharge_stack=discharge_stack,
             )
             hit_cycle = hit_cycle or refute_cycle
             if is_refuted:
@@ -421,7 +510,7 @@ class LeanVerifier:
             is_discharged, discharge_cycle = self._is_assumption_discharged(
                 assumed_ref=assumed_ref,
                 session=session,
-                discharge_stack=next_stack,
+                discharge_stack=discharge_stack,
             )
             hit_cycle = hit_cycle or discharge_cycle
             if is_discharged:
@@ -429,46 +518,7 @@ class LeanVerifier:
             else:
                 undischarged.append(assumed_ref)
 
-        if refuted:
-            outcome = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.FAILED,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                undischarged_assumptions=tuple(undischarged),
-                discharged_assumptions=tuple(discharged),
-                refuted_assumptions=tuple(refuted),
-                reason=f"assumed statement refuted: {', '.join(refuted)}",
-            )
-        elif undischarged:
-            outcome = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.CONDITIONAL,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                undischarged_assumptions=tuple(undischarged),
-                discharged_assumptions=tuple(discharged),
-            )
-        else:
-            outcome = VerificationResult(
-                artifact_ref=reference,
-                status=base_success_status,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                discharged_assumptions=tuple(discharged),
-            )
-
-        if outcome.status in {VerificationStatus.VERIFIED, VerificationStatus.WELL_FORMED} or (
-            not hit_cycle
-        ):
-            session.result_cache[reference] = outcome
-        return outcome, hit_cycle
+        return tuple(discharged), tuple(undischarged), tuple(refuted), hit_cycle
 
     def _finalize_statement_result(
         self,
@@ -500,6 +550,52 @@ class LeanVerifier:
             session.result_cache[reference] = failed
             return failed, False
 
+        dep_discharged: tuple[ArtifactRef, ...] = ()
+        dep_undischarged: tuple[ArtifactRef, ...] = ()
+        dep_refuted: tuple[ArtifactRef, ...] = ()
+        dep_cycle = False
+        if node.transitive_assumptions:
+            (
+                dep_discharged,
+                dep_undischarged,
+                dep_refuted,
+                dep_cycle,
+            ) = self._evaluate_assumptions(
+                assumptions=node.transitive_assumptions,
+                session=session,
+                discharge_stack=discharge_stack,
+            )
+            if dep_refuted:
+                failed = VerificationResult(
+                    artifact_ref=reference,
+                    status=VerificationStatus.FAILED,
+                    role=spec.role,
+                    declaration=spec.declaration,
+                    target=spec.target,
+                    axioms=node.axioms,
+                    undischarged_assumptions=dep_undischarged,
+                    discharged_assumptions=dep_discharged,
+                    refuted_assumptions=dep_refuted,
+                    reason=f"assumed statement refuted: {', '.join(dep_refuted)}",
+                )
+                if not (refute_cycle or dep_cycle):
+                    session.result_cache[reference] = failed
+                return failed, refute_cycle or dep_cycle
+            if dep_undischarged:
+                conditional = VerificationResult(
+                    artifact_ref=reference,
+                    status=VerificationStatus.CONDITIONAL,
+                    role=spec.role,
+                    declaration=spec.declaration,
+                    target=spec.target,
+                    axioms=node.axioms,
+                    undischarged_assumptions=dep_undischarged,
+                    discharged_assumptions=dep_discharged,
+                )
+                if not (refute_cycle or dep_cycle):
+                    session.result_cache[reference] = conditional
+                return conditional, refute_cycle or dep_cycle
+
         if contribution.kind is ContributionKind.AXIOM:
             well_formed = VerificationResult(
                 artifact_ref=reference,
@@ -508,17 +604,18 @@ class LeanVerifier:
                 declaration=spec.declaration,
                 target=spec.target,
                 axioms=node.axioms,
+                discharged_assumptions=dep_discharged,
             )
-            if not refute_cycle:
+            if not (refute_cycle or dep_cycle):
                 session.result_cache[reference] = well_formed
-            return well_formed, refute_cycle
+            return well_formed, refute_cycle or dep_cycle
 
         is_discharged, discharge_cycle = self._is_assumption_discharged(
             assumed_ref=reference,
             session=session,
             discharge_stack=discharge_stack,
         )
-        hit_cycle = refute_cycle or discharge_cycle
+        hit_cycle = refute_cycle or dep_cycle or discharge_cycle
         if is_discharged:
             verified = VerificationResult(
                 artifact_ref=reference,
@@ -527,6 +624,7 @@ class LeanVerifier:
                 declaration=spec.declaration,
                 target=spec.target,
                 axioms=node.axioms,
+                discharged_assumptions=dep_discharged,
             )
             session.result_cache[reference] = verified
             return verified, False
@@ -538,6 +636,7 @@ class LeanVerifier:
             declaration=spec.declaration,
             target=spec.target,
             axioms=node.axioms,
+            discharged_assumptions=dep_discharged,
         )
         if not hit_cycle:
             session.result_cache[reference] = well_formed
@@ -556,6 +655,7 @@ class LeanVerifier:
 
         hit_cycle = False
         for candidate_ref in session.refutations_by_target.get(assumed_ref, ()):
+            _check_session_deadline(session)
             if candidate_ref in discharge_stack:
                 hit_cycle = True
                 continue
@@ -565,11 +665,21 @@ class LeanVerifier:
                     session=session,
                     discharge_stack=discharge_stack | {assumed_ref},
                 )
+            except _UnverifiableError:
+                raise
             except Exception:
+                _check_session_deadline(session)
                 continue
             if candidate_result.status is VerificationStatus.VERIFIED:
                 session.statement_refuted_cache[assumed_ref] = True
                 return True, False
+            _check_session_deadline(session)
+            if (
+                candidate_result.status is VerificationStatus.UNVERIFIABLE
+                and candidate_result.reason is not None
+                and _BUDGET_EXHAUSTED_MARKER in candidate_result.reason
+            ):
+                raise _UnverifiableError(candidate_result.reason)
             hit_cycle = hit_cycle or cand_cycle
 
         if not hit_cycle:
@@ -589,6 +699,7 @@ class LeanVerifier:
 
         hit_cycle = False
         for candidate_ref in session.proofs_by_target.get(assumed_ref, ()):
+            _check_session_deadline(session)
             if candidate_ref in discharge_stack:
                 hit_cycle = True
                 continue
@@ -598,11 +709,21 @@ class LeanVerifier:
                     session=session,
                     discharge_stack=discharge_stack | {assumed_ref},
                 )
+            except _UnverifiableError:
+                raise
             except Exception:
+                _check_session_deadline(session)
                 continue
             if candidate_result.status is VerificationStatus.VERIFIED:
                 session.statement_discharged_cache[assumed_ref] = True
                 return True, False
+            _check_session_deadline(session)
+            if (
+                candidate_result.status is VerificationStatus.UNVERIFIABLE
+                and candidate_result.reason is not None
+                and _BUDGET_EXHAUSTED_MARKER in candidate_result.reason
+            ):
+                raise _UnverifiableError(candidate_result.reason)
             hit_cycle = hit_cycle or cand_cycle
 
         if not hit_cycle:
@@ -914,10 +1035,12 @@ class LeanVerifier:
             src_dir = work_dir / "src"
             out_dir = work_dir / "out"
             home_dir = work_dir / "home"
+            tmp_dir = work_dir / "tmp"
             ro_deps_dir.mkdir(parents=True, exist_ok=True)
             src_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
             home_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
 
             for source_file in lean_files:
                 destination = src_dir / source_file.path
@@ -929,7 +1052,11 @@ class LeanVerifier:
             try:
                 compiled: list[_OleanEntry] = []
                 lean_path = os.pathsep.join((str(toolchain.libdir), str(ro_deps_dir), str(out_dir)))
-                clean_env = _clean_subprocess_env(lean_path=lean_path, home_dir=home_dir)
+                clean_env = _clean_subprocess_env(
+                    lean_path=lean_path,
+                    home_dir=home_dir,
+                    tmp_dir=tmp_dir,
+                )
                 for rel_path in ordered_paths:
                     src_file = src_dir / rel_path
                     out_olean = out_dir / Path(rel_path).with_suffix(".olean")
@@ -950,6 +1077,7 @@ class LeanVerifier:
                         writable_dir=work_dir,
                         ro_deps_dir=ro_deps_dir,
                         sysroot=toolchain.sysroot,
+                        allow_unsandboxed=self._allow_unsandboxed,
                     )
                     self._run_lean_process(
                         args=sandboxed_args,
@@ -959,13 +1087,14 @@ class LeanVerifier:
                         deadline=deadline,
                         failure_is_unverifiable=False,
                     )
-                    if not out_olean.is_file():
-                        raise _VerificationFailure(
-                            f"Lean did not produce expected olean for '{rel_path}'"
-                        )
                     trusted_olean = trusted_out_dir / Path(rel_path).with_suffix(".olean")
                     trusted_olean.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(out_olean, trusted_olean)
+                    _copy_regular_file_nofollow(
+                        out_olean,
+                        trusted_olean,
+                        root_dir=out_dir,
+                        rel_path=rel_path,
+                    )
                     compiled.append(
                         _OleanEntry(
                             module=_path_to_module(rel_path),
@@ -1048,6 +1177,14 @@ class LeanVerifier:
         libdir = Path(self._run_simple_lean_query(("--print-libdir",)).strip()).resolve()
         direct_lean = sysroot / "bin" / "lean"
         lean_exe = str(direct_lean) if direct_lean.is_file() else self._lean_binary
+
+        if not self._allow_unsandboxed:
+            self._probe_os_sandbox(
+                lean_exe=lean_exe,
+                sysroot=sysroot,
+                libdir=libdir,
+                deadline=deadline,
+            )
 
         tempdir = tempfile.TemporaryDirectory(prefix="discovery_net_checker_")
         checker_dir = Path(tempdir.name).resolve()
@@ -1167,6 +1304,45 @@ class LeanVerifier:
             )
         return completed.stdout
 
+    def _probe_os_sandbox(
+        self,
+        *,
+        lean_exe: str,
+        sysroot: Path,
+        libdir: Path,
+        deadline: float | None,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="discovery_net_sandbox_probe_") as probe_root:
+            root_path = Path(probe_root).resolve()
+            ro_deps_dir = root_path / "ro_deps"
+            work_dir = root_path / "work"
+            home_dir = work_dir / "home"
+            tmp_dir = work_dir / "tmp"
+            ro_deps_dir.mkdir(parents=True, exist_ok=True)
+            home_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            sandboxed_args = _wrap_with_os_sandbox(
+                (lean_exe, "--version"),
+                writable_dir=work_dir,
+                ro_deps_dir=ro_deps_dir,
+                sysroot=sysroot,
+                allow_unsandboxed=False,
+            )
+            clean_env = _clean_subprocess_env(
+                lean_path=str(libdir),
+                home_dir=home_dir,
+                tmp_dir=tmp_dir,
+            )
+            self._run_lean_process(
+                args=sandboxed_args,
+                cwd=work_dir,
+                env=clean_env,
+                label="probing OS sandbox",
+                deadline=deadline,
+                failure_is_unverifiable=True,
+                timeout_override=15.0,
+            )
+
     def _run_lean_process(
         self,
         *,
@@ -1182,9 +1358,7 @@ class LeanVerifier:
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise _UnverifiableError(
-                    f"overall verification time budget exhausted before {label}"
-                )
+                raise _UnverifiableError(f"{_BUDGET_EXHAUSTED_MARKER} before {label}")
             call_timeout = min(call_timeout, remaining)
 
         cpu_limit = max(1, math.ceil(call_timeout))
@@ -1195,36 +1369,42 @@ class LeanVerifier:
             if soft == resource.RLIM_INFINITY or target < soft:
                 resource.setrlimit(resource.RLIMIT_CPU, (target, hard))
 
+        proc: subprocess.Popen[str] | None = None
         try:
-            completed = subprocess.run(
+            proc = subprocess.Popen(
                 args,
                 cwd=cwd,
                 env=env,
-                capture_output=True,
-                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 encoding="utf-8",
                 errors="replace",
-                timeout=call_timeout,
+                start_new_session=True,
                 preexec_fn=_apply_limits,
             )
+            stdout, stderr = proc.communicate(timeout=call_timeout)
+            returncode = proc.returncode
         except OSError as error:
             raise _UnverifiableError(f"failed {label}: {error}") from error
         except subprocess.TimeoutExpired as error:
             raise _UnverifiableError(
                 f"Lean process timed out after {call_timeout:g}s while {label}"
             ) from error
+        finally:
+            if proc is not None:
+                _kill_process_group(proc)
 
-        if completed.returncode != 0:
-            if completed.returncode in {-signal.SIGXCPU, 128 + signal.SIGXCPU}:
+        if returncode != 0:
+            if returncode in {-signal.SIGXCPU, 128 + signal.SIGXCPU}:
                 raise _UnverifiableError(
                     f"Lean process timed out (CPU limit {cpu_limit}s) while {label}"
                 )
-            details = (completed.stderr or completed.stdout).strip()
-            snippet = details[:600] if details else f"exit code {completed.returncode}"
+            details = (stderr or stdout).strip()
+            snippet = details[:600] if details else f"exit code {returncode}"
             if failure_is_unverifiable:
                 raise _UnverifiableError(f"Lean checker error while {label}: {snippet}")
             raise _VerificationFailure(f"Lean failed while {label}: {snippet}")
-        return completed.stdout
+        return stdout
 
 
 def _cleanup_tempdir_obj(tempdir: tempfile.TemporaryDirectory[str]) -> None:
@@ -1266,14 +1446,63 @@ def _verify_olean_digests(entries: list[_OleanEntry]) -> None:
             )
 
 
+def _check_session_deadline(session: _VerificationSession) -> None:
+    if time.monotonic() >= session.deadline:
+        raise _UnverifiableError(_BUDGET_EXHAUSTED_MARKER)
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5.0)
+
+
+def _copy_regular_file_nofollow(
+    src: Path,
+    dst: Path,
+    *,
+    root_dir: Path,
+    rel_path: str,
+) -> None:
+    if src.is_symlink() or not src.is_file():
+        raise _VerificationFailure(f"Lean did not produce expected regular olean for '{rel_path}'")
+    resolved_src = src.resolve()
+    resolved_root = root_dir.resolve()
+    if not resolved_src.is_relative_to(resolved_root):
+        raise _VerificationFailure(f"compiled olean for '{rel_path}' escaped output directory")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(src, flags)
+    except OSError as error:
+        raise _VerificationFailure(
+            f"failed to open compiled olean for '{rel_path}': {error}"
+        ) from error
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _VerificationFailure(f"compiled olean for '{rel_path}' is not a regular file")
+        with os.fdopen(fd, "rb") as reader:
+            fd = -1
+            data = reader.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    dst.write_bytes(data)
+
+
 def _wrap_with_os_sandbox(
     args: tuple[str, ...],
     *,
     writable_dir: Path,
     ro_deps_dir: Path,
     sysroot: Path,
+    allow_unsandboxed: bool = False,
 ) -> tuple[str, ...]:
-    """Run untrusted Lean compilation in an OS sandbox when available."""
+    """Run untrusted Lean compilation in an OS sandbox (fail closed unless opted out)."""
     if sys.platform == "darwin" and shutil.which("sandbox-exec") is not None:
         profile = _macos_seatbelt_profile(
             writable_dir=writable_dir,
@@ -1282,32 +1511,53 @@ def _wrap_with_os_sandbox(
         )
         return ("sandbox-exec", "-p", profile, *args)
     if sys.platform.startswith("linux") and shutil.which("bwrap") is not None:
-        return (
+        bwrap_args: list[str] = [
             "bwrap",
             "--unshare-net",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
             "--die-with-parent",
-            "--ro-bind",
-            "/",
-            "/",
             "--dev",
             "/dev",
             "--proc",
             "/proc",
             "--tmpfs",
             "/tmp",
-            "--ro-bind",
-            str(ro_deps_dir.resolve()),
-            str(ro_deps_dir.resolve()),
-            "--bind",
-            str(writable_dir.resolve()),
-            str(writable_dir.resolve()),
-            "--ro-bind",
-            str(sysroot.resolve()),
-            str(sysroot.resolve()),
-            "--",
-            *args,
+        ]
+        for system_path in _LINUX_BWRAP_SYSTEM_RO_PATHS:
+            if os.path.islink(system_path):
+                bwrap_args.extend(("--symlink", os.readlink(system_path), system_path))
+            elif os.path.exists(system_path):
+                bwrap_args.extend(("--ro-bind", system_path, system_path))
+        ro_deps_real = str(ro_deps_dir.resolve())
+        writable_real = str(writable_dir.resolve())
+        sysroot_real = str(sysroot.resolve())
+        bwrap_args.extend(
+            (
+                "--ro-bind",
+                sysroot_real,
+                sysroot_real,
+                "--ro-bind",
+                ro_deps_real,
+                ro_deps_real,
+                "--bind",
+                writable_real,
+                writable_real,
+                "--",
+                *args,
+            )
         )
-    return args
+        return tuple(bwrap_args)
+    if allow_unsandboxed:
+        return args
+    raise _UnverifiableError(
+        "no OS sandbox available for untrusted Lean compilation "
+        "(install bubblewrap 'bwrap' on Linux or sandbox-exec on macOS)"
+    )
 
 
 def _seatbelt_quote(path: Path) -> str:
@@ -1481,11 +1731,14 @@ def _clean_subprocess_env(
     lean_path: str,
     home_dir: Path,
     shared_lib_dir: Path | None = None,
+    tmp_dir: Path | None = None,
 ) -> dict[str, str]:
     env: dict[str, str] = {
         "LEAN_PATH": lean_path,
         "HOME": str(home_dir),
     }
+    if tmp_dir is not None:
+        env["TMPDIR"] = str(tmp_dir)
     if shared_lib_dir is not None:
         env["DYLD_LIBRARY_PATH"] = str(shared_lib_dir)
         env["LD_LIBRARY_PATH"] = str(shared_lib_dir)

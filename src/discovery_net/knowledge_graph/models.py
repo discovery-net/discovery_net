@@ -17,10 +17,14 @@ RESERVED_LEAN_ROOT_MODULES: Final[frozenset[str]] = frozenset(
 MAX_CONTRIBUTION_FILES: Final[int] = 32
 MAX_CONTRIBUTION_FILES_TOTAL_BYTES: Final[int] = 64 * 1024
 MAX_SOURCE_FILE_SEGMENT_BYTES: Final[int] = 255
+MAX_SOURCE_FILE_PATH_BYTES: Final[int] = 512
+MAX_LEAN_DEPENDENCIES: Final[int] = 64
+MAX_LEAN_ASSUMPTIONS: Final[int] = 64
 
 _RESERVED_LEAN_ROOTS_FOLDED: Final[frozenset[str]] = frozenset(
     name.casefold() for name in RESERVED_LEAN_ROOT_MODULES
 )
+_DISALLOWED_LEAN_SEGMENTS: Final[frozenset[str]] = frozenset({"_", "_root_"})
 _LEAN_MODULE_SEGMENT_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LEAN_DECL_SEGMENT_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_']*")
 _LEAN_TOOLCHAIN_RE: Final = re.compile(r"[A-Za-z0-9._/:+-]+")
@@ -50,6 +54,8 @@ def validate_source_file_path(path: str) -> None:
         raise ValueError("path must use POSIX forward slashes")
     if any(ord(character) < 32 or ord(character) == 127 for character in path):
         raise ValueError("path must not contain control characters")
+    if len(path.encode("utf-8")) > MAX_SOURCE_FILE_PATH_BYTES:
+        raise ValueError(f"path must not exceed {MAX_SOURCE_FILE_PATH_BYTES} UTF-8 bytes")
     segments = path.split("/")
     for segment in segments:
         if not segment or segment in {".", ".."}:
@@ -67,7 +73,10 @@ def validate_lean_module_path(path: str) -> None:
         raise ValueError("Lean module path must end with '.lean'")
     stem = path[: -len(".lean")]
     segments = stem.split("/")
-    if any(_LEAN_MODULE_SEGMENT_RE.fullmatch(segment) is None for segment in segments):
+    if any(
+        segment in _DISALLOWED_LEAN_SEGMENTS or _LEAN_MODULE_SEGMENT_RE.fullmatch(segment) is None
+        for segment in segments
+    ):
         raise ValueError(f"Lean module path contains an invalid module segment: {path}")
     if segments[0].casefold() in _RESERVED_LEAN_ROOTS_FOLDED:
         raise ValueError(f"Lean module path uses a reserved top-level module: {segments[0]}")
@@ -87,7 +96,10 @@ def _validate_lean_toolchain(value: str) -> None:
 def _validate_lean_declaration(value: str) -> None:
     _require_non_blank(value, "declaration")
     segments = value.split(".")
-    if any(_LEAN_DECL_SEGMENT_RE.fullmatch(segment) is None for segment in segments):
+    if any(
+        segment in _DISALLOWED_LEAN_SEGMENTS or _LEAN_DECL_SEGMENT_RE.fullmatch(segment) is None
+        for segment in segments
+    ):
         raise ValueError("declaration must be a valid dot-separated Lean identifier")
 
 
@@ -140,6 +152,10 @@ class LeanSpec:
             _require_non_blank(self.target, "target")
         _validate_sorted_unique_refs(self.dependencies, "dependencies")
         _validate_sorted_unique_refs(self.assumptions, "assumptions")
+        if len(self.dependencies) > MAX_LEAN_DEPENDENCIES:
+            raise ValueError(f"dependencies must not exceed {MAX_LEAN_DEPENDENCIES} references")
+        if len(self.assumptions) > MAX_LEAN_ASSUMPTIONS:
+            raise ValueError(f"assumptions must not exceed {MAX_LEAN_ASSUMPTIONS} references")
 
         if self.role is LeanRole.CONTEXT:
             if self.declaration is not None:
@@ -208,11 +224,19 @@ class Contribution:
                 raise ValueError("files must not contain duplicate paths")
             if previous.path > current.path:
                 raise ValueError("files must be strictly sorted by path")
+        file_paths = {source_file.path for source_file in self.files}
+        for source_file in self.files:
+            segments = source_file.path.split("/")
+            for depth in range(1, len(segments)):
+                prefix = "/".join(segments[:depth])
+                if prefix in file_paths:
+                    raise ValueError(
+                        f"file path '{source_file.path}' collides with directory prefix '{prefix}'"
+                    )
 
         if self.lean is not None:
             if not isinstance(self.lean, LeanSpec):
                 raise TypeError("lean must be a LeanSpec or None")
-            file_paths = {source_file.path for source_file in self.files}
             if self.lean.entrypoint not in file_paths:
                 raise ValueError("lean entrypoint must match a file path in files")
             folded_lean_paths: set[str] = set()

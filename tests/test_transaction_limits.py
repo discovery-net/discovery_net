@@ -9,6 +9,9 @@ def test_protocol_transaction_limits_are_explicit_and_stable() -> None:
     assert TRANSACTION_LIMITS.maximum_contribution_files == 32
     assert TRANSACTION_LIMITS.maximum_contribution_file_bytes == 64 * 1024
     assert TRANSACTION_LIMITS.maximum_source_path_segment_bytes == 255
+    assert TRANSACTION_LIMITS.maximum_source_path_bytes == 512
+    assert TRANSACTION_LIMITS.maximum_lean_dependencies == 64
+    assert TRANSACTION_LIMITS.maximum_lean_assumptions == 64
 
 
 def test_encoded_size_accepts_the_boundary_and_rejects_one_byte_over() -> None:

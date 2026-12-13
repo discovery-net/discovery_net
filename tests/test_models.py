@@ -5,6 +5,9 @@ import pytest
 from discovery_net.knowledge_graph import (
     MAX_CONTRIBUTION_FILES,
     MAX_CONTRIBUTION_FILES_TOTAL_BYTES,
+    MAX_LEAN_ASSUMPTIONS,
+    MAX_LEAN_DEPENDENCIES,
+    MAX_SOURCE_FILE_PATH_BYTES,
     MAX_SOURCE_FILE_SEGMENT_BYTES,
     ArtifactRef,
     Contribution,
@@ -376,3 +379,75 @@ def test_lean_spec_rejects_trailing_newlines_in_toolchain_declaration_and_entryp
             role=LeanRole.CONTEXT,
             entrypoint="Topic/Defs.lean\n",
         )
+
+
+def test_source_file_enforces_total_path_cap_and_directory_prefix_collisions() -> None:
+    # 512 UTF-8 bytes across valid segments succeeds; 513 fails.
+    at_limit = ("a" * 200) + "/" + ("b" * 200) + "/" + ("c" * 110)
+    assert len(at_limit.encode("utf-8")) == MAX_SOURCE_FILE_PATH_BYTES
+    SourceFile(path=at_limit, content="")
+
+    with pytest.raises(ValueError, match=f"{MAX_SOURCE_FILE_PATH_BYTES} UTF-8 bytes"):
+        SourceFile(path=at_limit + "d", content="")
+
+    # Adjacent and non-adjacent file-vs-directory prefix collisions must both be rejected.
+    with pytest.raises(ValueError, match="collides with directory prefix"):
+        Contribution(
+            kind=ContributionKind.REPRODUCTION,
+            title="Prefix collision",
+            body="",
+            created_at=NOW,
+            files=(
+                SourceFile(path="Topic", content="x"),
+                SourceFile(path="Topic.md", content="y"),
+                SourceFile(path="Topic/Main.lean", content="def a := 1\n"),
+            ),
+        )
+
+
+def test_lean_spec_enforces_reference_caps_and_rejects_root_or_underscore_segments() -> None:
+    refs_64 = tuple(ArtifactRef(f"ref-{index:03d}") for index in range(MAX_LEAN_DEPENDENCIES))
+    LeanSpec(
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.PROOF,
+        entrypoint="Topic/Main.lean",
+        declaration="t",
+        dependencies=refs_64,
+    )
+    refs_65 = tuple(ArtifactRef(f"ref-{index:03d}") for index in range(MAX_LEAN_DEPENDENCIES + 1))
+    with pytest.raises(ValueError, match=f"{MAX_LEAN_DEPENDENCIES} references"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Topic/Main.lean",
+            declaration="t",
+            dependencies=refs_65,
+        )
+
+    assumptions_65 = tuple(
+        ArtifactRef(f"ass-{index:03d}") for index in range(MAX_LEAN_ASSUMPTIONS + 1)
+    )
+    with pytest.raises(ValueError, match=f"{MAX_LEAN_ASSUMPTIONS} references"):
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.PROOF,
+            entrypoint="Topic/Main.lean",
+            declaration="t",
+            assumptions=assumptions_65,
+        )
+
+    for bad_path in ("_root_/Init/Evil.lean", "_/Main.lean", "Topic/_.lean"):
+        with pytest.raises(ValueError, match="invalid module segment"):
+            LeanSpec(
+                toolchain="leanprover/lean4:v4.36.0",
+                role=LeanRole.CONTEXT,
+                entrypoint=bad_path,
+            )
+    for bad_decl in ("_root_.claim", "_", "Topic._"):
+        with pytest.raises(ValueError, match="declaration"):
+            LeanSpec(
+                toolchain="leanprover/lean4:v4.36.0",
+                role=LeanRole.STATEMENT,
+                entrypoint="Topic/Claim.lean",
+                declaration=bad_decl,
+            )

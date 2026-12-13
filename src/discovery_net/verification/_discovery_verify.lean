@@ -27,11 +27,11 @@ private def isTrustedSysrootModule (modName : Name) : Bool :=
 private def parseName (s : String) : Name :=
   s.toName
 
-private def isAllowedPartialHelper (c : ConstantInfo) : Bool :=
+private def isAllowedPartialHelper (safeDefnNames : Std.HashSet Name) (c : ConstantInfo) : Bool :=
   match c with
   | .defnInfo v =>
     match v.name with
-    | .str _ "_unsafe_rec" => v.safety == .partial
+    | .str base "_unsafe_rec" => v.safety == .partial && safeDefnNames.contains base
     | _ => false
   | _ => false
 
@@ -105,6 +105,13 @@ private def replayOleanIntoEnv
     return .error err
   if let .error err := checkImports md entry.moduleName allowedWorkspace then
     return .error err
+  let mut safeDefnNames : Std.HashSet Name := {}
+  for c in md.constants do
+    match c with
+    | .defnInfo v =>
+      if v.safety == .safe then
+        safeDefnNames := safeDefnNames.insert v.name
+    | _ => pure ()
   let mut newConsts : Std.HashMap Name ConstantInfo := {}
   let mut added : Array ConstantInfo := #[]
   let mut skipped? : Option ConstantInfo := none
@@ -114,9 +121,9 @@ private def replayOleanIntoEnv
     else if c.isUnsafe then
       return .error s!"constant '{c.name}' in '{entry.moduleName}' is unsafe"
     else if c.isPartial then
-      if isAllowedPartialHelper c then
+      if isAllowedPartialHelper safeDefnNames c then
         -- Terminating recursive definitions emit a compiler-only `._unsafe_rec` auxiliary
-        -- skipped by `Environment.replay`. Skip it so no proof or def can reference it.
+        -- skipped by `Environment.replay`. Skip it only when its safe base def exists here.
         pure ()
       else
         return .error s!"constant '{c.name}' in '{entry.moduleName}' is partial"
@@ -125,6 +132,8 @@ private def replayOleanIntoEnv
         match c with
         | .opaqueInfo _ =>
           return .error s!"constant '{c.name}' in '{entry.moduleName}' is opaque/partial"
+        | .quotInfo _ =>
+          return .error s!"constant '{c.name}' in '{entry.moduleName}' is a quotient primitive"
         | _ => pure ()
       if env.contains c.name || newConsts.contains c.name then
         return .error s!"duplicate constant '{c.name}' when replaying '{entry.moduleName}'"
@@ -193,10 +202,21 @@ private def checkAxiomsAllowed
     if !allowed.contains ax then
       throw s!"{contextLabel} uses disallowed axiom '{ax}'"
 
+private partial def freshKernelCheckNameAux (env : Environment) (base : Name) (idx : Nat) : Name :=
+  let candidate := Name.mkNum base idx
+  if env.contains candidate then
+    freshKernelCheckNameAux env base (idx + 1)
+  else
+    candidate
+
+private def freshKernelCheckName (env : Environment) (base : String) : Name :=
+  freshKernelCheckNameAux env (Name.mkSimple base) 0
+
 private def runMetaCheck {α : Type} (env : Environment) (action : MetaM α) : IO (Except String α) := do
   let ctx : Core.Context := {
     fileName := "<DiscoveryVerify>"
     fileMap := FileMap.ofString ""
+    options := Options.empty.setBool `smartUnfolding false
     maxHeartbeats := 0
   }
   let state : Core.State := { env := env }
@@ -204,13 +224,22 @@ private def runMetaCheck {α : Type} (env : Environment) (action : MetaM α) : I
   | .ok (val, _) => return .ok val
   | .error e => return .error e.toString
 
-private def checkIsProp (env : Environment) (e : Expr) : IO (Except String Bool) := do
+private def checkIsProp (env : Environment) (levelParams : List Name) (e : Expr) :
+    Except String Bool :=
   if e.hasMVar || e.hasLevelMVar then
-    return .error "type expression contains unresolved metavariables"
-  runMetaCheck env do
-    Meta.withTransparency .all do
-      let ty ← Meta.inferType e
-      Meta.isDefEq ty (Expr.sort Level.zero)
+    .error "type expression contains unresolved metavariables"
+  else
+    let checkDecl := Declaration.defnDecl {
+      name := freshKernelCheckName env "_DiscoveryVerify_IsProp"
+      levelParams := levelParams
+      type := Expr.sort Level.zero
+      value := e
+      hints := .opaque
+      safety := .safe
+    }
+    match env.addDeclCore 0 0 checkDecl none with
+    | .ok _ => .ok true
+    | .error _ => .ok false
 
 private partial def permutations {α : Type} : List α → List (List α)
   | [] => [[]]
@@ -235,17 +264,24 @@ private def kernelVerifyProves
     (targetLevelParams : List Name)
     (targetType : Expr)
     (renamedProofType : Expr) : Bool :=
-  let checkType := Expr.forallE `p renamedProofType targetType .default
-  let checkVal := Expr.lam `p renamedProofType (Expr.bvar 0) .default
-  let checkDecl := Declaration.thmDecl {
-    name := `_DiscoveryVerify_ProvesKernelCheck
+  let fwdDecl := Declaration.thmDecl {
+    name := freshKernelCheckName envCheck "_DiscoveryVerify_ProvesFwd"
     levelParams := targetLevelParams
-    type := checkType
-    value := checkVal
+    type := Expr.forallE `p renamedProofType targetType .default
+    value := Expr.lam `p renamedProofType (Expr.bvar 0) .default
   }
-  match envCheck.addDeclCore 0 0 checkDecl none with
-  | .ok _ => true
+  let bwdDecl := Declaration.thmDecl {
+    name := freshKernelCheckName envCheck "_DiscoveryVerify_ProvesBwd"
+    levelParams := targetLevelParams
+    type := Expr.forallE `p targetType renamedProofType .default
+    value := Expr.lam `p targetType (Expr.bvar 0) .default
+  }
+  match envCheck.addDeclCore 0 0 fwdDecl none with
   | .error _ => false
+  | .ok _ =>
+    match envCheck.addDeclCore 0 0 bwdDecl none with
+    | .ok _ => true
+    | .error _ => false
 
 private def kernelVerifyRefutes
     (envCheck : Environment)
@@ -266,7 +302,7 @@ private def kernelVerifyRefutes
         (Expr.lam `h concreteTarget (mkApp (Expr.bvar 1) (Expr.bvar 0)) .default)
         .default
     let checkDecl := Declaration.thmDecl {
-      name := `_DiscoveryVerify_RefuteKernelCheck
+      name := freshKernelCheckName envCheck "_DiscoveryVerify_RefuteKernelCheck"
       levelParams := proofLevelParams
       type := checkType
       value := checkVal
@@ -291,15 +327,12 @@ private def checkProvesDefEq
       permutations targetInfo.levelParams
     else
       [targetInfo.levelParams]
-  runMetaCheck envCheck do
-    Meta.withTransparency .all do
-      for perm in candidates do
-        let levels := perm.map Level.param
-        let renamedProofType := proofInfo.type.instantiateLevelParams proofInfo.levelParams levels
-        if ← Meta.isDefEq targetInfo.type renamedProofType then
-          if kernelVerifyProves envCheck targetInfo.levelParams targetInfo.type renamedProofType then
-            return true
-      return false
+  for perm in candidates do
+    let levels := perm.map Level.param
+    let renamedProofType := proofInfo.type.instantiateLevelParams proofInfo.levelParams levels
+    if kernelVerifyProves envCheck targetInfo.levelParams targetInfo.type renamedProofType then
+      return .ok true
+  return .ok false
 
 private def checkRefutesDefEq
     (envCheck : Environment)
@@ -309,6 +342,26 @@ private def checkRefutesDefEq
     return .error "target statement type contains metavariables"
   if proofInfo.type.hasMVar || proofInfo.type.hasLevelMVar then
     return .error "refutation type contains metavariables"
+  if targetInfo.levelParams.isEmpty then
+    return .ok (kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type targetInfo.type)
+  -- Try direct kernel checks for common universe instantiations before invoking MetaM.
+  let zeroLevels := targetInfo.levelParams.map (fun _ => Level.zero)
+  let zeroTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams zeroLevels
+  if kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type zeroTarget then
+    return .ok true
+  if proofInfo.levelParams.length == 1 then
+    let p0 := proofInfo.levelParams.head!
+    let uniformLevels := targetInfo.levelParams.map (fun _ => Level.param p0)
+    let uniformTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams uniformLevels
+    if kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type uniformTarget then
+      return .ok true
+  if proofInfo.levelParams.length == targetInfo.levelParams.length &&
+      proofInfo.levelParams.length <= 4 then
+    for perm in permutations proofInfo.levelParams do
+      let permLevels := perm.map Level.param
+      let permTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams permLevels
+      if kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type permTarget then
+        return .ok true
   let metaRes ← runMetaCheck envCheck do
     Meta.withTransparency .all do
       let lmvars ← targetInfo.levelParams.mapM (fun _ => Meta.mkFreshLevelMVar)
@@ -528,7 +581,7 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
             failJson resp? s!"kernel replay failed for statement '{declName}': {e.toString}"
             return
 
-        match ← checkIsProp envNoTarget targetInfo.type with
+        match checkIsProp envNoTarget targetInfo.levelParams targetInfo.type with
         | .error err =>
           failJson resp? s!"statement '{declName}' type check failed: {err}"
           return
@@ -641,11 +694,22 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
           return
         | _ => pure ()
 
+      match declName with
+      | .str _ "_unsafe_rec" =>
+        failJson resp? s!"proof declaration '{declName}' must not target compiler helper '_unsafe_rec'"
+        return
+      | _ => pure ()
+
       let entrypoint := selfOleans.back!
       let (entryMd, _) ← readModuleData entrypoint.path
-      let proofInfo? := entryMd.constants.find? (fun c => c.name == declName)
-      let some proofInfo := proofInfo?
-        | failJson resp? s!"declaration '{declName}' not found in entrypoint '{entrypoint.moduleName}'"
+      if !entryMd.constants.any (fun c => c.name == declName) then
+        failJson resp? s!"declaration '{declName}' not found in entrypoint '{entrypoint.moduleName}'"
+        return
+      if !proofAdded.any (fun c => c.name == declName) then
+        failJson resp? s!"declaration '{declName}' was not replayed into kernel environment"
+        return
+      let some proofInfo := proofEnv.find? declName
+        | failJson resp? s!"declaration '{declName}' not found in kernel-replayed proof environment"
           return
 
       match proofInfo with
@@ -655,7 +719,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
         failJson resp? s!"proof declaration '{declName}' must be a theorem or definition"
         return
 
-      match ← checkIsProp proofEnv proofInfo.type with
+      match checkIsProp proofEnv proofInfo.levelParams proofInfo.type with
       | .error err =>
         failJson resp? s!"proof declaration '{declName}' type check failed: {err}"
         return

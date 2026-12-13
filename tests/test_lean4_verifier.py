@@ -1501,3 +1501,316 @@ def test_review_8_rejects_unsatisfiable_universe_refutation_counterexample(
     bogus_res = verifier.verify(bogus_refutation, store)
     assert bogus_res.status is VerificationStatus.FAILED
     assert bogus_res.reason is not None and "does not prove negation" in bogus_res.reason
+
+
+def test_review_9_definitional_equality_unfolding_imported_defs_succeeds(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    """Regression test: kernel defeq must not hit `realizedImportedConsts` empty error."""
+    store: dict[ArtifactRef, Contribution] = {}
+    stmt_5 = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="5 = 5",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(path="Review9/S5.lean", content="theorem s5 : (5 : Nat) = 5 := by sorry\n"),
+        ),
+        entrypoint="Review9/S5.lean",
+        declaration="s5",
+    )
+    proof_2p3 = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="2 + 3 = 5 proves 5 = 5",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Review9/P2p3.lean", content="theorem p2p3 : 2 + 3 = 5 := rfl\n"),),
+        entrypoint="Review9/P2p3.lean",
+        declaration="p2p3",
+        target=stmt_5,
+    )
+    assert verifier.verify(proof_2p3, store).status is VerificationStatus.VERIFIED
+
+    stmt_len = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="[1, 2].length = 2",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(
+                path="Review9/SLen.lean",
+                content="theorem slen : ([1, 2] : List Nat).length = 2 := by sorry\n",
+            ),
+        ),
+        entrypoint="Review9/SLen.lean",
+        declaration="slen",
+    )
+    proof_len = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="2 = 2 proves [1, 2].length = 2",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(path="Review9/PLen.lean", content="theorem plen : (2 : Nat) = 2 := rfl\n"),
+        ),
+        entrypoint="Review9/PLen.lean",
+        declaration="plen",
+        target=stmt_len,
+    )
+    assert verifier.verify(proof_len, store).status is VerificationStatus.VERIFIED
+
+    stmt_false = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="1 = 2",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(
+                path="Review9/SFalse.lean", content="theorem sfalse : (1 : Nat) = 2 := by sorry\n"
+            ),
+        ),
+        entrypoint="Review9/SFalse.lean",
+        declaration="sfalse",
+    )
+    refute_unfolded = _register(
+        store,
+        kind=ContributionKind.COUNTEREXAMPLE,
+        title="(0 + 1 = 2) -> False refutes 1 = 2",
+        toolchain=toolchain,
+        role=LeanRole.REFUTATION,
+        files=(
+            SourceFile(
+                path="Review9/RUnfold.lean",
+                content="theorem runfold : (0 + 1 = 2) → False := by decide\n",
+            ),
+        ),
+        entrypoint="Review9/RUnfold.lean",
+        declaration="runfold",
+        target=stmt_false,
+    )
+    assert verifier.verify(refute_unfolded, store).status is VerificationStatus.VERIFIED
+
+    wrong_proof = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Wrong proof 6 = 6 against 5 = 5",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review9/PWrong.lean", content="theorem pwrong : (6 : Nat) = 6 := rfl\n"
+            ),
+        ),
+        entrypoint="Review9/PWrong.lean",
+        declaration="pwrong",
+        target=stmt_5,
+    )
+    wrong_res = verifier.verify(wrong_proof, store)
+    assert wrong_res.status is VerificationStatus.FAILED
+    assert wrong_res.reason is not None and "not definitionally equal" in wrong_res.reason
+
+
+def test_review_10_statement_depending_on_conditional_and_refuted_proof(
+    verifier: LeanVerifier,
+    toolchain: str,
+) -> None:
+    store: dict[ArtifactRef, Contribution] = {}
+    base_stmt = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="False base assumption",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(
+                path="Review10/Base.lean", content="theorem baseFalse : (0 : Nat) = 1 := by sorry\n"
+            ),
+        ),
+        entrypoint="Review10/Base.lean",
+        declaration="baseFalse",
+    )
+    cond_proof = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Conditional proof exposing helper",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Review10/CondProof.lean",
+                content=(
+                    "import Review10.Base\n"
+                    "def helperFromProof : Nat := 7\n"
+                    "theorem derived : (0 : Nat) = 1 := baseFalse\n"
+                ),
+            ),
+        ),
+        entrypoint="Review10/CondProof.lean",
+        declaration="derived",
+        assumptions=(base_stmt,),
+    )
+    dependent_stmt = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="Statement depending on conditional proof",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(
+                path="Review10/DepStmt.lean",
+                content=(
+                    "import Review10.CondProof\n"
+                    "theorem depClaim : helperFromProof = 7 := by sorry\n"
+                ),
+            ),
+        ),
+        entrypoint="Review10/DepStmt.lean",
+        declaration="depClaim",
+        dependencies=(cond_proof,),
+    )
+
+    before_refute = verifier.verify(dependent_stmt, store)
+    assert before_refute.status is VerificationStatus.CONDITIONAL
+    assert before_refute.undischarged_assumptions == (base_stmt,)
+
+    _register(
+        store,
+        kind=ContributionKind.COUNTEREXAMPLE,
+        title="Refute baseFalse",
+        toolchain=toolchain,
+        role=LeanRole.REFUTATION,
+        files=(
+            SourceFile(
+                path="Review10/RefuteBase.lean",
+                content="theorem refuteBase : (0 : Nat) = 1 → False := by decide\n",
+            ),
+        ),
+        entrypoint="Review10/RefuteBase.lean",
+        declaration="refuteBase",
+        target=base_stmt,
+    )
+    after_refute = verifier.verify(dependent_stmt, store)
+    assert after_refute.status is VerificationStatus.FAILED
+    assert after_refute.refuted_assumptions == (base_stmt,)
+
+
+def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -> None:
+    from unittest.mock import patch
+
+    from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
+
+    store: dict[ArtifactRef, Contribution] = {}
+    stmt = _register(
+        store,
+        kind=ContributionKind.CONJECTURE,
+        title="Target statement",
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.STATEMENT,
+        files=(
+            SourceFile(path="Review11/S.lean", content="theorem s : (0 : Nat) = 1 := by sorry\n"),
+        ),
+        entrypoint="Review11/S.lean",
+        declaration="s",
+    )
+    slow_refute = _register(
+        store,
+        kind=ContributionKind.COUNTEREXAMPLE,
+        title="Slow refutation exhausting budget",
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.REFUTATION,
+        files=(
+            SourceFile(
+                path="Review11/Slow.lean",
+                content="theorem r : (0 : Nat) = 1 → False := by decide\n",
+            ),
+        ),
+        entrypoint="Review11/Slow.lean",
+        declaration="r",
+        target=stmt,
+    )
+
+    def fake_compile(
+        _self: LeanVerifier,
+        *,
+        reference: ArtifactRef,
+        session: object,
+        stack: frozenset[ArtifactRef],
+    ) -> _VerifiedNode:
+        del session, stack
+        if reference == slow_refute:
+            raise _UnverifiableError("overall verification time budget exhausted before compiling")
+        contrib = store[reference]
+        assert contrib.lean is not None
+        return _VerifiedNode(
+            ref=reference,
+            role=contrib.lean.role,
+            declaration=contrib.lean.declaration,
+            self_oleans=(),
+            dep_oleans=(),
+            sealed_entrypoint_olean=None,
+            axioms=(),
+            transitive_assumptions=(),
+            assumption_decl_names=frozenset(),
+        )
+
+    with (
+        LeanVerifier() as mock_verifier,
+        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
+    ):
+        res = mock_verifier.verify(stmt, store)
+    assert res.status is VerificationStatus.UNVERIFIABLE
+
+
+def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from discovery_net.verification.lean4 import _UnverifiableError, _wrap_with_os_sandbox
+
+    with pytest.raises(ValueError, match="finite positive"):
+        LeanVerifier(timeout_seconds=float("nan"))
+    with pytest.raises(ValueError, match="finite positive"):
+        LeanVerifier(total_timeout_seconds=float("inf"))
+
+    with (
+        patch("discovery_net.verification.lean4.sys.platform", "linux"),
+        patch("discovery_net.verification.lean4.shutil.which", return_value=None),
+    ):
+        with pytest.raises(_UnverifiableError, match="no OS sandbox available"):
+            _wrap_with_os_sandbox(
+                ("lean", "--version"),
+                writable_dir=tmp_path,
+                ro_deps_dir=tmp_path,
+                sysroot=tmp_path,
+                allow_unsandboxed=False,
+            )
+        assert _wrap_with_os_sandbox(
+            ("lean", "--version"),
+            writable_dir=tmp_path,
+            ro_deps_dir=tmp_path,
+            sysroot=tmp_path,
+            allow_unsandboxed=True,
+        ) == ("lean", "--version")
+
+    with (
+        patch("discovery_net.verification.lean4.sys.platform", "linux"),
+        patch("discovery_net.verification.lean4.shutil.which", return_value="/usr/bin/bwrap"),
+    ):
+        wrapped = _wrap_with_os_sandbox(
+            ("lean", "--version"),
+            writable_dir=tmp_path,
+            ro_deps_dir=tmp_path,
+            sysroot=tmp_path,
+        )
+        assert wrapped[0] == "bwrap"
+        assert "--unshare-net" in wrapped
+        assert "--unshare-pid" in wrapped
+        assert "--cap-drop" in wrapped
+        # Must NOT bind host root `/` read-only (which would expose $HOME secrets).
+        for idx in range(len(wrapped) - 2):
+            assert not (wrapped[idx] == "--ro-bind" and wrapped[idx + 1] == "/")

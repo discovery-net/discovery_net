@@ -521,6 +521,83 @@ def test_cli_verify_checks_a_committed_lean_proof_against_local_ledger(
     assert payload["axioms"] == []
 
 
+@pytest.mark.skipif(shutil.which("lean") is None, reason="lean executable is not installed")
+def test_cli_verify_handles_readonly_ledger_and_well_formed_exit_codes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with LeanVerifier() as verifier:
+        toolchain = f"leanprover/lean4:v{verifier.local_lean_version()}"
+
+    ctx_entry = _ledger_entry(
+        Contribution(
+            kind=ContributionKind.FORMALIZATION,
+            title="CLI context",
+            body="",
+            created_at=datetime(2026, 8, 26, 16, tzinfo=UTC),
+            files=(
+                SourceFile(path="CliRo/Defs.lean", content="def inc (n : Nat) : Nat := n + 1\n"),
+            ),
+            lean=LeanSpec(
+                toolchain=toolchain,
+                role=LeanRole.CONTEXT,
+                entrypoint="CliRo/Defs.lean",
+            ),
+        ),
+        transaction_index=0,
+    )
+    ctx_ref = artifact_ref(ctx_entry.transaction.envelopes[0])
+    ledger_path = tmp_path / "readonly_ledger.sqlite"
+    SQLiteArtifactLedgerStore(path=ledger_path).save(
+        ArtifactLedgerSnapshot(height=1, entries=(ctx_entry,))
+    )
+    ledger_path.chmod(0o444)
+    try:
+        exit_code = main(("verify", "--ledger-path", str(ledger_path), ctx_ref))
+        captured = capsys.readouterr()
+        assert exit_code == 0
+        assert captured.err == ""
+        payload = cast(dict[str, object], json.loads(captured.out))
+        assert payload["status"] == "well_formed"
+
+        strict_code = main(
+            ("verify", "--ledger-path", str(ledger_path), "--require-verified", ctx_ref)
+        )
+        strict_captured = capsys.readouterr()
+        assert strict_code == 1
+        assert strict_captured.err == ""
+        strict_payload = cast(dict[str, object], json.loads(strict_captured.out))
+        assert strict_payload["status"] == "well_formed"
+    finally:
+        ledger_path.chmod(0o644)
+
+
+def test_cli_submit_rejects_empty_lean_toolchain_flag_instead_of_dropping_lean(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    key_path = _write_private_key(tmp_path)
+    exit_code = main(
+        (
+            "submit",
+            "contribution",
+            "--private-key",
+            str(key_path),
+            "--kind",
+            ContributionKind.CONJECTURE,
+            "--title",
+            "Bad empty toolchain",
+            "--body",
+            "Should fail.",
+            "--lean-toolchain",
+            "",
+        )
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "Lean submissions require" in captured.err
+
+
 def _write_private_key(directory: Path) -> Path:
     path = directory / "agent.pem"
     path.write_bytes(

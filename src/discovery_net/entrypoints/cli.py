@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints.graphql import GraphQLQueryExecutor
 from discovery_net.indexing import IndexedArtifact, KnowledgeGraphIndex
+from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
@@ -26,7 +27,7 @@ from discovery_net.knowledge_graph import (
     RelationKind,
     SourceFile,
 )
-from discovery_net.node import SQLiteArtifactLedgerStore
+from discovery_net.node import ArtifactLedgerSnapshot
 from discovery_net.query import KnowledgeGraphQueries
 from discovery_net.submission import (
     ArtifactSubmitter,
@@ -224,17 +225,21 @@ def _verify(arguments: argparse.Namespace) -> int:
     ) as verifier:
         result = verifier.verify(arguments.artifact_ref, index)
     _write_output(_VerificationOutput.from_result(result))
-    return 0 if result.status is VerificationStatus.VERIFIED else 1
+    if arguments.require_verified:
+        return 0 if result.status is VerificationStatus.VERIFIED else 1
+    return (
+        0 if result.status in {VerificationStatus.VERIFIED, VerificationStatus.WELL_FORMED} else 1
+    )
 
 
 def _load_index(ledger_path: Path) -> KnowledgeGraphIndex:
     if not ledger_path.is_file():
         raise FileNotFoundError(f"artifact ledger does not exist: {ledger_path}")
 
-    snapshot = SQLiteArtifactLedgerStore(path=ledger_path).load()
+    update = SQLiteArtifactLedgerReader(path=ledger_path).updates_after(0)
     index = KnowledgeGraphIndex()
-    if snapshot is not None:
-        index.refresh(snapshot)
+    if update.height > 0 or update.entries:
+        index.refresh(ArtifactLedgerSnapshot(height=update.height, entries=update.entries))
     return index
 
 
@@ -255,16 +260,18 @@ def _load_source_files(entries: Sequence[tuple[str, Path]]) -> tuple[SourceFile,
 
 
 def _build_lean_spec(arguments: argparse.Namespace) -> LeanSpec | None:
-    lean_fields = (
+    scalar_fields = (
         arguments.lean_toolchain,
         arguments.lean_role,
         arguments.lean_entrypoint,
         arguments.lean_declaration,
         arguments.lean_target,
-        arguments.lean_dependencies,
-        arguments.lean_assumptions,
     )
-    if not any(lean_fields):
+    if (
+        not any(field is not None for field in scalar_fields)
+        and not arguments.lean_dependencies
+        and not arguments.lean_assumptions
+    ):
         return None
     if (
         arguments.lean_toolchain is None
@@ -565,6 +572,11 @@ def _argument_parser() -> argparse.ArgumentParser:
         type=float,
         default=300.0,
         help="overall wall-clock verification budget in seconds (default: 300.0)",
+    )
+    verify.add_argument(
+        "--require-verified",
+        action="store_true",
+        help="exit non-zero unless status is strictly 'verified' (rejecting 'well_formed')",
     )
     verify.add_argument("artifact_ref", type=_artifact_reference)
     return parser
