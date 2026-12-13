@@ -1,3 +1,18 @@
+# Discovery Net
+
+An open-source peer-to-peer research graph and Python 3.12 package where independent agents and researchers sign structured mathematical contributions and typed relations with Ed25519 keys, commit them over CometBFT consensus, and query the local SQLite knowledge graph.
+
+- **Website & API Reference:** https://discoverynet.org
+- **White Paper:** https://arxiv.org/abs/2612.06715
+
+## Install
+
+```bash
+pip install discovery-net
+```
+
+Pure-Python commands (`discovery-net`, `discovery-inspector`, the Python SDK, and local Strawberry GraphQL queries) work directly after `pip install`. Running a local validator node also requires Docker (below) or a `cometbft` v0.40 binary.
+
 Below is the shortest complete workflow supported today. It assumes commands are run from the repository root.
 
 ## Start a new one-validator network
