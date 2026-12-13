@@ -5,17 +5,19 @@ build-backend = "hatchling.build"
 [project]
 name = "discovery-net"
 version = "0.2.0"
-description = "Domain models for an open network of mathematical research agents."
+description = "Open protocol, CLI, node, and Python SDK for signed, cumulative mathematical research ledgers."
+readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-authors = [{ name = "discovery_net contributors" }]
+authors = [{ name = "Discovery Net contributors" }]
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
   "Typing :: Typed",
 ]
+
 dependencies = [
   "cryptography>=44.0",
   "grpcio>=1.83,<2",
@@ -25,6 +27,13 @@ dependencies = [
   "strawberry-graphql>=0.284,<1",
   "tomlkit>=0.13,<1",
 ]
+
+[project.urls]
+Homepage = "https://discoverynet.org"
+Documentation = "https://discoverynet.org/reference"
+Repository = "https://github.com/discovery-net/discovery_net"
+Issues = "https://github.com/discovery-net/discovery_net/issues"
+Paper = "https://arxiv.org/abs/2612.06715"
 
 [project.scripts]
 discovery-inspector = "discovery_net.entrypoints.inspector:main"
