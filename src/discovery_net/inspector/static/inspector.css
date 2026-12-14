@@ -188,17 +188,23 @@ h2,
   height: calc(var(--header) - 1px);
 }
 .brand {
-  font-size: 21px;
-  letter-spacing: -0.046em;
-  gap: 9px;
+  justify-self: start;
   color: var(--ink);
-  font-weight: 630;
-  white-space: nowrap;
+  flex: none;
 }
 .mark {
-  width: 31px;
-  height: 31px;
-  color: var(--accent);
+  display: block;
+  width: 180px;
+  height: auto;
+}
+.brand-symbol {
+  fill: var(--accent);
+}
+html[data-theme="light"] .brand {
+  color: #10141b;
+}
+html[data-theme="light"] .brand-symbol {
+  fill: #2247ed;
 }
 .tabs {
   gap: clamp(20px, 2.25vw, 44px);
@@ -1697,12 +1703,8 @@ code {
   .tabs a {
     font-size: 13px;
   }
-  .brand {
-    font-size: 19px;
-  }
   .mark {
-    width: 27px;
-    height: 27px;
+    width: 162px;
   }
   .network-layout {
     display: grid;
@@ -1934,9 +1936,8 @@ code {
   }
 }
 @media (max-width: 420px) {
-  .brand {
-    font-size: 18px;
-    gap: 7px;
+  .mark {
+    width: 151px;
   }
   .bar .tools button,
   .bar .tools a {

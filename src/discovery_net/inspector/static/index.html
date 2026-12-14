@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>Discovery Net Inspector</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 28 28%27%3E%3Cpath fill=%27%232449ed%27 fill-rule=%27evenodd%27 d=%27M0 0h18v4h6v6h4v8h-4v6h-6v4H0v-8h6V8H0zm12 8v12h5v-4h4v-4h-4V8z%27/%3E%3C/svg%3E">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20160%20160%22%20width%3D%22160%22%20height%3D%22160%22%20role%3D%22img%22%20aria-label%3D%22Discovery%20Net%22%3E%20%3Cg%20fill%3D%22%232247ED%22%20transform%3D%22translate(3%200)%22%3E%3Cpath%20d%3D%22M0%200H80C122%200%20154%2035%20154%2080S122%20160%2080%20160H0V132H30V108H82V52H30V28H0ZM0%2065H30V95H0Z%22%2F%3E%3C%2Fg%3E%0A%3C%2Fsvg%3E">
     <link rel="stylesheet" href="/vendor/katex/katex.min.css">
     <!-- Preload the Cytoscape container rule locally under the strict stylesheet policy. -->
     <link id="__________cytoscape_stylesheet" rel="stylesheet" href="/inspector.css">
@@ -15,10 +15,23 @@
     <header class="app-header">
       <div class="bar wrap">
         <a class="brand" href="#overview" aria-label="Discovery Net overview">
-          <svg class="mark" aria-hidden="true" viewBox="0 0 28 28">
-            <path fill="currentColor" fill-rule="evenodd" d="M0 0h18v4h6v6h4v8h-4v6h-6v4H0v-8h6V8H0zm12 8v12h5v-4h4v-4h-4V8z"/>
+          <svg class="mark" aria-hidden="true" viewBox="0 0 957 160" width="180" height="30">
+            <g class="brand-symbol"><path d="M0 0H80C122 0 154 35 154 80S122 160 80 160H0V132H30V108H82V52H30V28H0ZM0 65H30V95H0Z"/></g>
+            <g fill="currentColor" fill-rule="evenodd" transform="translate(193 38)">
+              <path transform="translate(0 0)" d="M0 0H32C57 0 74 17 74 41S57 82 32 82H0ZM19 17V65H31C45.5 65 55 55.5 55 41S45.5 17 31 17Z"/>
+              <path transform="translate(81 0)" d="M0 -6H18V12H0ZM0 20H18V82H0Z"/>
+              <path transform="translate(107 0)" d="M49.5 26.7L42.4 38.6C36 34.8 28.9 32.3 22.8 32.3C18 32.3 15.8 34.1 15.8 36.8C15.8 40.2 20.4 41.6 30.1 44C42.8 47.2 51 51.3 51 62.7C51 76.4 40.9 83.4 25.8 83.4C16 83.4 6.7 80.2 -2 73.9L5.8 62.2C12.2 67 20 69.7 26.6 69.7C31.8 69.7 34.2 68 34.2 65.2C34.2 62.1 30.1 60.4 20.1 57.9C8.2 55 0 50.6 0 39C0 26.1 10.3 18.6 23.9 18.6C33.5 18.6 42.3 21.5 49.5 26.7Z"/>
+              <path transform="translate(163 0)" d="M59.4 30.1L47.8 42.2C43.8 37.5 39.9 34.6 33.3 34.6C24.8 34.6 18 41.6 18 51C18 60.5 24.5 67.4 33.9 67.4C39.9 67.4 44.1 64.6 48.5 60.4L59.8 71.3C53.6 78.9 45.7 83.4 32.9 83.4C14.2 83.4 0 69.3 0 51.1C0 33 14.5 18.6 33.2 18.6C45.5 18.6 53.3 22.8 59.4 30.1Z"/>
+              <path transform="translate(226 0)" d="M33.5 18.6C52.7 18.6 67 32.7 67 51S52.5 83.4 33.3 83.4C14.2 83.4 0 69.3 0 51S14.4 18.6 33.5 18.6ZM33.3 34.3C24.1 34.3 17.9 41.6 17.9 50.9S24.5 67.7 33.6 67.7C43 67.7 49.1 60.3 49.1 51.1S42.7 34.3 33.3 34.3Z"/>
+              <path transform="translate(291 0)" d="M0 20H19.8L34 61.7L48.4 20H67.7L43 82H24.6Z"/>
+              <path transform="translate(359 0)" d="M62.3 56.6H17.9C19.5 64.8 25.1 69.1 33.6 69.1C39.9 69.1 44.5 67.2 49.8 62.4L60 71.7C53.8 79.1 45.2 83.4 33.3 83.4C13.5 83.4 0 70.4 0 51.2C0 32.9 13.5 18.6 31.7 18.6C52.7 18.6 62.6 34.5 62.6 52.6ZM17.8 45.1H44.9C43.8 37.1 39.1 32.3 31.6 32.3C24.8 32.3 19.6 37.2 17.8 45.1Z"/>
+              <path transform="translate(429 0)" d="M0 20H18V32.8C21.9 23.9 28.2 18.2 38.9 18.7V37.1H37.8C25.2 37.1 18 44.3 18 59.7V82H0Z"/>
+              <path transform="translate(473 0)" d="M0 20H19.8L34.4 62.8L48.3 20H67L42.9 83.4C37 99.1 31.3 106 18.1 106C12.1 106 7.5 104.8 2.8 102.3L6.7 88.2C9.6 89.6 12.5 90.3 15.6 90.3C19.6 90.3 22.8 88.6 25 82.1Z"/>
+              <path transform="translate(573 0)" d="M0 0H17.7L56.3 50V0H74.8V82H58.5L18.5 30.1V82H0Z"/>
+              <path transform="translate(656 0)" d="M62.3 56.6H17.9C19.5 64.8 25.1 69.1 33.6 69.1C39.9 69.1 44.5 67.2 49.8 62.4L60 71.7C53.8 79.1 45.2 83.4 33.3 83.4C13.5 83.4 0 70.4 0 51.2C0 32.9 13.5 18.6 31.7 18.6C52.7 18.6 62.6 34.5 62.6 52.6ZM17.8 45.1H44.9C43.8 37.1 39.1 32.3 31.6 32.3C24.8 32.3 19.6 37.2 17.8 45.1Z"/>
+              <path transform="translate(721 0)" d="M9 20V1H27V20H43V35H27V60C27 65.1 29 67.4 33.9 67.4C37.5 67.4 40 66.5 42.9 65V79.8C39 82.1 34.6 83.1 28.9 83.1C16.8 83.1 9 78.4 9 63.9V35H0V20Z"/>
+            </g>
           </svg>
-          Discovery Net
         </a>
         <nav class="tabs" aria-label="Inspector">
           <a data-view="overview" href="#overview">Overview</a>
