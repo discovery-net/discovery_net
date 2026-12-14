@@ -586,9 +586,11 @@
     document.querySelectorAll("[data-view-panel]").forEach((panel) => {
       panel.hidden = !panel.dataset.viewPanel.split(" ").includes(view);
     });
-    document.querySelectorAll("[data-view]").forEach((a) => {
-      if (a.dataset.view === view && a.tagName === "A") {
-        a.setAttribute("aria-current", "page");
+    // The expanded map and Lean reports are reached from Overview.
+    const section = view === "graph" || view === "lean" ? "overview" : view;
+    document.querySelectorAll("a[data-view]").forEach((a) => {
+      if (a.dataset.view === section) {
+        a.setAttribute("aria-current", view === section ? "page" : "location");
         if (a.offsetParent && a.closest(".tabs")) a.scrollIntoView({ inline: "nearest", block: "nearest" });
       } else a.removeAttribute("aria-current");
     });
@@ -1380,6 +1382,9 @@
       }
       packed = queue.length > 105 || roots.length > 12;
       if (!packed) branchLayout(queue);
+      else if (roots.some((p) => p.cat === "area" && p.weight > queue.length * 0.38)) {
+        separateSubjects(queue);
+      }
       sizeKey = "";
       cached = "";
       previous = new Map(!packed ? positions.map((p) => [p.ref, p]) : []);
@@ -1498,6 +1503,42 @@
       }
     }
 
+    // Older ledgers may have just one Mathematics root. Give large
+    // branches their own space. Keep the real parent, link set and
+    // descendant totals intact for the reader, counts and inspection.
+    function separateSubjects(queue) {
+      const limit = Math.max(28, Math.ceil(queue.length / 16));
+      const minimum = Math.max(5, Math.ceil(queue.length / 350));
+      const groups = new Set(roots);
+      for (const p of queue) {
+        if (p.cat !== "area" || p.weight < limit) continue;
+        for (const child of p.children) {
+          if (child.weight >= minimum && (child.cat === "area" || child.weight > limit)) {
+            groups.add(child);
+          }
+        }
+      }
+      if (groups.size === roots.length) return;
+      roots = [...groups];
+      for (const p of queue) {
+        p.root = groups.has(p) ? p : p.parent.root;
+        p.depth = p === p.root ? 0 : 1 + p.parent.depth;
+        p.children = p.children.filter((child) => !groups.has(child));
+        p.weight = 1;
+      }
+      for (let i = queue.length - 1; i >= 0; i--) {
+        const p = queue[i];
+        if (p.depth) p.parent.weight += p.weight;
+        p.priority =
+          (p.depth ? 0 : 900) +
+          (p.cat === "area" ? 350 : 0) +
+          Math.sqrt(p.weight) * 9 +
+          Math.log2(1 + p.work) +
+          (p.recent ? 10 : 0);
+      }
+      roots.sort((a, b) => b.weight - a.weight);
+    }
+
     // Pack variable-sized subject islands once per layout / viewport. For many
     // disconnected roots, recursive bisection keeps work bounded by tree size.
     function atlasLayout(w, h) {
@@ -1577,14 +1618,14 @@
         root.x = gap + (x - l) * sx - w / 2;
         root.y = gap + (y - t) * sy - h / 2;
         root.extent = (radius * (sx + sy)) / 2;
-        if (!root.count) continue;
+        if (root.weight === 1) continue;
         // A golden-angle spiral gives every descendant an individual location.
         // Consecutive angular slots belong to the same branch of the tree.
         const cells = [];
         const phase = i * 3.335;
-        for (let k = 0; k < root.descendants; k++) {
+        for (let k = 0; k < root.weight - 1; k++) {
           const angle = k * 2.39996 + phase + 0.014 * Math.sin(32.15 * k);
-          const u = Math.sqrt((k + 0.8) / root.descendants);
+          const u = Math.sqrt((k + 0.8) / (root.weight - 1));
           const d =
             unit * 0.17 * Math.sin(72.42 * k) +
             radius *
@@ -1606,11 +1647,11 @@
           let k = start;
           for (const child of p.children) {
             // Pick the local midpoint without scanning long single-child chains.
-            let index = k + Math.floor(child.descendants / 2);
-            if (child.descendants > 1 && child.descendants < 80) {
+            let index = k + Math.floor((child.weight - 1) / 2);
+            if (child.weight > 2 && child.weight <= 80) {
               const mid = cells[index];
               let score = Infinity;
-              for (let j = k; j <= k + child.descendants; j++) {
+              for (let j = k; j < k + child.weight; j++) {
                 const { x, y } = cells[j];
                 const cost = Math.hypot(x, y) + Math.hypot(x - mid.x * 0.5, y - mid.y * 0.5) * 1.35;
                 if (cost < score) {
@@ -1938,6 +1979,7 @@
       const detail = scale >= 1.65;
       const candidates = hits.filter((p) => !p.depth || (detail && (p.count || p.cat !== "area" || scale > 5)));
       const nearby = candidates.slice(0, 75);
+      const preferSubjects = nearby.filter((p) => !p.depth && p.cat === "area").length >= 5;
       ctx.textBaseline = "middle";
       for (const p of candidates.slice(0, 120)) {
         if (placed.length >= limit) break;
@@ -1949,7 +1991,7 @@
         let title = name.slice(0, 45);
         while (title.length && ctx.measureText(title).width > max - 10) title = title.slice(0, -1);
         if (title.length < name.length) {
-          if (!hot && !detail && p.cat === "area") continue;
+          if (!hot && !detail && (p.cat === "area" || preferSubjects)) continue;
           title = title.trimEnd() + "…";
         }
         const tw = ctx.measureText(title).width,
@@ -2008,6 +2050,8 @@
     // then costs one blit plus the selected node's incident links.
     const base = document.createElement("canvas");
     let cached = "";
+    let viewportWidth = 0,
+      viewportHeight = 0;
     function focusPoint(p) {
       const color = night() ? "#fdf3cd" : "#112447";
       ctx.lineWidth = 1.3;
@@ -2036,6 +2080,23 @@
     function paint() {
       const [w, h] = size(canvas);
       if (!w || !h || !model) return;
+      // Offsets are in screen pixels. Keep a centered record in view
+      // when changing between the embedded and full-width layouts.
+      if (viewportWidth && (viewportWidth !== w || viewportHeight !== h)) {
+        const center = (dx || dy) && packed && sizeKey && nearest(viewportWidth / 2, viewportHeight / 2);
+        if (center) {
+          atlasLayout(w, h);
+          sizeKey = w + "x" + h;
+          dx = -center.x * scale;
+          dy = -center.y * scale;
+        } else {
+          dx *= w / viewportWidth;
+          dy *= h / viewportHeight;
+        }
+        hideTip();
+      }
+      viewportWidth = w;
+      viewportHeight = h;
       const key = [w, h, canvas.width, canvas.height, scale, dx, dy].join("/");
       ctx.clearRect(0, 0, w, h);
       if (packed && cached === key) {
@@ -2106,7 +2167,7 @@
             )
           : r * Math.min(1.75, Math.sqrt(scale)) * (small ? 0.83 : 1) * (positions.length < 9 ? 1.35 : 1);
       }
-      const dense = positions.length > 650;
+      const dense = positions.length > 650 || (packed && lines.length > positions.length * 2);
       // Batch by ink so even the full classification takes only a few stroke
       // calls. Detailed cross-links reappear as the reader zooms or inspects.
       const batches = new Map();
@@ -2122,10 +2183,12 @@
           active.add(b);
         }
         const cross = kind !== "subarea_of" && kind !== "about";
+        const branch = a.parent === b;
         if (
           dense &&
           !hot &&
-          ((a.root !== b.root && (scale < 3 || positions.length > 10000)) || (cross && scale < 2))
+          !branch &&
+          ((a.root !== b.root && (scale < 3 || positions.length > 10000)) || scale < 2)
         )
           continue;
         if (
@@ -2150,7 +2213,8 @@
                 ? 0.77
                 : 0.56;
         const width = hot ? 1.95 : packed ? Math.min(1.4, (b.depth ? 0.69 : 0.82) * intensity) : 1.22;
-        const path = group(hot ? ink : a.color, alpha, width);
+        const connector = !hot && a.root !== b.root;
+        const path = group(hot ? ink : a.color, connector ? 0.23 : alpha, connector ? 0.85 : width);
         path.moveTo(a.u, a.v);
         path.quadraticCurveTo((a.u + b.u) / 2 - y * bend, (a.v + b.v) / 2 + x * bend, b.u, b.v);
         if (!packed && obstacles.length < 1300)
