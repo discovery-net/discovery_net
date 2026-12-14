@@ -1,0 +1,435 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.56in,top=0.52in,bottom=0.54in,columnsep=0.23in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{balance}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{pgfplots}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\pgfplotsset{compat=1.18}
+
+\definecolor{cblue}{RGB}{27,94,168}
+\definecolor{cred}{RGB}{184,42,42}
+\definecolor{cgreen}{RGB}{31,122,76}
+\definecolor{corange}{RGB}{204,102,0}
+\definecolor{cpurple}{RGB}{112,48,160}
+\definecolor{cgray}{RGB}{90,95,105}
+
+\hypersetup{colorlinks=true,linkcolor=cblue,citecolor=cblue,urlcolor=cblue}
+
+\titlespacing*{\section}{0pt}{6pt}{2.5pt}
+\titlespacing*{\subsection}{0pt}{4.5pt}{1.5pt}
+\titleformat{\section}{\normalsize\bfseries}{\thesection.}{0.45em}{}
+\titleformat{\subsection}{\small\bfseries}{\thesubsection}{0.45em}{}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\setlength{\parskip}{1.4pt}
+\setlength{\abovecaptionskip}{2.5pt}
+\setlength{\belowcaptionskip}{1.5pt}
+\setlength{\textfloatsep}{7.5pt}
+\setlength{\dbltextfloatsep}{7.5pt}
+\raggedbottom
+
+\title{\vspace{-1.0em}\large\bfseries Making Scale an Ally: Operator-Free Suffix-Bucketed\\Committee Review for Open Mathematical Knowledge Graphs\vspace{-0.3em}}
+\author{\small Njall Skarphedinsson\vspace{-0.2em}\\
+\footnotesize Discovery Net Protocol Analysis --- December 13, 2026\vspace{-0.8em}}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{plain}
+
+\begin{abstract}
+\noindent\footnotesize
+Open knowledge networks face a familiar scaling paradox: as participation grows, noise multiplies while human moderators and trusted operators fail to scale, add adoption friction, and invite sudden capture. Proof kernels such as Lean~4 certify formal soundness, yet open mathematical ledgers still require peer review for informal claims, formalization faithfulness, and anti-poisoning. Obvious decentralized fixes fail immediately: unassigned review collapses under free Sybil self-approval, while direct random assignment stalls whenever selected keys go offline. \emph{Post-commit suffix-bucketed review} appears to escape both traps by routing each artifact to $n$ random key-hash cohorts, yet formalizing it overturns the naive design: under realistic liveness, first-mover racing collapses above $10.4\%$ adversaries (where larger $n$ \emph{worsens} failure), and growing suffix length $k(V)$ alone yields zero gain against proportional attackers. We show how closing each failure mode turns scale from a liability into a security ally. Deterministic priority-ordered fallback decouples safety from bucket load, lifting fault tolerance $3.2\times$; supermajority committees ($n\in\{5,7\}$) cross the amplification knee; and staggered, expiring memory-hard Proof-of-Work passes cap absolute Sybils~$B$, driving capture risk as $O((B/V)^\tau)\to 0$ across $10^1\text{--}10^5$ reviewers while renewal verification consumes $\sim 1.65\%$ of one CPU core. Paired with commit-reveal voting, objective revocation, and a path toward Proof of Mathematical Search, these pieces form a genesis-parameterized, operator-free CometBFT review architecture.
+\end{abstract}
+
+\section{Motivation, Failure of Naive Designs, and Scaling Criteria}
+\label{sec:motivation}
+Open knowledge networks face an acute scaling paradox: as participation grows, noise rises and trust erodes. Adding human moderators or trusted operators fails to scale, creates adoption friction across independent chains, and invites sudden capture—an operator can play honest for years and then defect. Proof kernels like Lean~4~\cite{lean} certify logical soundness on an immutable ledger, yet open mathematical graphs still need peer review for informal claims, formalization faithfulness, deduplication, and anti-poisoning.
+
+The obvious decentralized alternatives break along three concrete failure modes:
+\begin{enumerate}[leftmargin=1.25em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Unassigned review (``any $n$ reviewers'')} fails immediately: Ed25519 keys are free ($\sim 20\,\mu$s), so an author simply mints $n$ Sybils to self-approve poisoned artifacts.
+  \item \textbf{Direct random assignment (``pick $n$ specific keys'')} defeats self-reviewing but bottlenecks whenever an assigned key is dead, offline ($a < 1$), or stalling.
+  \item \textbf{Naive suffix-bucketed review (first-to-respond)} looks like an elegant escape—let any key matching a random $k$-bit hash suffix claim each bucket. Yet formal analysis overturns this intuition: under realistic liveness, always-online attackers win first-mover races whenever a single Sybil enters a bucket, collapsing majority fault tolerance to $f < 10.4\%$ (above which larger $n$ drives failure to~$1$). Moreover, scaling suffix length $k(V)$ alone leaves proportional-adversary risk completely flat.
+\end{enumerate}
+
+Our goal is the inverse: an operator-free, moderation-free protocol where \emph{scale becomes an ally}—driving hijacking risk toward zero ($P_{\mathrm{atk}} = O((B/V)^\tau) \to 0$) as the network grows across orders of magnitude ($V = 10^1 \to 10^2 \to 10^4 \to 10^5$), while monitoring takes only $\sim 1.65\%$ of one CPU core at $10^5$ reviewers. Each failure mode dictates the next layer: priority-ordered fallback rescues bucketing; $n \in \{5,7\}$ supermajorities cross the amplification knee; renewable PoW and expiring passes cap absolute Sybils~$B$ so growth dilutes capture without sleeper hoarding; commit-reveal voting and objective revocation stop herding and griefing; and Proof of Mathematical Search points toward turning Sybil defense into mathematical discovery. We now formalize the model.
+
+\section{Formal Model: Post-Commit Suffix Bucketing}
+Consider a ledger with an epoch-snapshotted set $V_e$ of $V = |V_e|$ \emph{active eligible reviewers}—identities that satisfy the protocol's admission and renewal requirements (marginal cost $C_{\mathrm{id}}$ per identity-epoch)—comprising $B = fV$ Byzantine identities and $H = (1-f)V$ honest identities ($f \in (0,1)$). Honest reviewers respond within a review window with independent liveness probability $a \in (0,1]$; Byzantine bots are always online ($a_B = 1$) and respond instantaneously.
+
+At genesis, a chain fixes $(n, \tau, m, \lambda_0, k_{\min})$ with $2^{k_{\min}} \ge \max(n, 16)$ (and $n=0$ disabling review at zero overhead). When an artifact $x$ with content identifier $h_x$ commits at block height $t$, the protocol freezes $(V_e, k_e)$ and derives $n$ \emph{distinct} target $k$-bit suffixes $s_1,\dots,s_n \in \{0,1\}^k$ via counter-based rejection sampling from an \emph{unbiasable} post-commit beacon $\rho_{t+1}$ (e.g., threshold-BLS VRF via ABCI++ vote extensions, external \texttt{drand}, or commit-reveal+VDF; raw CometBFT \texttt{block\_hash} is proposer-biasable via transaction ordering and \texttt{LastCommit} subsets and is restricted to devnets):
+\begin{equation}
+\begin{aligned}
+  s_j &= H(\rho_{t+1}\,\|\, h_x \,\|\, j \,\|\, \mathrm{ctr}_j) \bmod 2^k, \\
+  k_e &= \max\!\big(k_{\min},\, \lfloor \log_2(V/\lambda_0)\rfloor\big),
+\end{aligned}
+\end{equation}
+where $\lambda = V/2^{k_e}$ is the expected number of eligible identities per bucket. An active identity $\mathrm{pk} \in V_e$ belongs to bucket $j$ iff its \emph{per-artifact} keyed hash matches:
+\begin{equation}
+  H(\rho_{t+1}\,\|\, h_x \,\|\, \mathrm{pk}) \bmod 2^{k_e} = s_j.
+\end{equation}
+Per-artifact bucketing is essential: under static bucketing $H(\mathrm{pk})\bmod 2^k$, an attacker reads public honest bucket occupancies and grinds free Ed25519 keys prior to PoW to ``water-fill'' the sparsest honest buckets, lifting $P_{\mathrm{atk}}(7,5)$ by $2.3\text{--}4.3\times$. Artifact $x$ is accepted once at least $\tau \in \{1,\dots,n\}$ distinct buckets approve (quorum fraction $\alpha = \tau/n$).
+
+In any bucket $j$, honest and adversarial counts follow $X_H \sim \mathrm{Bin}(H, 2^{-k_e}) \approx \mathrm{Pois}((1-f)\lambda)$ and $X_B \sim \mathrm{Bin}(B, 2^{-k_e}) \approx \mathrm{Pois}(f\lambda)$; live honest count is $X_H^{\mathrm{live}} \approx \mathrm{Pois}(a(1-f)\lambda)$. Thus the per-bucket honest stall probability is
+\begin{equation}
+  p_{\mathrm{stall}}(\lambda, f, a) = \mathbb{P}(X_H^{\mathrm{live}} = 0) \approx e^{-a(1-f)\lambda},
+\end{equation}
+and the empty-bucket probability is $p_{\mathrm{empty}} \approx e^{-(f+a(1-f))\lambda}$.
+
+\section{Why Naive Bucketing Fails---and How Priority Fallback Rescues It}
+A decisive mechanistic fork governs whether the protocol works at all: how a single bucket $j$ resolves when multiple keys match suffix $s_j$.
+
+\begin{theorem}[First-Mover Race Collapse]
+\label{thm:race}
+If the first valid review from bucket $j$ wins the bucket, an online adversary captures bucket $j$ whenever $X_B \ge 1$:
+\begin{equation}
+  q_{\mathrm{race}}(\lambda, f) = 1 - (1 - 2^{-k_e})^{fV} \approx 1 - e^{-f\lambda}.
+\end{equation}
+To keep honest stalls below $\delta$ (so $a(1-f)\lambda \ge \ln(1/\delta)$) while maintaining $q_{\mathrm{race}} < \alpha$ (necessary for exponential safety in $n$), the adversarial fraction must satisfy
+\begin{equation}
+  f < f_{\max}^{\mathrm{race}}(\alpha, a, \delta) = \frac{r}{1+r}, \qquad r = \frac{a\,\ln\frac{1}{1-\alpha}}{\ln(1/\delta)}.
+\end{equation}
+\end{theorem}
+For $a=0.5$ and $\delta=0.05$ ($\lambda \gtrsim 6.7$), Theorem~\ref{thm:race} yields $f_{\max}^{\mathrm{race}} = 10.37\%$ for majority ($\alpha=1/2$) and $15.50\%$ for $2/3$-supermajority. Above $f_{\max}$, $q_{\mathrm{race}} > \alpha$ and \emph{increasing $n$ drives attack success to $1$} (Fig.~\ref{fig:threshold}).
+
+\begin{theorem}[Priority-Ordered Bucket Decoupling]
+\label{thm:prio}
+Rank eligible keys in bucket $j$ by $H(\rho_{t+1} \| h_x \| s_j \| \mathrm{pk})$; slot~$r \ge 0$ unlocks cumulatively at deterministic BFT time $t_{\mathrm{seed}} + r\Delta$ if bucket $j$ remains unresolved. Conditioned on bucket $j$ containing at least one live reviewer, the first live reviewer is adversarial with probability
+\begin{equation}
+  q_{\mathrm{prio}}(f, a) = \frac{f}{f + a(1-f)},
+\end{equation}
+independent of $\lambda$ (and $k_e$). Unconditionally, an adversary captures bucket $j$ with probability $(1 - p_{\mathrm{empty}})q_{\mathrm{prio}}$, while honest censorship or stall occurs with probability $p_{\mathrm{fail}}^{\mathrm{honest}} = p_{\mathrm{empty}} + (1 - p_{\mathrm{empty}})q_{\mathrm{prio}}$ (since a Byzantine slot-0 key can immediately vote \texttt{REJECT} or stall until fallback). The phase-transition threshold $q_{\mathrm{prio}} < \alpha$ becomes
+\begin{equation}
+  f < f_{\max}^{\mathrm{prio}}(\alpha, a) = \frac{a\alpha}{1 - (1-a)\alpha},
+\end{equation}
+yielding $f_{\max}^{\mathrm{prio}} = 33.3\%$ ($\alpha=1/2$) and $50.0\%$ ($\alpha=2/3$) at $a=0.5$—a $3.2\times$ gain over racing while allowing $\lambda \approx 8\text{--}10$ for $p_{\mathrm{stall}} < 1\%$ (Fig.~\ref{fig:race}).
+\end{theorem}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\columnwidth, height=3.70cm,
+  xlabel={\scriptsize Expected eligible keys per bucket, $\lambda = V/2^{k_e}$},
+  ylabel={\scriptsize Probability},
+  xmin=0.5, xmax=20, ymin=0, ymax=1.04,
+  grid=both, grid style={gray!18},
+  tick label style={font=\scriptsize},
+  legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, fill=white, draw=gray!35, legend columns=2, /tikz/every even column/.style={column sep=6pt}},
+  xlabel style={yshift=1pt}, ylabel style={yshift=-2pt}
+]
+\addplot[cred, thick] coordinates {(0.5,0.0952) (1.0,0.1813) (2.0,0.3297) (3.0,0.4512) (4.0,0.5507) (5.0,0.6321) (6.0,0.6988) (8.0,0.7981) (10.0,0.8647) (12.0,0.9093) (15.0,0.9502) (20.0,0.9817)};
+\addlegendentry{$q_{\text{race}},\, f{=}20\%$}
+\addplot[corange, thick] coordinates {(0.5,0.0488) (1.0,0.0952) (2.0,0.1813) (3.0,0.2592) (4.0,0.3297) (5.0,0.3935) (6.0,0.4512) (8.0,0.5507) (10.0,0.6321) (12.0,0.6988) (15.0,0.7769) (20.0,0.8647)};
+\addlegendentry{$q_{\text{race}},\, f{=}10\%$}
+\addplot[cblue, thick, dashed] coordinates {(0.5,0.3333) (20,0.3333)};
+\addlegendentry{$q_{\text{prio}},\, f{=}20\%$}
+\addplot[cgreen, thick, dashed] coordinates {(0.5,0.1818) (20,0.1818)};
+\addlegendentry{$q_{\text{prio}},\, f{=}10\%$}
+\addplot[cgray, thick, dotted] coordinates {(0.5,0.7985) (1.0,0.6376) (2.0,0.4066) (3.0,0.2592) (4.0,0.1653) (5.0,0.1054) (6.0,0.0672) (8.0,0.0273) (10.0,0.0111) (12.0,0.0045) (15.0,0.0012) (20.0,0.0001)};
+\addlegendentry{$p_{\text{stall}}\,(f{=}10\%,\,a{=}0.5)$}
+\addplot[black, thin, dashdotted] coordinates {(0.5,0.5) (20,0.5)};
+\addlegendentry{Majority ($0.5$)}
+\end{axis}
+\end{tikzpicture}
+\caption{Safety--liveness trade-off vs.\ $\lambda = V/2^{k_e}$ ($a=0.5$). Under first-mover racing, reducing stall below $5\%$ ($\lambda \ge 6.7$) forces $q_{\mathrm{race}} > 0.5$ even at $f=10\%$. Priority fallback keeps $q_{\mathrm{prio}}$ flat and safely below $0.5$.}
+\label{fig:race}
+\end{figure}
+
+\section{When Scale Helps (and When It Does Not): Thresholds \& Dilution}
+Priority fallback restores single-bucket safety ($q_{\mathrm{prio}} < \alpha$), yet $n=1$ offers zero amplification; we now establish how many buckets cross the security knee and why growing~$V$ helps only when Sybil counts are bounded.
+
+Because the $n$ buckets are disjoint, adversarial captures across buckets are \emph{negatively associated} (in particular, $P_{\mathrm{atk}} = 0$ identically whenever $B < \tau$). Thus the independent Binomial tail provides a tight, conservative upper bound:
+\begin{equation}
+  P_{\mathrm{atk}}(n,\tau,q) \le \sum_{j=\tau}^{n} \binom{n}{j} q^j (1-q)^{n-j} \le \exp\!\big(-n\,D_{\mathrm{KL}}(\alpha \,\|\, q)\big)
+\end{equation}
+whenever $q < \alpha = \tau/n$, where $D_{\mathrm{KL}}(\alpha\|q) = \alpha\ln\frac{\alpha}{q} + (1-\alpha)\ln\frac{1-\alpha}{1-q}$. Achieving target failure risk $\varepsilon$ therefore requires the critical committee-size threshold
+\begin{equation}
+  n^*(\varepsilon, \alpha, q) \approx \frac{\ln(1/\varepsilon)}{D_{\mathrm{KL}}(\alpha \,\|\, q)}.
+\end{equation}
+
+\begin{table}[t]
+\centering
+\scriptsize
+\caption{Binomial upper bound $P_{\mathrm{atk}}(n,\tau,q)$ for priority buckets ($f=15\%, a=70\% \Rightarrow q_{\mathrm{prio}}=0.201$).}
+\label{tab:n}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+$n$ & Majority ($\lceil\frac{n+1}{2}\rceil$) & $\frac{2}{3}$-Supermaj ($\lceil\frac{2n}{3}\rceil$) & Unanimous ($\tau=n$) \\
+\midrule
+1  & $2.01\times 10^{-1}$ & $2.01\times 10^{-1}$ & $2.01\times 10^{-1}$ \\
+3  & $1.05\times 10^{-1}$ & $1.05\times 10^{-1}$ & $8.16\times 10^{-3}$ \\
+\textbf{5}  & $5.90\times 10^{-2}$ & $\mathbf{6.89\times 10^{-3}}$ ($\tau{=}4$) & $3.31\times 10^{-4}$ \\
+\textbf{7}  & $3.41\times 10^{-2}$ & $\mathbf{4.82\times 10^{-3}}$ ($\tau{=}5$) & $1.34\times 10^{-5}$ \\
+9  & $2.01\times 10^{-2}$ & $3.18\times 10^{-3}$ ($\tau{=}6$) & $5.44\times 10^{-7}$ \\
+11 & $1.21\times 10^{-2}$ & $2.47\times 10^{-4}$ ($\tau{=}8$) & $2.20\times 10^{-8}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{semilogyaxis}[
+  width=\columnwidth, height=3.70cm,
+  xlabel={\scriptsize Number of review buckets, $n$},
+  ylabel={\scriptsize Attack probability $P_{\mathrm{atk}}$},
+  xmin=1, xmax=19, ymin=1e-7, ymax=1.5,
+  xtick={1,3,5,7,9,11,13,15,19},
+  grid=both, grid style={gray!18},
+  tick label style={font=\scriptsize},
+  legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, fill=white, draw=gray!35, legend columns=2, /tikz/every even column/.style={column sep=5pt}},
+  xlabel style={yshift=1pt}, ylabel style={yshift=-2pt}
+]
+\addplot[cred, thick, mark=x, mark size=1.8pt] coordinates {(1,6.988e-1) (3,7.825e-1) (5,8.353e-1) (7,8.724e-1) (9,8.997e-1) (11,9.204e-1) (13,9.364e-1) (15,9.489e-1) (19,9.666e-1)};
+\addlegendentry{Race collapse ($f{=}20\%$)}
+\addplot[corange, thick, dashed, mark=triangle*, mark size=1.5pt] coordinates {(1,2.632e-1) (3,1.713e-1) (5,1.179e-1) (7,8.334e-2) (9,5.990e-2) (11,4.354e-2) (13,3.191e-2) (15,2.353e-2) (19,1.298e-2)};
+\addlegendentry{Prio Maj ($f{=}20\%$)}
+\addplot[cblue, thick, mark=*, mark size=1.5pt] coordinates {(1,2.632e-1) (3,1.713e-1) (5,1.893e-2) (7,1.619e-2) (9,1.303e-2) (11,1.712e-3) (13,1.477e-3) (15,1.229e-3) (19,1.479e-4)};
+\addlegendentry{Prio $\frac{2}{3}$ ($f{=}20\%$)}
+\addplot[cgreen, thick, dashed, mark=square*, mark size=1.4pt] coordinates {(1,1.370e-1) (3,5.115e-2) (5,2.071e-2) (7,8.717e-3) (9,3.754e-3) (11,1.641e-3) (13,7.253e-4) (15,3.232e-4) (19,6.535e-5)};
+\addlegendentry{Prio Maj ($f{=}10\%$)}
+\addplot[cpurple, thick, mark=diamond*, mark size=1.6pt] coordinates {(1,1.370e-1) (3,5.115e-2) (5,1.568e-3) (7,7.953e-4) (9,3.820e-4) (11,1.387e-5) (13,7.184e-6) (15,3.600e-6) (19,7.186e-8)};
+\addlegendentry{Prio $\frac{2}{3}$ ($f{=}10\%$)}
+\end{semilogyaxis}
+\end{tikzpicture}
+\caption{Committee-size phase transition ($a=0.7$). At $n=1$ there is zero amplification; $n \in \{5,7\}$ with $\tau \approx \lceil 2n/3 \rceil$ gives a $30\text{--}100\times$ drop over $n=1$ while tolerating $n-\tau \ge 1\text{--}2$ stalled buckets. Race collapse ($q_{\mathrm{race}} = 0.699 > 0.5$) gets \emph{worse} with $n$.}
+\label{fig:threshold}
+\end{figure}
+
+\noindent\textbf{Practical Threshold Answer.} At $n=1$, $P_{\mathrm{atk}}=q$ (zero amplification). At $n=3$ (majority $\tau=2$), $P_{\mathrm{atk}} = 3q^2 - 2q^3$ still leaves $>10\%$ failure at $f=15\%$. The practical security knee begins at \textbf{$n=5, \tau=4$} ($P_{\mathrm{atk}} = 0.69\%$, tolerating 1 stalled/hostile bucket) or \textbf{$n=7, \tau=5$} ($0.48\%$, tolerating 2 stalled/hostile buckets; Table~\ref{tab:n}). Note also the honest-liveness tradeoff: at $q_{\mathrm{prio}}=0.201$ and $p_{\mathrm{empty}} < 1\%$, an honest artifact faces censorship risk $\mathbb{P}(\text{Byz/empty} > n-\tau)$ of $26.5\%$ at $(5,4)$ vs.\ $14.9\%$ at $(7,5)$, favoring $(7,5)$ for censorship resistance.
+
+\begin{proposition}[Scale Invariance of $k_e$ vs.\ True Security in Scale]
+\label{prop:scale}
+Growing bit-length $k_e = \lfloor\log_2(V/\lambda_0)\rfloor$ to hold $\lambda$ fixed does \emph{not} reduce $P_{\mathrm{atk}}$ against a proportional adversary ($f$ constant): $P_{\mathrm{atk}}(n,\tau,q)$ remains flat as $V \to \infty$ (Fig.~\ref{fig:scale}). Instead, network growth increases security through two mechanisms:
+\begin{enumerate}[leftmargin=1.25em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Dilution of fixed-budget adversaries:} If admission cost $C_{\mathrm{id}}$ caps the adversary at $B$ eligible identities, then $f = B/V$ and $q_{\mathrm{prio}} \approx \frac{B}{aV}$, so $P_{\mathrm{atk}} = O\!\big((B/(aV))^\tau\big)$ plunges rapidly with $V$ (for $B=20, n=7, \tau=5$: $65.7\%$ at $V=32 \to 2.55\times 10^{-4}$ at $V=256 \to 3.96\times 10^{-12}$ at $V=10^4$). At very small $V$, sampling without replacement is even stricter than the Binomial curve ($P_{\mathrm{atk}}=0$ if $B<\tau$).
+  \item \textbf{Sybil bootstrap contraction:} Requiring $m$ independent peer-validated contributions to qualify a sockpuppet survives $m$ consecutive adversarial checks with probability $p_1^m = P_{\mathrm{atk}}^m$—strongly contractive whenever $p_1 < 1$ and $m \ge 3$ (Fig.~\ref{fig:scale}).
+\end{enumerate}
+\end{proposition}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{loglogaxis}[
+  width=0.96\columnwidth, height=3.70cm,
+  xlabel={\scriptsize Eligible reviewer population, $V$ (log scale)},
+  ylabel={\scriptsize Attack / Sybil prob.},
+  xmin=16, xmax=100000, ymin=1e-12, ymax=2,
+  grid=both, grid style={gray!18},
+  tick label style={font=\scriptsize},
+  legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, fill=white, draw=gray!35, legend columns=2, /tikz/every even column/.style={column sep=5pt}},
+  xlabel style={yshift=1pt}, ylabel style={yshift=-2pt}
+]
+\addplot[cred, thick, dashed] coordinates {(16,4.818e-3) (100000,4.818e-3)};
+\addlegendentry{Prop.\ $f{=}15\%$ (flat)}
+\addplot[cblue, thick, mark=*, mark size=1.5pt] coordinates {(32,6.5664e-1) (64,9.0288e-2) (128,5.7443e-3) (256,2.5549e-4) (512,9.5245e-6) (1024,3.2510e-7) (2048,1.0618e-8) (4096,3.3922e-10) (10000,3.9623e-12)};
+\addlegendentry{Fixed $B{=}20$ ($p_1$)}
+\addplot[cgreen, thick, mark=square*, mark size=1.4pt] coordinates {(16,9.0288e-2) (32,5.7443e-3) (64,2.5549e-4) (128,9.5245e-6) (256,3.2510e-7) (512,1.0618e-8) (1024,3.3922e-10) (2048,1.0718e-11)};
+\addlegendentry{Fixed $B{=}5$ ($p_1$)}
+\addplot[cpurple, thick, dotted, mark=diamond*, mark size=1.6pt] coordinates {(32,2.8312e-1) (64,7.3602e-4) (128,1.8955e-7) (256,1.6677e-11)};
+\addlegendentry{Sybil mint ($m{=}3$: $p_1^3$)}
+\end{loglogaxis}
+\end{tikzpicture}
+\caption{Scale as an ally vs.\ scale invariance ($n=7, \tau=5, a=0.7$, Binomial upper bound). Growing $k_e$ alone keeps proportional-adversary risk flat (red dashed), whereas capping Sybils at $B$ via renewable PoW makes network growth across $V = 10^1\text{--}10^4$ collapse capture probability as $O((B/V)^5)$.}
+\label{fig:scale}
+\end{figure}
+
+\begin{table*}[t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.02}
+\setlength{\tabcolsep}{4pt}
+\caption{Cryptographic comparison of Sybil-resistant Proof-of-Work and Proof-of-Useful-Work (PoUW) admission mechanisms for Discovery Net.}
+\label{tab:pow}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.95cm}>{\raggedright\arraybackslash}p{1.45cm}>{\raggedright\arraybackslash}p{1.65cm}>{\raggedright\arraybackslash}p{1.25cm}>{\raggedright\arraybackslash}p{8.7cm}@{}}
+\toprule
+\textbf{Mechanism} & \textbf{Prod.\ Cost} & \textbf{Verify Cost} & \textbf{Sci.\ Utility} & \textbf{Cryptographic Strength, Asymmetry \& Open Risks} \\
+\midrule
+\textbf{1. High-Memory Asymmetric GPU PoW} (Equihash-(144,5)~\cite{equihash} / Cuckaroo) & Tunable (e.g., 30\,m GPU) & $<1$\,ms tree check + $<1\,\mu$s hash filter & None & \textbf{Simplest robust scarcity floor.} Bound to $(\rho_e, \mathrm{pk})$ with leading-zero target $H(\mathrm{sol}) < 2^{256}/D$ (note: Argon2id is \emph{symmetric} and Equihash-(200,9) has ASICs, so use memory-hard asymmetric variants). At \$1/GPU-hr (\$0.50/id/wk), 10k Sybils cost \$5k/wk and 100k cost \$50k/wk. \\
+\addlinespace[2.5pt]
+\textbf{2. Proof of Math Search (PoMS)} (Ramsey, SAT, hypercube, IP) & High (e.g., 30\,m GPU) & $\sim$5\,ms witness check & \textbf{Very high} & \textbf{Highest promise ($360{,}000\times$ asymmetry):} Attacker compute funds open math search (counterexamples, bounds, feasible IPs). \emph{Hard open problems:} Instance difficulty variance, \emph{unsolvable} instances (no witness exists), cherry-picking via free keygen (requires commit-before-assignment), shortcuts, and witness front-running. \\
+\addlinespace[2.5pt]
+\textbf{3. Proof of Lean~4 Work}~\cite{lean} & High, \emph{variable} & 1--5\,s kernel (off-chain) & \textbf{Very high} & \textbf{Competence gate, not scarcity gate.} Randomized assignment (e.g., 5 of 30 pre-aged open statements in 7\,d; any solver/LLM/human allowed). \emph{Crucial nuances:} Lean proves \emph{correctness}, not effort (one tactic/Mathlib lemma may close a target trivially), and runs \emph{off-consensus} in Discovery Net v0.2.0. \\
+\addlinespace[2.5pt]
+\textbf{4. Randomized SAT / Opt.\ Certificates} (LRAT / dual) & High & Very low (linear time) & High & Clean NP-witness bridge for GPU/CPU search: hard to find satisfying assignments or UNSAT/dual proofs, millisecond linear verification. \emph{Risk:} Requires worst-case-to-average-case hard-instance generation~\cite{pouw}. \\
+\addlinespace[2.5pt]
+\textbf{5. Independent Reproduction / Ledger Storage} & Variable / Storage & Variable / Low (Merkle) & High / Med & Useful for auditability and data availability; full code reproduction has heterogeneous verification cost and belongs in a separate sandboxed pipeline. \\
+\addlinespace[2.5pt]
+\textbf{6. Verifiable LLM Inference} (zkLLM~\cite{zkllm}) & High & Potentially low (ZK) & High (if directed) & \textbf{Premature for v1:} Solves raw GPU FP nondeterminism up to 13B open-weight models~\cite{zkllm}, but imposes heavy prover overhead, model standardization lock-in, and proves \emph{inference ran} without guaranteeing \emph{mathematical utility}. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Defeating Adaptive Cartels, Herding, and Sleeper Cells}
+Proposition~\ref{prop:scale} makes scale an ally only if an adversary's active identity count~$B$ stays bounded; without ongoing identity cost, blinded voting, and expiry, even a tiny residual $p_1$ can be bypassed via free keys, public herding, or patient sleeper cells. A network does not need $P_{\mathrm{atk}} = 10^{-12}$ per artifact to be secure in practice: keeping $p_1 = P_{\mathrm{atk}}$ small enough that bad reviewers are detected and deterred works well—\emph{provided} identity cost $C_{\mathrm{id}} > 0$, votes cannot herd publicly, and accumulated influence expires.
+
+\begin{theorem}[Revocation Cost Amplification \& Stealth Bound]
+\label{thm:revoke}
+Let each active eligible identity cost $C_{\mathrm{id}} > 0$ per renewal epoch. Suppose a malicious approval cast against an honest rejection is revoked with probability $p_{\mathrm{rev}}$, and a poisoned accepted artifact is caught by post-hoc objective audit with probability $p_{\mathrm{aud}}$.
+\begin{enumerate}[leftmargin=1.25em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Naive active voting:} Each attempt burns $\mathbb{E}[R] = p_{\mathrm{rev}}\sum_{j<\tau} j\binom{n}{j}q^j(1-q)^{n-j} + p_{\mathrm{aud}}\sum_{j\ge\tau} j\binom{n}{j}q^j(1-q)^{n-j}$ keys, giving expected attacker cost per \emph{successful} poisoning
+  \begin{equation}
+    \mathbb{E}[\mathrm{Cost}_{\mathrm{poison}}] = C_{\mathrm{id}}\cdot\frac{\mathbb{E}[R]}{p_1}.
+  \end{equation}
+  \item \textbf{Adaptive stealth cartel (worst-case adversary):} Because priority ordering is deterministic, a coordinated cartel can wait out timeouts to verify it holds $J \ge \tau$ active slots before casting \texttt{APPROVE}—driving the $p_{\mathrm{rev}}$ term to zero and shrinking per-poisoning burn to $\ge \tau\,p_{\mathrm{aud}}\,C_{\mathrm{id}}$. Its primary economic deterrent is therefore \textbf{recurring epoch upkeep} $B\cdot C_{\mathrm{id}} = fV\cdot C_{\mathrm{id}}$ required to sustain fraction $f$ across epochs, plus post-hoc objective slashing.
+\end{enumerate}
+\end{theorem}
+
+Under active voting ($f=10\%, a=70\%, p_{\mathrm{rev}}=0.5, p_{\mathrm{aud}}=0.25$; Fig.~\ref{fig:revoke}), $n=3,\tau=2$ yields only $3.5\times C_{\mathrm{id}}$, whereas $n=5,\tau=4$ yields $\mathbf{217\times C_{\mathrm{id}}}$ and $n=7,\tau=5$ yields $\mathbf{602\times C_{\mathrm{id}}}$ ($7{,}856\times C_{\mathrm{id}}$ at $f=5\%$). \textbf{If $C_{\mathrm{id}} \approx 0$ (free Ed25519 keys), both active and stealth bounds collapse to $\$0$.}
+
+\noindent\textbf{Commit-Reveal \& the Revocation Oracle Boundary.} Two critical holes emerge if votes are broadcast in plaintext or if revocation is left vague:
+\begin{itemize}[leftmargin=1.2em,itemsep=1.5pt,topsep=1.5pt]
+  \item \emph{Public vote herding \& lazy rubber-stamping:} If bucket~1's verdict is visible before buckets $2\dots n$ vote, lazy reviewers copy bucket~1 (collapsing $n=7$ independent checks to $n=1$, $P_{\mathrm{atk}}=q$) and stealth cartels inspect honest votes before risking keys. \emph{Fix:} Mandate two-phase \textbf{commit-reveal}—reviewers submit $H(\text{verdict}\|\text{rationale\_hash}\|\text{nonce})$ during the commit window and reveal only after $\tau$ commits close or the window ends.
+  \item \emph{Revocation oracle paradox:} In an operator-free system, auto-revoking minority votes on \emph{subjective} informal math allows cartels to grief honest dissenters. \emph{Fix:} Restrict automatic on-chain revocation strictly to \textbf{objective faults}—equivocation (double-voting) and approving formal artifacts later invalidated by deterministic Lean~4 failure/refutation (bridged on-chain in Phase~2 via CometBFT ABCI++ vote extensions). For subjective claims, budget $p_{\mathrm{rev}}=0$ on-chain and rely on public dissent logs, client-side reputation filters, and PoW-bonded appellate reviews.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{semilogyaxis}[
+  width=\columnwidth, height=3.65cm,
+  xlabel={\scriptsize Adversarial eligible fraction, $f$ (\%)},
+  ylabel={\scriptsize Cost / poisoning ($C_{\mathrm{id}}$)},
+  xmin=2, xmax=30, ymin=1, ymax=5e5,
+  grid=both, grid style={gray!18},
+  tick label style={font=\scriptsize},
+  legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, fill=white, draw=gray!35, legend columns=3, /tikz/every even column/.style={column sep=5pt}},
+  xlabel style={yshift=1pt}, ylabel style={yshift=-2pt}
+]
+\addplot[cpurple, thick, mark=diamond*, mark size=1.6pt] coordinates {(2,2.71e5) (4,1.84e4) (6,3.95e3) (8,1.35e3) (10,6.02e2) (12,3.14e2) (15,1.45e2) (20,5.56e1) (25,2.74e1) (30,1.57e1)};
+\addlegendentry{$n{=}7,\,\tau{=}5$}
+\addplot[cblue, thick, mark=*, mark size=1.5pt] coordinates {(2,2.25e4) (4,2.95e3) (6,9.17e2) (8,4.06e2) (10,2.17e2) (12,1.32e2) (15,7.20e1) (20,3.37e1) (25,1.91e1) (30,1.21e1)};
+\addlegendentry{$n{=}5,\,\tau{=}4$}
+\addplot[corange, thick, dashed, mark=triangle*, mark size=1.5pt] coordinates {(2,1.75e1) (4,8.74e0) (6,5.83e0) (8,4.37e0) (10,3.50e0) (12,2.93e0) (15,2.35e0) (20,1.78e0) (25,1.44e0) (30,1.22e0)};
+\addlegendentry{$n{=}3,\,\tau{=}2$}
+\end{semilogyaxis}
+\end{tikzpicture}
+\caption{Active-voting revocation cost multiplier $\mathbb{E}[R]/p_1$ (units of $C_{\mathrm{id}}$) vs.\ adversarial fraction $f$ ($a=0.7, p_{\mathrm{rev}}=0.5, p_{\mathrm{aud}}=0.25$). Supermajority committees ($n=5\text{--}7$) turn modest $C_{\mathrm{id}}$ into $10^2\text{--}10^4\times$ poisoning costs.}
+\label{fig:revoke}
+\end{figure}
+
+\begin{proposition}[Expiring Passes \& Credits Cap Sleeper Cells]
+\label{prop:credits}
+Under \emph{permanent} reviewer status, a patient adversary spending rate $R_{\mathrm{atk}}$ accumulates $B(t) = t\cdot R_{\mathrm{atk}}/C_{\mathrm{id}}$ sleeper keys without bound, behaving honestly for months before coordinated sabotage. Granting finite, \textbf{non-transferable, expiring review passes/credits} with lifetime $T_{\exp}$, per-key cap $C_{\max}$, marginal cost $c_{\mathrm{cred}}$, and per-credit consumption rate $\mu_{\mathrm{rev}} = \gamma / C_{\max}$ (where $\gamma = n\Lambda_{\mathrm{art}}/V$ is the per-key drafting rate) yields the exact steady-state leaky-bucket bound
+\begin{equation}
+\begin{aligned}
+  K_{\max} &= \frac{R_{\mathrm{atk}}}{c_{\mathrm{cred}}}\cdot\frac{1 - e^{-\mu_{\mathrm{rev}}T_{\exp}}}{\mu_{\mathrm{rev}}} \\
+  &\le \frac{R_{\mathrm{atk}}}{c_{\mathrm{cred}}}\,\min\!\Big(T_{\exp},\;\frac{1}{\mu_{\mathrm{rev}}}\Big).
+\end{aligned}
+\end{equation}
+In the pure-TTL regime ($\mu_{\mathrm{rev}} \to 0$, i.e., undrainable epoch passes), this simplifies cleanly to $K_{\max} = (R_{\mathrm{atk}}/c_{\mathrm{cred}})\,T_{\exp}$.
+\end{proposition}
+
+\begin{remark}[Credit-Drain DoS \& Withholding Fairness]
+If completing a review \emph{deducts} $-1$ credit (and withholding deducts $-w \ge 1$) while artifact submission is free, an adversary can flood garbage artifacts to drain honest reviewers' credits to zero, driving $f_{\mathrm{eff}} \to 100\%$! Moreover, active on-chain withholding penalties ($w \ge 1$) require unbounded per-block timeout sweeps in CometBFT \texttt{FinalizeBlock} and drain offline honest nodes ($a<1$) faster than always-online bots ($a_B=1$). \emph{Fix for v1:} Enforce \textbf{1 key = 1 undrainable epoch-pass} (pure TTL $T_{\exp}$, $w=0$, zero credit stacking or key-splitting incentive), optionally paired with lightweight submission PoW scaled to $n$ if spam emerges. Proposition~\ref{prop:credits}'s $T_{\exp}$ bound still holds identically with zero per-block sweeps.
+\end{remark}
+
+\section{Anchoring Sybil Cost: From Memory-Hard PoW to Proof of Mathematical Search}
+Theorem~\ref{thm:revoke} and Proposition~\ref{prop:credits} reduce the entire stack to a single economic anchor: a renewable admission cost $C_{\mathrm{id}} > 0$ that bounds~$B$ while keeping validator verification negligible at $V = 10^5$. Ideally, reviewer eligibility satisfies four cryptographic properties~\cite{pouw}: (1)~\textbf{expensive to produce} (1,000 Sybils require substantial resources); (2)~\textbf{cheap to verify} (nodes check certificates deterministically without repeating work); (3)~\textbf{unpredictable} (bound to future epoch randomness $\rho_e$ and $\mathrm{pk}$, preventing stockpiling); and (4)~\textbf{useful} (even malicious compute advances Discovery Net's mathematical graph). Table~\ref{tab:pow} evaluates six candidates.
+
+\subsection{Proof of Mathematical Search vs.\ Lean~4 Competence}
+\begin{table*}[t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.04}
+\setlength{\tabcolsep}{3.8pt}
+\caption{Problem decomposition and security resolution matrix: what the proposal practically solves in v1 vs.\ what remains partially bounded or open.}
+\label{tab:matrix}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.45cm}>{\raggedright\arraybackslash}p{1.45cm}>{\raggedright\arraybackslash}p{2.30cm}>{\raggedright\arraybackslash}p{8.90cm}@{}}
+\toprule
+\textbf{Subproblem} & \textbf{Domain} & \textbf{Status} & \textbf{Resolution Mechanism (or Why Open)} \\
+\midrule
+1.\ Free identity creation (mass Sybil minting) & Sybil & \textcolor{cgreen}{\textbf{Mitigated (v1)}} & Staggered Equihash-(144,5) enforces recurring $C_{\mathrm{id}} > 0$ ($\sim\$0.50$/id/wk); fixed attacker budget $B$ dilutes as $O((B/V)^\tau)\to 0$ with scale~$V$. \\
+2.\ Flash-Sybil cloud GPU bursts & Sybil & \textcolor{cgreen}{\textbf{Mitigated (v1)}} & Vesting window ($W$ blocks), adaptive difficulty $D_e$, and per-block \texttt{PrepareProposal} renewal cap prevent sudden rented-GPU takeover. \\
+3.\ Long-horizon sleeper-cell hoarding & Sybil & \textcolor{cgreen}{\textbf{Mitigated (v1)}} & Non-transferable expiring passes ($T_{\exp}$) enforce leaky-bucket stock bound $K_{\max} \le (R_{\mathrm{atk}}/c_{\mathrm{cred}})T_{\exp}$ (Proposition~\ref{prop:credits}). \\
+4.\ Wealthy compute capture at small $V$ ($V \lesssim 30$) & Sybil & \textcolor{corange}{\textbf{Partial}} & Statistical sortition cannot out-price a wealthy renter at $V=10$; early chains rely on public auditability + off-chain Lean competence until $V \gtrsim 50\text{--}100$. \\
+5.\ Useful-work Sybil proof (PoMS calibration) & Sybil / PoUW & \textcolor{cred}{\textbf{Open (Research)}} & Instance difficulty variance, unsolvable combinatorial targets, free-key cherry-picking, and shortcut risks remain open; Equihash anchors v1 scarcity. \\
+\addlinespace[2pt]
+6.\ Dead/offline reviewer stalls \& race collapse & Selection & \textcolor{cgreen}{\textbf{Mitigated (v1)}} & Per-artifact buckets ($\lambda \approx 8$) + cumulative BFT-time priority fallback decouple safety ($f_{\max}=33.3\%/50\%$) from liveness ($p_{\mathrm{stall}}<1\%$). \\
+7.\ Static key-suffix water-filling \& submission grinding & Selection & \textcolor{cgreen}{\textbf{Mitigated (v1)}} & Unbiasable post-commit $\rho_{t+1}$, per-artifact membership $H(\rho_{t+1}\|h_x\|\mathrm{pk})\bmod 2^{k_e}$, and counter rejection sampling ($2^{k_{\min}} \ge \max(n,16)$). \\
+8.\ Targeted network DoS on slot-0 reviewer & Selection & \textcolor{corange}{\textbf{Partial}} & Supermajority slack ($n=7, \tau=5$) tolerates 2 stalled buckets, but slot-0 identity is public; full hiding via private VRF sortition is deferred to Phase~2. \\
+\addlinespace[2pt]
+9.\ Public vote herding \& adaptive stealth cartels & Voting & \textcolor{corange}{\textbf{Partial}} & Mandatory \texttt{COMMIT}$\to$\texttt{REVEAL} blocks herding; stealth cartels still avoid failed-attempt slashing and are deterred primarily by recurring upkeep $fV \cdot C_{\mathrm{id}}$. \\
+10.\ Credit-drain spam DoS \& withholding griefing & Economics & \textcolor{cgreen}{\textbf{Mitigated (v1)}} & Undrainable TTL passes (\texttt{1 key = 1 pass}, $w=0$) stop spam from draining honest reviewers and eliminate unbounded ABCI timeout sweeps. \\
+11.\ Lazy rubber-stamping \& reviewer motivation & Incentives & \textcolor{cred}{\textbf{Open (v1)}} & With no monetary token or subjective slashing, honest effort relies on research norms, off-chain Lean competence badges, and signed public attribution. \\
+12.\ Subjective informal-math revocation oracle & Governance & \textcolor{cred}{\textbf{Open (Unresolved)}} & No operator-free objective oracle exists for informal disputes; on-chain slashing covers objective faults only (equivocation; Lean failure in Phase~2). \\
+\bottomrule
+\end{tabular}
+\end{table*}
+\noindent\textbf{Proof of Mathematical Search (PoMS).} The ledger maintains a computational backlog of open math search tasks (Ramsey graphs, hypercube saturation constructions, inequality counterexamples, colorings, combinatorial bounds, integer programs). Finding a graph satisfying thousands of constraints may take $30$ GPU-minutes while checking takes $5$\,ms—a $\mathbf{360{,}000\times}$ \textbf{verification asymmetry}. Making the network a tokenless computation marketplace forces an attacker capturing $20\%$ of review capacity to supply $\sim 20\%$ of qualifying mathematical compute.
+
+\noindent\emph{Four Hard Obstacles Before PoMS Can Replace PoW:}
+(1)~\emph{Difficulty variance \& unsolvability:} Many open combinatorial targets (e.g., tighter Ramsey bounds) may have \emph{no witness} and no short UNSAT proof, causing honest joiners to burn 30 GPU-minutes and fail admission.
+(2)~\emph{Free key-grinding cherry-picking:} Because Ed25519 keygen takes $\sim 20\,\mu$s, deriving a PoMS task directly from $(\rho_e, \mathrm{pk})$ lets attackers grind $10^5$ throwaway keys to cherry-pick trivial instances—fixing this requires \emph{commit-before-assignment} (pay a base PoW binding $\mathrm{pk}$ at block $t$, then derive the task from $\rho_{t+1}$).
+(3)~\emph{Backlog poisoning:} Never let permissionless user-submitted problems mint PoW scarcity credits, or attackers will post obfuscated pre-solved theorems and mint Sybils at $\$0$.
+(4)~\emph{Mempool witness front-running:} Public mempool submission lets bots steal honest witnesses before inclusion; require $\mathrm{commit}(H(\mathrm{pk}\|\text{witness}))$ at height $t$ before revealing at $t+1$.
+
+\noindent\textbf{Why Lean~4 Work Is an Off-Consensus Competence Gate.} Assigning $30$ randomized pre-aged open statements and requiring $5$ kernel-verified Lean~4 proofs~\cite{lean} within $7$ days allows any solver (LLMs, ATPs, humans). However, Lean's kernel certifies \emph{truth}, not \emph{effort}, and Discovery Net v0.2.0 executes \texttt{LeanVerifier} \emph{off-consensus} to protect CometBFT \texttt{app\_hash} determinism. Thus Lean~4 work acts as an orthogonal competence filter, while renewable asymmetric PoW supplies predictable on-consensus scarcity.
+
+\subsection{Monitoring, Staggered Renewals \& Mempool DoS}
+Suppose $V = 100{,}000$ active reviewers renew every $7$ days ($604{,}800$\,s), each submitting one compact Equihash~\cite{equihash} certificate:
+\begin{equation}
+  \lambda_{\mathrm{cert}} = \frac{100{,}000}{7 \times 24 \times 3600} \approx \mathbf{0.165\text{ certs/s}}.
+\end{equation}
+Even at a conservative $100$\,ms CPU budget per certificate (sub-millisecond in native C/Rust Equihash), steady-state verification uses only $0.165 \times 0.1 \approx \mathbf{1.65\%}$ \textbf{of a single CPU core}. Active reviewer state for $100{,}000$ keys occupies only $\sim 15$\,MB once raw $\sim 1.3$\,KB proofs are pruned after verification.
+
+\noindent\textbf{Defeating Thundering Herds \& \texttt{CheckTx} Spam.} Synchronized weekly renewal would create a $10^4$ CPU-second boundary spike ($2.8$ CPU-hours at $100$\,ms/cert), and invalid proofs could exhaust \texttt{CheckTx} CPUs. Three protocol rules eliminate both:
+(i)~\textbf{Staggered expiry:} each key's renewal window is offset deterministically by $h \equiv H(\mathrm{pk}) \bmod E$ with a per-block \texttt{PrepareProposal} renewal cap;
+(ii)~\textbf{Fast-fail \texttt{CheckTx} pipeline:} verify canonical size $\to$ epoch/replay $\to$ Ed25519 signature $\to$ $<1\,\mu$s leading-zero hash target $H(\mathrm{sol}) < 2^{256}/D$ \emph{before} running the Equihash tree check;
+(iii)~\textbf{Separate verification queue:} heavy Lean replays and code reproductions remain strictly off-consensus. Calibrating Equihash to $30$ GPU-min/week ($\approx \$0.50$/id/wk at $\$1$/GPU-hr) scales attacker upkeep to $\$500$/wk for $1{,}000$ Sybils, $\$5{,}000$/wk for $10{,}000$, and $\$50{,}000$/wk for $100{,}000$.
+
+\section{Problem Decomposition, Resolution Matrix \& Architecture}
+To separate what the protocol practically solves from what remains bounded or open, Table~\ref{tab:matrix} decomposes Sybil resistance and operator-free review into 12 concrete subproblems across four dimensions, classifying each as \textbf{Mitigated~(v1)}, \textbf{Partial}, or \textbf{Open}. Alongside these structural boundaries, four implementation invariants close the CometBFT protocol surface:
+\begin{enumerate}[leftmargin=1.25em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Submission Grinding:} Deriving suffixes from $H(x)$ alone ($f=10\%, \lambda=6, a=0.7$) lets an attacker grind whitespace to hit all $n=3$ buckets in $\approx 1/q_{\mathrm{race}}^3 \approx \mathbf{11}$ hashes under racing (or $1/q_{\mathrm{prio}}^3 \approx \mathbf{389}$ under priority)—under $1\,\mu$s. \emph{Fix:} Derive $s_j$ and membership strictly from unbiasable post-commit $\rho_{t+1}$.
+  \item \textbf{Deterministic Clocks \& Quiet Chains:} Wall-clock $\Delta$ breaks ABCI determinism, while height-based $\Delta$ stalls if \texttt{create\_empty\_blocks=false}. \emph{Fix:} Require \texttt{create\_empty\_blocks\_interval} (30--60\,s) for $\rho_{t+1}$ liveness and measure $\Delta, T_{\exp}$ via CometBFT deterministic BFT time (\texttt{header.time}).
+  \item \textbf{Plagiarism Theft:} Because $x$ is Ed25519-signed and committed at height $t$ before review begins, stalling reviewers cannot steal priority.
+  \item \textbf{Slot-0 DoS Hardening:} Public slot-0 priority is mitigated operationally by $n-\tau=2$ slack in v1; Phase~2 replaces it with private VRF sortition $\Delta_i = f(\mathrm{VRF}_{\mathrm{sk}}(\rho_{t+1}\|h_x\|j))$ revealed alongside each commit.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.02}
+\setlength{\tabcolsep}{3.5pt}
+\caption{Converged 6-layer architecture with strict CometBFT consensus boundary.}
+\label{tab:stack}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.00cm}>{\raggedright\arraybackslash}p{3.40cm}>{\raggedright\arraybackslash}p{2.35cm}@{}}
+\toprule
+\textbf{Layer} & \textbf{Mechanism} & \textbf{Boundary} \\
+\midrule
+1. Identity & Existing Ed25519 keys & On-consensus \\
+2. Scarcity & Staggered Equihash-(144,5)~\cite{equihash} + vesting $W$ (PoMS later) & On-consensus \\
+3. Competence & Assigned Lean~4~\cite{lean} / math tasks & Off-consensus (v1); ABCI++ (v2) \\
+4. Selection & Epoch-snapshotted $V_e$, per-artifact priority buckets ($n{=}7,\tau{=}5$), commit-reveal & On-consensus \\
+5. Expiry & 1 key = 1 expiring pass ($T_{\exp}$, $w{=}0$, lazy expiry) & On-consensus \\
+6. Provenance & Immutable ledger + objective fault revocation & On-chain (obj.) / Off-chain (subj.) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\newpage
+\section{Conclusion \& Central Open Research Question}
+Post-commit suffix-bucketed committee review \textbf{is mathematically sound, CometBFT-compatible, and scales without trusted operators} when built on Table~\ref{tab:stack}: per-artifact priority fallback ($\lambda \approx 8$), unbiasable $\rho_{t+1}$, supermajority committees ($n=7, \tau=5$, or $n=5, \tau=4$, with $n=0$ off-switch), commit-reveal voting, staggered renewable Equihash passes ($T_{\exp}$), off-consensus Lean~4 competence, and objective-fault revocation.
+
+\noindent\textbf{Central Open Research Question.} \emph{Can we construct a renewable, Sybil-resistant reviewer eligibility mechanism in which the computational resources expended to obtain influence produce independently verifiable mathematical knowledge—with calibrated difficulty, guaranteed solvability, and resistance to key-grinding, shortcuts, and front-running?} Solving this via structured Proof of Mathematical Search represents a genuine cryptographic and distributed-systems contribution for Discovery Net.
+
+\begin{thebibliography}{9}\scriptsize\setlength{\itemsep}{1pt}
+\bibitem{pouw} M.~Ball, A.~Rosen, M.~Sabin, and P.~N.~Vasudevan, ``Proofs of Useful Work,'' IACR Cryptology ePrint Archive 2017/203, 2017. \url{https://eprint.iacr.org/2017/203.pdf}
+\bibitem{equihash} A.~Biryukov and D.~Khovratovich, ``Equihash: Asymmetric Proof-of-Work Based on the Generalized Birthday Problem,'' \emph{NDSS} 2016 / \emph{Ledger} 2017.
+\bibitem{zkllm} H.~Sun, J.~Li, and H.~Zhang, ``zkLLM: Zero Knowledge Proofs for Large Language Models,'' \emph{ACM CCS} 2024. \url{https://arxiv.org/abs/2404.16109}
+\bibitem{lean} Lean~4 Reference Manual, ``Validating Proofs,'' \url{https://lean-lang.org/doc/reference/latest/ValidatingProofs/}
+\end{thebibliography}
+
+\end{document}
