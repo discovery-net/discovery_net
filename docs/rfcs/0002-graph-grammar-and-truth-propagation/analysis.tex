@@ -1,0 +1,378 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[letterpaper,margin=0.60in,top=0.56in,bottom=0.58in,columnsep=0.25in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs,array}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{titlesec}
+\usetikzlibrary{arrows.meta,positioning}
+
+% Okabe-Ito academic muted palette
+\definecolor{cTop}{HTML}{1B7F5C}\definecolor{cTopBg}{HTML}{E6F5EF}
+\definecolor{cCond}{HTML}{B7791F}\definecolor{cCondBg}{HTML}{FEF6E4}
+\definecolor{cOpen}{HTML}{4A5568}\definecolor{cOpenBg}{HTML}{EDF2F7}
+\definecolor{cRef}{HTML}{C53030}\definecolor{cRefBg}{HTML}{FDECEC}
+\definecolor{cMeta}{HTML}{4C51BF}\definecolor{cMetaBg}{HTML}{EEF2FF}
+\definecolor{cOrg}{HTML}{64748B}\definecolor{cOrgBg}{HTML}{F8FAFC}
+\definecolor{cCtx}{HTML}{2B6CB0}\definecolor{cCtxBg}{HTML}{EBF8FF}
+
+\hypersetup{colorlinks=true,linkcolor=cCtx,citecolor=cCtx,urlcolor=cCtx}
+
+\titlespacing*{\section}{0pt}{8pt}{3pt}
+\titlespacing*{\subsection}{0pt}{6pt}{2pt}
+\titleformat{\section}{\normalsize\bfseries}{\thesection.}{0.45em}{}
+\titleformat{\subsection}{\small\bfseries}{\thesubsection}{0.45em}{}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\setlength{\parskip}{2.2pt}
+\setlength{\abovecaptionskip}{3.5pt}
+\setlength{\belowcaptionskip}{2pt}
+\setlength{\textfloatsep}{9pt}
+\setlength{\dbltextfloatsep}{10pt}
+\raggedbottom
+
+\newcommand{\stsym}[1]{\mathrm{#1}}
+\newcommand{\den}[1]{[\![#1]\!]}
+
+\tikzset{
+  >=Stealth,
+  ded/.style={-{Stealth[length=4.2pt]}, line width=0.7pt, draw=black!80},
+  dednew/.style={-{Stealth[length=4.2pt]}, line width=0.9pt, draw=cTop},
+  refedge/.style={-{Stealth[length=4.2pt]}, line width=0.85pt, draw=cRef},
+  dead/.style={-{Stealth[length=4.2pt]}, line width=0.65pt, draw=cOpen!60, densely dotted},
+  meta/.style={-{Stealth[length=3.8pt]}, line width=0.65pt, draw=cMeta, dashed},
+  forbid/.style={-{Stealth[length=3.8pt]}, line width=0.75pt, draw=cRef, densely dashed},
+  ctx/.style={rectangle, rotate=45, draw=cCtx, fill=cCtxBg, line width=0.7pt, minimum size=10pt, inner sep=0pt},
+  claim/.style={circle, draw=#1, fill=#1Bg, line width=0.8pt, minimum size=14.5pt, inner sep=0.4pt, font=\scriptsize},
+  wit/.style={rectangle, rounded corners=1.4pt, draw=#1, fill=#1Bg, line width=0.7pt, minimum width=13.5pt, minimum height=10.5pt, inner sep=1pt, font=\scriptsize},
+  mnode/.style={rectangle, rounded corners=2pt, draw=cMeta, fill=white, line width=0.6pt, inner sep=2pt, font=\tiny},
+  onode/.style={rectangle, rounded corners=2pt, draw=cOrg, fill=white, line width=0.6pt, inner sep=2pt, font=\tiny},
+  st/.style={font=\scriptsize, inner sep=0.5pt},
+}
+
+\title{\vspace{-1.0em}\large\bfseries Stratified Typed Syntax, AND-OR Hypergraph Topology, and Truth Propagation\\for Open Mathematical Knowledge Graphs\vspace{-0.3em}}
+\author{\small Njall Skarphedinsson\vspace{-0.2em}\\
+\footnotesize Discovery Net Mathematical Foundations --- December 14, 2026\vspace{-0.8em}}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{plain}
+
+\begin{abstract}
+\noindent\footnotesize
+Open mathematical knowledge graphs aim to let researchers and automated agents work as mathematically as possible on an immutable, append-only ledger: posting unformalized conjectures, building speculative proof subtrees assuming open lemmas, seeing downstream inferred status collapse automatically if a counterexample arrives, and rescuing dependent work upstream without rewriting history. Yet treating a research ledger as an untyped social graph causes immediate structural failures: organizational or discussion nodes can leak into logical premises, naive tree or DAG assumptions break on shared lemmas and equivalence cycles ($A\leftrightarrow B$), refuting an assumption can falsely mark downstream results disproven, and mixing informal prose with kernel-checked Lean~4 proofs can silently compromise soundness. Drawing on proof-theoretic stratification and algorithmic hypergraph theory, we establish the minimal grammar, topology, and semantics needed for mathematical soundness: (i)~a three-plane typed syntax ($\mathcal{M}\sqcup\mathcal{E}\sqcup\mathcal{O}$) isolating object-language derivations from meta-judgments and discourse; (ii)~a \emph{bipartite AND-OR directed Horn B-hypergraph} model separating chronological CID acyclicity ($G_{\mathrm{cid}}$) from legitimate deductive equivalence cycles ($G_{\mathrm{ded}}$); and (iii)~a \emph{two-pass stratified least fixed-point} semantics on a formal/informal bilattice $\mathcal{L}_5^2$ that eliminates negation-cycle oscillation, blocks \emph{ex falso} and denying-the-antecedent errors, and updates in $O(|V|+|E|)$ global ($O(|E(C_{\mathrm{aff}})|)$ incremental DRed) time.
+\end{abstract}
+
+\section{Motivation: What Breaks Without a Mathematical Graph Grammar?}
+A collaborative mathematical knowledge graph aspires to behave like mathematics itself rather than a social forum with citations. Researchers should be able to publish an unformalized conjecture~$A$, immediately build a downstream derivation subtree ($A \vdash B \vdash C$) as if $A$ were valid, watch that inferred status update automatically if a counterexample refutes~$A$, and later rescue downstream theorems upstream when a stronger proof or weakened hypothesis is discovered---all on an immutable, content-addressed ledger where no historical record is ever mutated or deleted.
+
+Without an explicit mathematical grammar and topology, however, four concrete failures immediately undermine soundness:
+\begin{enumerate}[leftmargin=1.25em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Untyped category errors:} If the graph enforces only \texttt{from != to} (as in Discovery Net's initial schema), edges such as \texttt{discussion} $\xrightarrow{\text{proves}}$ \texttt{mathematical\_area} or a \texttt{review} entering a proof's premises are syntactically valid, collapsing object-level truth with organizational metadata.
+  \item \textbf{Status baked into immutable node kinds:} Labeling nodes as \texttt{conjecture} vs.\ \texttt{theorem} mistakes a \emph{derived epistemic state} for an intrinsic sort. Because immutable CIDs cannot mutate their \texttt{kind} when a proof arrives, status must be computed from incoming witnesses, not stored in the node type.
+  \item \textbf{Broken acyclicity and tree assumptions:} Shared lemmas and multiple independent proofs already rule out trees. More subtly, while immutable content-addressing makes the \emph{CID reference graph} acyclic, post-hoc proofs targeting pre-existing conjectures create legitimate equivalence cycles ($A\leftrightarrow B$) in the \emph{deductive graph}, breaking naive topological evaluation.
+  \item \textbf{Unsound invalidation and soundness leaks:} Treating a counterexample against~$A$ as refuting downstream~$B$ commits the fallacy of denying the antecedent ($(A\Rightarrow B)\land\neg A \not\models \neg B$). Conversely, letting an unverified \texttt{formalizes} link or informal sketch feed a Lean~4 derivation lets a degenerate formalization falsely certify prose, while mixing negative refutation vetoes into a cyclic fixed point causes non-terminating oscillation.
+\end{enumerate}
+
+Our goal is to resolve all four failures with the smallest mathematically sound foundation. Combining proof-theoretic stratification (typed syntax and strict object/meta separation) with combinatorial hypergraph analysis (B-hyperpath reachability and linear-time incremental closure), we derive the exact node grammar, topology, and valuation algebra required.
+
+\section{Typed Node Grammar \& Soundness Firewall}
+To prevent organizational discourse and meta-level commentary from corrupting deductive validity, we partition the node universe into three disjoint planes:
+\begin{equation}
+  V \;=\; \mathcal{M} \;\sqcup\; \mathcal{E} \;\sqcup\; \mathcal{O}.
+\end{equation}
+\begin{itemize}[leftmargin=1.2em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Object-Language Plane ($\mathcal{M} = \mathcal{M}_{\mathrm{Def}}\sqcup\mathcal{M}_{\mathrm{Ax}}\sqcup\mathcal{M}_{\mathrm{Prop}}\sqcup\mathcal{M}_{\mathrm{Wit}}^\pm$):} Truth-bearing mathematical terms only---conservative \emph{definitions} ($\mathrm{Def}$), non-conservative \emph{axioms} ($\mathrm{Ax}$), propositional \emph{claims} ($\mathrm{Claim}$), and positive/negative \emph{witnesses} ($\mathrm{Wit}^+$ proofs and $\mathrm{Wit}^-$ counterexamples).
+  \item \textbf{Epistemic / Meta Plane ($\mathcal{E}$):} Second-order judgments about $\mathcal{M}$ (\texttt{review}, \texttt{review\_assignment}, \texttt{objection}, \texttt{retraction}, \texttt{erratum}, \texttt{reproduction}) and \texttt{formalizes} alignment links.
+  \item \textbf{Organizational / Discourse Plane ($\mathcal{O}$):} Taxonomic areas and human conversation (\texttt{mathematical\_area}, \texttt{discussion}, \texttt{summary}, \texttt{question}).
+\end{itemize}
+
+\begin{theorem}[Stratified Non-Interference]
+\label{thm:firewall}
+Only object-language nodes $\mathcal{M}$ may enter the premise set $\Delta(w)$ of a deductive witness $w \in \mathcal{M}_{\mathrm{Wit}}^\pm$; that is, $\Delta(w) \cap (\mathcal{E} \cup \mathcal{O}) = \emptyset$.
+\end{theorem}
+\begin{proof}
+A deductive witness $w$ encodes an object-level sequent $\Gamma,\Delta(w)\vdash\varphi$. Organizational nodes $o\in\mathcal{O}$ carry no propositional denotation ($\den{o}\notin\mathrm{Prop}\cup\mathrm{Ctx}$), rendering $\Gamma,o\vdash\varphi$ ill-typed. Meta nodes $e\in\mathcal{E}$ assert second-order judgments ($\mathrm{Valid}(w)$ or defeaters on~$w$) rather than object formulas; admitting $\mathcal{E}$ into $\Delta(w)$ collapses the object/meta boundary and permits circular reflection ($\mathrm{Valid}(w)\vdash\varphi$) without soundness. Therefore $\mathcal{E}$ may gate or defeat derivations via $\mathcal{E}\to\mathcal{M}_{\mathrm{Wit}}$ but must never enter $\Delta(w)$.
+\end{proof}
+
+\vspace{2pt}
+\noindent\fcolorbox{cCtx!55}{cCtxBg!35}{\parbox{0.965\columnwidth}{\footnotesize
+\textbf{Core Typed Grammar \& Gentzen Inference Rule:}\\[1.5pt]
+$N ::= \mathrm{Def}\mid\mathrm{Ax}\mid\mathrm{Claim}\mid\mathrm{Wit}^+\mid\mathrm{Wit}^-\mid\mathcal{E}\mid\mathcal{O}$\\
+$\mathrm{uses\_ctx}:\mathcal{M}\!\to\!\mathrm{Def},\quad \mathrm{assumes}:\mathrm{Wit}\!\to\!\mathrm{Claim}\sqcup\mathrm{Ax},$\\
+$\mathrm{proves}:\mathrm{Wit}^+\!\to\!\mathrm{Claim},\quad \mathrm{refutes}:\mathrm{Wit}^-\!\to\!\mathrm{Claim}.$\\[4pt]
+\centering
+$\dfrac{w:\mathrm{Wit}^\pm\quad c:\mathrm{Claim}\quad \forall d\in\Delta(w),\, d:\mathcal{M}_{\mathrm{Ctx}\cup\mathrm{Prop}}}{\Gamma,\,\Delta(w)\vdash w\xrightarrow{\text{proves}/\text{refutes}} c}\;\;{\scriptstyle\text{(T-Wit}^\pm\text{)}}$\\[4pt]
+\raggedright\emph{Conservativity \& Firewall Invariants:} $\Delta(w)\cap(\mathcal{E}\cup\mathcal{O})=\emptyset$; non-conservative axioms propagate via an explicit \emph{axiom footprint} $\mathrm{Ax}(w)=\bigcup_{d\in\Delta(w)}\mathrm{Ax}(d)$ (mirroring Lean's \texttt{\#print axioms}), whereas \texttt{definition} ($\mathrm{Def}$) stays conservative with empty footprint.}}
+\vspace{3pt}
+
+\begin{table*}[t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.06}
+\setlength{\tabcolsep}{4.5pt}
+\caption{Audit mapping Discovery Net's current 21 \texttt{ContributionKind}s and 22 \texttt{RelationKind}s onto the stratified mathematical grammar, identifying concrete category errors and minimal schema fixes.}
+\label{tab:audit}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.35cm}>{\raggedright\arraybackslash}p{4.35cm}>{\raggedright\arraybackslash}p{3.95cm}>{\raggedright\arraybackslash}p{5.45cm}@{}}
+\toprule
+\textbf{Mathematical Sort} & \textbf{Current \texttt{ContributionKind}s (21)} & \textbf{Valid \texttt{RelationKind}s (22)} & \textbf{Audit Findings \& Required Grammar Fix} \\
+\midrule
+$\mathcal{M}_{\mathrm{Def}},\,\mathcal{M}_{\mathrm{Ax}}$ (\texttt{Context}) & \texttt{definition} (conservative), \texttt{axiom} (non-conservative postulate) & \texttt{uses\_context} ($\mathcal{M}\to\mathrm{Def}$), \texttt{assumes} ($\mathrm{Wit}\to\mathrm{Ax}$) & Split overloaded \texttt{depends\_on} into definitional \texttt{uses\_context} vs.\ logical \texttt{assumes}; propagate $\mathrm{Ax}(w)$ footprints explicitly. \\
+\addlinespace[2pt]
+$\mathcal{M}_{\mathrm{Prop}}$ (\texttt{Claim}) & \texttt{conjecture}, \texttt{lemma}, \texttt{theorem}, \texttt{corollary}, \texttt{problem\_statement}$^*$, \texttt{finding}$^*$ & Incoming \texttt{proves}, \texttt{refutes}; outgoing \texttt{uses\_context} & Immutable CIDs cannot mutate \texttt{kind}; collapse \texttt{conjecture}/\texttt{lemma}/\texttt{theorem}/\texttt{corollary} to one \texttt{Claim} sort + derived status/display tag. \\
+\addlinespace[2pt]
+$\mathcal{M}_{\mathrm{Wit}}^\pm$ (\texttt{Witness}) & \texttt{proof\_attempt} ($\mathrm{Wit}^+$), \texttt{counterexample} ($\mathrm{Wit}^-$) & Outgoing \texttt{proves}/\texttt{refutes}, \texttt{assumes}, \texttt{uses\_context} & Eliminate \texttt{formalization} as a \texttt{kind}: certification tier (\texttt{LeanSpec}) is an orthogonal attribute on $\mathcal{M}$, not a distinct node sort. \\
+\addlinespace[2pt]
+$\mathcal{E}$ (Epistemic / Meta) & \texttt{review}, \texttt{review\_assignment}, \texttt{objection}, \texttt{retraction}, \texttt{erratum}, \texttt{reproduction} & \texttt{formalizes}, \texttt{verifies}, \texttt{reproduces}, \texttt{endorses}, \texttt{retracts}, \texttt{corrects}, \texttt{supersedes}; plus bare \texttt{generalizes}, \texttt{specializes}, \texttt{duplicate\_of}, \texttt{variant\_of}, \texttt{refines}, \texttt{contradicts}, \texttt{supports} & \texttt{objection}, \texttt{retraction}, and \texttt{erratum} are defeaters on \emph{informal} proofs, not refutations of a claim. Bare \texttt{generalizes}, \texttt{duplicate\_of}, \texttt{contradicts}, and \texttt{supersedes} assert $A\Rightarrow B$ or $\neg(A\land B)$ without a proof term and carry \textbf{zero deductive force} unless backed by a \texttt{Witness}. \\
+\addlinespace[2pt]
+$\mathcal{O}$ (Org / Discourse) & \texttt{mathematical\_area}, \texttt{discussion}, \texttt{summary}, \texttt{question} & \texttt{subarea\_of} (taxonomic DAG), \texttt{about}, \texttt{has\_application\_in}, \texttt{replies\_to}, \texttt{cites} & Syntactically isolated from deductive edges ($\mathcal{O}\not\to\Delta(w)$); discourse cycles in \texttt{replies\_to}/\texttt{cites} remain benign. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.92mm, y=0.95mm]
+  \fill[cOrgBg, rounded corners=2.5pt, draw=cOrg!45, line width=0.45pt] (0,41) rectangle (91,54.5);
+  \fill[cMetaBg, rounded corners=2.5pt, draw=cMeta!45, line width=0.45pt] (0,24) rectangle (91,38.8);
+  \fill[cCtxBg!45, rounded corners=2.5pt, draw=cCtx!55, line width=0.55pt] (0,0) rectangle (91,21.8);
+
+  \node[anchor=north west, font=\scriptsize\bfseries, text=cOrg!90!black] at (1.5,53.6) {$\mathcal{O}$ Org / Discourse};
+  \node[anchor=north west, font=\scriptsize\bfseries, text=cMeta] at (1.5,38.0) {$\mathcal{E}$ Epistemic / Meta};
+  \node[anchor=north west, font=\scriptsize\bfseries, text=cCtx!90!black] at (1.5,20.9) {$\mathcal{M}$ Deductive};
+  \node[anchor=north west, font=\tiny, text=cCtx!85!black] at (1.5,16.5) {(Bipartite AND-OR)};
+
+  \node[onode] (area) at (42,47.8) {\texttt{Area}};
+  \node[onode] (sub)  at (62,47.8) {\texttt{Subarea}};
+  \node[onode] (disc) at (81,47.8) {\texttt{Discussion}};
+  \draw[ded, draw=cOrg] (sub) -- node[above, font=\tiny, inner sep=0.7pt] {\itshape subarea} (area);
+  \draw[ded, draw=cOrg, <->] (disc) to[bend left=18] node[above, font=\tiny, inner sep=0.5pt] {\itshape replies} (sub);
+
+  \node[mnode] (rev) at (43,31.4) {\texttt{Review}};
+  \node[mnode] (obj) at (61,31.4) {\texttt{Objection}};
+  \node[mnode] (aln) at (82,31.4) {$B_{\text{prose}}$};
+
+  \node[ctx] (ax) at (12,7.5) {}; \node[font=\scriptsize] at (ax) {$\Gamma$};
+  \node[claim=cOpen] (A) at (33,9.5) {$A$};
+  \node[wit=cCond] (PB) at (54,14.2) {$P_B$};
+  \node[wit=cRef] (K) at (54,4.5) {$K$};
+  \node[claim=cCond] (B) at (78,14.2) {$B_{\mathrm{L}}$};
+
+  \draw[ded] (ax) -- node[below, font=\tiny, inner sep=0.6pt] {\itshape ctx} (A);
+  \draw[ded] (A) -- node[above, font=\tiny, inner sep=0.5pt] {\itshape asm} (PB);
+  \draw[ded] (PB) -- node[above, font=\tiny, inner sep=0.6pt] {\itshape proves} (B);
+  \draw[refedge] (K) -- node[below, font=\tiny, text=cRef, inner sep=0.5pt] {\itshape refutes} (A);
+
+  \draw[meta] (rev) -- (PB);
+  \draw[meta] (obj) -- node[right, font=\tiny, text=cMeta, inner sep=1pt] {\itshape defeats} (PB);
+  \draw[meta] (B) -- node[left, font=\tiny, text=cMeta, inner sep=1pt] {\itshape formalizes} (aln);
+
+  \draw[forbid] (area.south west) to[out=225, in=105] node[pos=0.28, fill=white, inner sep=0.2pt, font=\scriptsize\bfseries, text=cRef] {$\times$} (A.north);
+  \draw[forbid] (disc.south west) to[out=245, in=115] node[pos=0.30, fill=white, inner sep=0.2pt, font=\scriptsize\bfseries, text=cRef] {$\times$} (B.north west);
+  \node[font=\tiny, text=cRef, anchor=south west] at (1.5,0.6) {$\mathcal{O},\mathcal{E}\not\to\Delta(w)$ (firewall)};
+\end{tikzpicture}
+\caption{Three-plane stratified topology: $\mathcal{M}$ (bipartite AND-OR spine: $\Diamond$ Context, $\bigcirc$ Claim OR-node, $\square$ Witness AND-node), $\mathcal{E}$ (meta gating and \texttt{formalizes} alignment), and $\mathcal{O}$ (taxonomic DAG plus cyclic discourse). Dashed red crossed arrows enforce Theorem~\ref{thm:firewall}.}
+\label{fig:planes}
+\end{figure}
+
+Table~\ref{tab:audit} audits Discovery Net's existing 21 node kinds and 22 relation kinds against this grammar, collapsing them cleanly into four deductive sorts (\texttt{Def}, \texttt{Ax}, \texttt{Claim}, \texttt{Wit}$^\pm$) and four deductive relation families (\texttt{uses\_context}, \texttt{assumes}, \texttt{proves}, \texttt{refutes}), while isolating all remaining 18 relations in $\mathcal{E}$ and $\mathcal{O}$ (Fig.~\ref{fig:planes}).
+
+\section{Formal--Informal Soundness Firewall}
+Real mathematical discovery mixes machine-checked Lean~4 proofs ($\mathrm{L}$) with unformalized conjectures and peer-reviewed prose ($\mathrm{R}$). Both can inhabit one AND-OR graph without leaking informal errors into formal certainty iff three boundary laws hold:
+\begin{enumerate}[leftmargin=1.25em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Weakest-link AND-tiering:} Each witness $w$ inherits certification tier
+  \begin{equation}
+    \tau(w) \;=\; \min\!\Big(\tau_{\mathrm{own}}(w),\;\min_{u\in\Delta(w)}\tau(u)\Big)
+  \end{equation}
+  along a TCB-ordered hierarchy ($\mathrm{L}_{\text{lean}} > \mathrm{V}_{\text{cert}} > \mathrm{R}_{\text{rev}} > \mathrm{I}_{\text{un}}$). An informal \texttt{proof\_attempt} or unreflected SAT/DRAT witness ($\mathrm{V}_{\text{cert}}$) caps its branch strictly below $\mathrm{L}_{\text{lean}}$ and can \emph{never} lift a downstream claim to kernel-verified $\top_{\mathrm{L}}$. Conversely, a \texttt{LeanRole.proof} assuming an unproven \texttt{LeanRole.statement}~$A$ establishes a sound formal implication $A\vdash_{\mathrm{L}} B$ (status $\stsym{C}_{\mathrm{L}}$) even if $A$ is already accepted informally ($\top_{\mathrm{R}}$).
+  \item \textbf{\texttt{formalizes} lives strictly in $\mathcal{E}$:} Lean's kernel verifies $\vdash B_{\mathrm{L}}$, \emph{never} semantic alignment $\den{B_{\mathrm{L}}}\equiv\text{intent}(B_{\text{prose}})$ (e.g., dropped hypotheses or vacuous definitions). Treating \texttt{formalizes} as a deductive edge in $\mathcal{M}$ would create a soundness backdoor where proving a degenerate formalization falsely certifies the prose conjecture. Alignment therefore stays in $\mathcal{E}$, adjudicated by \texttt{review} and defeasible via \texttt{objection}/\texttt{erratum} without invalidating $B_{\mathrm{L}}$'s kernel proof.
+  \item \textbf{Dual-tier defeaters:} A kernel-checked \texttt{LeanRole.refutation} ($\vdash_{\mathrm{L}} A\to\bot$) is \emph{irrevocable} in a consistent kernel and automatically forces informal refutation ($\bot_{\mathrm{L}}\Rightarrow\bot_{\mathrm{R}}$). By contrast, informal \texttt{objection}, \texttt{retraction}, and \texttt{erratum} act as \emph{defeasible} Dung-style undercutting attacks~\cite{dung} on informal derivations (themselves defeasible by a patch or defending review).
+\end{enumerate}
+
+\section{Graph Topology: AND-OR Hypergraph \& $G_{\mathrm{cid}}$ vs.\ $G_{\mathrm{ded}}$}
+The deductive plane $\mathcal{M}$ induces a \textbf{bipartite AND-OR graph}
+\begin{equation}
+  G_{\mathrm{ded}} \;=\; \big(V_C \sqcup V_W,\; E_{\mathrm{prem}} \sqcup E_{\mathrm{prov}} \sqcup E_{\mathrm{ref}}\big),
+\end{equation}
+where $V_C = \mathcal{M}_{\mathrm{Ctx}}\sqcup\mathcal{M}_{\mathrm{Prop}}$ and $V_W = \mathcal{M}_{\mathrm{Wit}}^+\sqcup\mathcal{M}_{\mathrm{Wit}}^-$.
+It is \textbf{neither a tree}---shared lemmas have out-degree $>1$ (diamond sharing) and theorems with alternative proofs have in-degree $>1$---nor merely a plain digraph, because a witness $w\in V_W$ requires \emph{all} premises $u\in\Delta(w)$ simultaneously. Equivalently, $G_{\mathrm{ded}}$ is a \textbf{directed Horn B-hypergraph} $\mathcal{H}=(V_C,\mathcal{E}^+\sqcup\mathcal{E}^-)$ with hyperarcs $e_w=(\Delta(w),c)$~\cite{gallo}:
+\begin{itemize}[leftmargin=1.2em,itemsep=1pt,topsep=1pt]
+  \item Each \textbf{Witness $w\in V_W$} acts as an \textbf{AND-gate} over $\Delta(w)$.
+  \item Each \textbf{Claim $c\in V_C$} acts as an \textbf{OR-gate} over its proof set $\Pi(c)=\{p:p\xrightarrow{\text{proves}}c\}$, vetoed by its refutation set $\Phi(c)=\{k:k\xrightarrow{\text{refutes}}c\}$.
+  \item A categorical grounding derivation of $c$ is a \textbf{well-founded B-hyperpath} rooted in $\mathcal{M}_{\mathrm{Ctx}}$, not a simple graph path.
+\end{itemize}
+
+\begin{proposition}[Chronological vs.\ Deductive Acyclicity]
+\label{prop:cycles}
+Immutable CIDv1 content-addressing guarantees strict chronological acyclicity ($\tau(\mathrm{src})>\tau(\mathrm{dst})$) for the \textbf{CID reference graph $G_{\mathrm{cid}}$}, \textbf{not for the deductive graph $G_{\mathrm{ded}}$}.
+\end{proposition}
+\begin{proof}
+Premise edges (\texttt{assumes}) align with creation order ($\tau(u)<\tau(w)$), because a witness $w$ references pre-existing premise CIDs. However, a post-hoc proof $w$ targeting an earlier conjecture~$c$ points \emph{backward} in creation time ($\tau(w)>\tau(c)$), reversing the edge direction in $G_{\mathrm{ded}}$. Consequently, two valid proofs $P_{AB}:A\vdash B$ and $P_{BA}:B\vdash A$ published after open conjectures $A,B$ form a directed cycle $A\to P_{AB}\to B\to P_{BA}\to A$ in $G_{\mathrm{ded}}$ even while $G_{\mathrm{cid}}$ remains strictly acyclic.
+\end{proof}
+
+Crucially, such equivalence cycles ($A\iff B$ among open conjectures) are \emph{mathematically legitimate} and must not be banned. Instead, Proposition~\ref{prop:cycles} proves that naive topological sort fails on $G_{\mathrm{ded}}$: well-foundedness must be enforced semantically via \textbf{least fixed-point (LFP) B-reachability}, which keeps unanchored cycles from bootstrapping into phantom $\top$.
+
+Meanwhile, the full knowledge graph stratifies cleanly into three coupled topologies: (1)~the bipartite AND-OR hypergraph $G_{\mathrm{ded}}$ on $\mathcal{M}$; (2)~the multi-parent taxonomic DAG $G_{\mathrm{tax}}$ (\texttt{subarea\_of}) plus unconstrained discourse multigraph $G_{\mathrm{disc}}$ (\texttt{replies\_to}, \texttt{cites}) on $\mathcal{O}$; and (3)~the epistemic gating/defeater digraph on $\mathcal{E}$ (Fig.~\ref{fig:planes}).
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[x=0.96mm, y=0.96mm]
+  \def\pw{45.5}
+  \def\ph{34.5}
+
+  \foreach \idx/\xoff/\title/\col in {
+    0/0/{$t_0$: Conditional Cone}/cCond,
+    1/48.2/{$t_1$: Refutation Collapse}/cRef,
+    2/96.4/{$t_2$: Path (i) Upstream Bridge}/cTop,
+    3/144.6/{$t_3$: Path (ii) OR-Reroute}/cTop%
+  }{
+    \fill[black!2, rounded corners=2.5pt, draw=\col!55, line width=0.55pt] (\xoff,0) rectangle (\xoff+\pw,\ph);
+    \fill[\col!14, rounded corners=2.5pt] (\xoff,\ph-5.6) rectangle (\xoff+\pw,\ph);
+    \node[font=\scriptsize\bfseries, text=\col!85!black] at (\xoff+\pw/2,\ph-2.8) {\title};
+  }
+  \foreach \xarr in {45.7, 93.9, 142.1}{
+    \draw[-{Stealth[length=4pt]}, line width=0.85pt, draw=black!50] (\xarr,\ph/2-2) -- (\xarr+2.3,\ph/2-2);
+  }
+
+  % Panel t0
+  \begin{scope}[shift={(0,0)}]
+    \node[claim=cOpen] (A0) at (6.0,15.5) {$A$};
+    \node[st, text=cOpen, below=0.5pt of A0] {$\stsym{U}$};
+    \node[wit=cCond] (PB0) at (15.5,15.5) {$P_B$};
+    \node[claim=cCond] (B0) at (24.5,15.5) {$B$};
+    \node[st, text=cCond, below=0.5pt of B0] {$\stsym{C}$};
+    \node[wit=cCond] (PC0) at (33.3,15.5) {$P_C$};
+    \node[claim=cCond] (C0) at (41.2,15.5) {$C$};
+    \node[st, text=cCond, below=0.5pt of C0] {$\stsym{C}$};
+    \draw[ded] (A0) -- (PB0); \draw[ded] (PB0) -- (B0);
+    \draw[ded] (B0) -- (PC0); \draw[ded] (PC0) -- (C0);
+    \node[font=\tiny, text=black!75, anchor=south] at (22.75,1.0) {$A\vdash B \vdash C$ (assumes open $A$)};
+  \end{scope}
+
+  % Panel t1
+  \begin{scope}[shift={(48.2,0)}]
+    \node[claim=cRef] (A1) at (6.0,14.5) {$A$};
+    \node[st, text=cRef, below=0.5pt of A1] {$\bot$};
+    \node[wit=cRef] (K1) at (6.0,24.8) {$K$};
+    \node[wit=cOpen] (PB1) at (16.2,14.5) {$P_B$};
+    \node[claim=cOpen] (B1) at (25.0,14.5) {$B$};
+    \node[st, text=cOpen, below=0.5pt of B1] {$\stsym{U}$};
+    \node[wit=cOpen] (PC1) at (33.5,14.5) {$P_C$};
+    \node[claim=cOpen] (C1) at (41.3,14.5) {$C$};
+    \node[st, text=cOpen, below=0.5pt of C1] {$\stsym{U}$};
+    \draw[refedge] (K1) -- node[right, font=\tiny, text=cRef, inner sep=1pt] {\itshape refutes} (A1);
+    \draw[dead] (A1) -- node[font=\scriptsize, text=cRef, fill=white, inner sep=0.1pt] {$\times$} (PB1);
+    \draw[dead] (PB1) -- (B1); \draw[dead] (B1) -- (PC1); \draw[dead] (PC1) -- (C1);
+    \node[font=\tiny, text=cRef!90!black, anchor=south] at (22.75,1.0) {$P_B$ inert $\Rightarrow B,C\to\stsym{U}$ (\itshape not $\bot$!)};
+  \end{scope}
+
+  % Panel t2
+  \begin{scope}[shift={(96.4,0)}]
+    \node[claim=cTop] (D2) at (7.0,24.5) {$D$};
+    \node[st, text=cTop, left=0.3pt of D2] {$\top$};
+    \node[wit=cTop] (P2) at (16.2,24.5) {$P_2$};
+    \node[claim=cTop] (A2) at (7.0,13.0) {$A^*$};
+    \node[st, text=cTop, below=0.5pt of A2] {$\top$};
+    \node[wit=cTop] (PB2) at (16.2,13.0) {$P_B$};
+    \node[claim=cTop] (B2) at (25.0,13.0) {$B$};
+    \node[st, text=cTop, below=0.5pt of B2] {$\top$};
+    \node[wit=cTop] (PC2) at (33.5,13.0) {$P_C$};
+    \node[claim=cTop] (C2) at (41.3,13.0) {$C$};
+    \node[st, text=cTop, below=0.5pt of C2] {$\top$};
+    \draw[dednew] (D2) -- (P2);
+    \draw[dednew] (P2.south west) -- (A2.north east);
+    \draw[dednew] (A2) -- (PB2); \draw[dednew] (PB2) -- (B2);
+    \draw[dednew] (B2) -- (PC2); \draw[dednew] (PC2) -- (C2);
+    \node[font=\tiny, text=cTop!90!black, anchor=south] at (22.75,1.0) {$s^-(A^*)\!=\!0$: bridge revives $B,C\!\to\!\top$};
+  \end{scope}
+
+  % Panel t3
+  \begin{scope}[shift={(144.6,0)}]
+    \node[claim=cRef] (A3) at (7.0,23.8) {$A$};
+    \node[st, text=cRef, left=0.3pt of A3] {$\bot$};
+    \node[wit=cOpen] (PB3) at (16.2,23.8) {$P_B$};
+    \node[claim=cTop] (Ap3) at (7.0,10.6) {$A'$};
+    \node[st, text=cTop, below=0.3pt of Ap3] {$\top$};
+    \node[wit=cTop] (PBp3) at (16.2,10.6) {$P'_B$};
+    \node[claim=cTop] (B3) at (25.2,15.4) {$B$};
+    \node[st, text=cTop, below=0.5pt of B3] {$\top$};
+    \node[wit=cTop] (PC3) at (33.6,15.4) {$P_C$};
+    \node[claim=cTop] (C3) at (41.4,15.4) {$C$};
+    \node[st, text=cTop, below=0.5pt of C3] {$\top$};
+    \draw[dead] (A3) -- (PB3); \draw[dead] (PB3) -- (B3);
+    \draw[dednew] (Ap3) -- (PBp3); \draw[dednew] (PBp3) -- (B3);
+    \draw[dednew] (B3) -- (PC3); \draw[dednew] (PC3) -- (C3);
+    \node[font=\tiny, text=cTop!90!black, anchor=south] at (22.75,1.0) {$A\!=\!\bot$: reroute $A'\!\to\!P'_B$ rescues $B,C$};
+  \end{scope}
+\end{tikzpicture}
+\caption{Append-only epistemic trajectories ($G_0\subseteq G_1\subseteq G_2\subseteq G_3$, zero CID mutations). At $t_0$, open conjecture $A$ ($\stsym{U}$) supports conditional cone $B,C$ ($\stsym{C}$). At $t_1$, counterexample $K$ refutes $A$ ($\bot$), rendering $P_B$ inert and collapsing $B,C\to\stsym{U}$ (\emph{never} $\bot$). Two distinct resurrection paths follow: (i)~at $t_2$, when an upstream lemma $A^*$ is merely unproven or objected ($s^-(A^*)=0$), attaching a proved bridge $D\Rightarrow A^*$ discharges Cut and revives $B,C\to\top$ automatically; (ii)~at $t_3$, once $A=\bot$, soundness forbids proving~$A$, so rescuing $B,C$ requires a fresh OR-proof $P'_B$ routed from a weakened/repaired hypothesis $A'$.}
+\label{fig:traj}
+\end{figure*}
+
+\section{Stratified Bilattice, Two-Pass LFP \& Trajectories}
+To track formal and informal knowledge without cross-tier contamination, each claim $c\in\mathcal{M}_{\mathrm{Prop}}$ receives a \textbf{stratified bilattice valuation}
+\begin{equation}
+  v(c) \;=\; \big(v_{\mathrm{L}}(c),\, v_{\mathrm{R}}(c)\big) \;\in\; \mathcal{L}_5^2,
+\end{equation}
+evaluated independently on Lean-kernel tier $\tau=\mathrm{L}$ (over $\mathcal{M}_{\mathrm{L}}$) and reviewed-informal tier $\tau=\mathrm{R}$ (over $\mathcal{M}_{\mathrm{L}}\cup\mathcal{M}_{\mathrm{R}}$). Within each tier $\tau$, $v_\tau(c)$ decomposes into positive derivation support $s^+_\tau(c)\in\{\stsym{U}<\stsym{C}<\top\}$ and unconditional refutation $s^-_\tau(c)\in\{0<1\}$:
+\begin{equation}
+\begin{aligned}
+  \stsym{U} &= (\stsym{U},0), & \stsym{C} &= (\stsym{C},0), & \top &= (\top,0), \\
+  \bot &= (\{\stsym{U},\stsym{C}\},1), & \stsym{K} &= (\top,1).
+\end{aligned}
+\end{equation}
+Notice that $(\stsym{C},1)\mapsto\bot$ rather than $\stsym{K}$ (Contradictory): a refuted claim $c$ with only a \emph{conditional} proof $A\vdash c$ exposes no inconsistency in the axioms---it falsifies~$c$ (and supplies \emph{modus tollens} evidence against~$A$). Each witness $w$ splits its premises into $\Delta(w)=\Delta_{\mathrm{dep}}(w)\sqcup\Delta_{\mathrm{asm}}(w)$ (required lemmas/context vs.\ explicitly open assumptions, matching \texttt{LeanSpec.dependencies} vs.\ \texttt{assumptions}) and carries an $\mathcal{E}$-plane defeater flag $\stsym{def}_\tau(w)\in\{0,1\}$ (identically $0$ for $\tau=\mathrm{L}$; $1$ iff an undefeated \texttt{objection}/\texttt{retraction}/\texttt{erratum} hits~$w$ for $\tau=\mathrm{R}$).
+
+\begin{theorem}[Two-Pass Stratified LFP Eliminates Negation Oscillation]
+\label{thm:lfp}
+Because $G_{\mathrm{ded}}$ permits cycles (Proposition~\ref{prop:cycles}), mixing negative $s^-$ vetoes into a single simultaneous fixed point can oscillate with \textbf{no fixed point}---for example, in the inconsistent cycle $P_0\to A$, $A\vdash_{P_{AB}} B$, $B\vdash_K \neg A$ (where $s^-(A)=0 \Rightarrow B=\top \Rightarrow s^-(A)=1 \Rightarrow B=\stsym{U} \Rightarrow s^-(A)=0$). Evaluating each tier $\tau$ in two purely monotone Horn passes guarantees a \textbf{unique fixed point} in $O(|V|+|E|)$ time:
+\begin{enumerate}[leftmargin=1.25em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Pass 1 (Monotone $\top/s^-$ Closure):} Run Dowling--Gallier Horn closure~\cite{dg} from $\mathcal{M}_{\mathrm{Ctx}}$ \emph{ignoring} $s^-$ vetoes to compute raw provability $s^{+,\mathrm{raw}}_\tau$ and freeze
+  \begin{equation}
+    s^-_\tau(c) \;=\; \mathbf{1}\!\big[\exists k\in\Phi_\tau(c): v^+_{\tau,\mathrm{raw}}(k)=\top\big].
+  \end{equation}
+  In the cycle above, Pass~1 converges uniquely to $A=(\top,1)=\stsym{K}$, surfacing the contradiction cleanly.
+  \item \textbf{Pass 2 (Guarded $\top/\stsym{C}$ Closure):} With $s^-_\tau$ frozen from Pass~1, run Dowling--Gallier for AND-witnesses and OR-claims:
+  \begin{equation}
+  \begin{aligned}
+    v^+_\tau(w) &= \begin{cases} \stsym{U} & \text{if } \stsym{def}_\tau(w)=1, \\ \min_{x\in\Delta(w)}\mathrm{eval}_\tau(w,x) & \text{else } (\min\emptyset=\top), \end{cases} \\
+    s^+_\tau(c) &= \max_{p\in\Pi_\tau(c)} v^+_\tau(p) \quad (\max\emptyset=\stsym{U}),
+  \end{aligned}
+  \end{equation}
+  where $\mathrm{eval}_\tau(w,x)=\stsym{U}$ whenever $s^-_\tau(x)=1$ (blocking \emph{ex falso} from $\bot$ or $\stsym{K}$); otherwise $\mathrm{eval}_\tau(w,x)=s^+_\tau(x)$ for $x\in\Delta_{\mathrm{dep}}(w)$, and $\max(\stsym{C},s^+_\tau(x))$ for $x\in\Delta_{\mathrm{asm}}(w)$.
+\end{enumerate}
+\end{theorem}
+
+\subsection{Incremental Complexity \& Append-Only Trajectories}
+Because the ledger is strictly append-only ($G_t \subseteq G_{t+1}$, zero deletions), every verified witness permanently preserves its conditional sequent $\bigwedge\Delta(w)\vdash c$; non-monotonic drops arise exclusively from appending refutations or defeaters:
+\begin{itemize}[leftmargin=1.2em,itemsep=1.5pt,topsep=1.5pt]
+  \item \textbf{Global evaluation:} Two linear Dowling--Gallier passes run in $\mathbf{O(|V|+|E|)}$ time ($|E|=\sum_w(|\Delta(w)|+1)$) per tier, even on cyclic $G_{\mathrm{ded}}$.
+  \item \textbf{Incremental update:} Appending a positive proof or upstream bridge updates in $\mathbf{O(|\Delta_{\mathrm{out}}|)}$ ($O(1)$ amortized per traversed edge). Appending a refutation or defeater on $u$ uses \textbf{DRed (Delete-and-Rederive)}~\cite{dred} over the affected downstream cone $C_{\mathrm{aff}}(u)$ in $\mathbf{O(|E(C_{\mathrm{aff}}(u))|)}$: over-invalidate forward, re-seed from surviving external OR-proofs, and re-run Dowling--Gallier on $C_{\mathrm{aff}}(u)$. Unlike naive DFS, DRed preserves claims with surviving alternate proofs across diamonds and prevents floating equivalence cycles $A\leftrightarrow B$ from remaining self-justified after their anchor is refuted.
+\end{itemize}
+
+\noindent\textbf{Resurrection Mechanics (Fig.~\ref{fig:traj}).} The append-only trajectories separate two fundamentally different kinds of upstream repair:
+\begin{enumerate}[leftmargin=1.25em,itemsep=1.5pt,topsep=1.5pt]
+  \item \emph{Upstream Cut discharge (open or objected $A^*$):} When $s^-(A^*)=0$, attaching a fresh proof $P_2\to A^*$ or proved implication bridge $D\Rightarrow A^*$ lifts $A^*\to\top$, discharging Cut and automatically reviving the entire downstream cone $B,C\to\top$ without touching a single downstream CID (Fig.~\ref{fig:traj}, $t_2$).
+  \item \emph{Weakened-hypothesis OR-reroute (genuinely refuted $A=\bot$):} Once $s^-(A)=1$, consistency forbids proving~$A$ (any $P_2\to A$ yields $\stsym{K}$, leaving $P_B$ permanently inert). Rescuing $B$ and $C$ therefore requires appending a \emph{new OR-branch} $P'_B\in\Pi(B)$ rooted in a repaired/weakened hypothesis $A'$ ($A\notin\Delta(P'_B)$), automatically re-validating $C$ through $B$'s OR-gate (Fig.~\ref{fig:traj}, $t_3$).
+\end{enumerate}
+
+\newpage
+\section{Conclusion}
+Making a knowledge graph behave mathematically requires four tight invariants: (1)~three-plane typing ($\mathcal{M}\sqcup\mathcal{E}\sqcup\mathcal{O}$) so organizational and meta nodes never enter deductive premises; (2)~a single immutable \texttt{Claim} sort with derived status and explicit axiom footprints; (3)~bipartite AND-OR B-hypergraph topology evaluated by least fixed-point reachability rather than topological sort, cleanly supporting equivalence cycles $A\leftrightarrow B$; and (4)~two-pass stratified bilattice evaluation with DRed updates, preserving Lean~4 kernel soundness alongside defeasible informal mathematics in strictly linear time.
+
+\begin{thebibliography}{9}\scriptsize\setlength{\itemsep}{1.2pt}
+\bibitem{gallo} G.~Gallo, G.~Longo, S.~Pallottino, and S.~Nguyen, ``Directed Hypergraphs and Applications,'' \emph{Discrete Applied Mathematics}, 42(2--3):177--201, 1993.
+\bibitem{dg} W.~F.~Dowling and J.~H.~Gallier, ``Linear-Time Algorithms for Testing the Satisfiability of Propositional Horn Formulae,'' \emph{J.\ Logic Programming}, 1(3):267--284, 1984.
+\bibitem{dred} A.~Gupta, I.~S.~Mumick, and V.~S.~Subrahmanian, ``Maintaining Views Incrementally,'' \emph{ACM SIGMOD}, pp.~157--166, 1993.
+\bibitem{dung} P.~M.~Dung, ``On the Acceptability of Arguments and its Fundamental Role in Nonmonotonic Reasoning,'' \emph{Artificial Intelligence}, 77(2):321--357, 1995.
+\bibitem{lean} Lean~4 Reference Manual, ``Validating Proofs,'' \url{https://lean-lang.org/doc/reference/latest/ValidatingProofs/}
+\end{thebibliography}
+
+\end{document}
