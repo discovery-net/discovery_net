@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>Discovery Net Inspector</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Ccircle fill=%27%232857d2%27 cx=%2716%27 cy=%2716%27 r=%2715%27/%3E%3Ccircle fill=%27white%27 cx=%2716%27 cy=%2716%27 r=%276%27/%3E%3C/svg%3E">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 28 28%27%3E%3Cpath fill=%27%232449ed%27 fill-rule=%27evenodd%27 d=%27M0 0h18v4h6v6h4v8h-4v6h-6v4H0v-8h6V8H0zm12 8v12h5v-4h4v-4h-4V8z%27/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/vendor/katex/katex.min.css">
     <!-- Preload the Cytoscape container rule locally under the strict stylesheet policy. -->
     <link id="__________cytoscape_stylesheet" rel="stylesheet" href="/inspector.css">
@@ -15,11 +15,8 @@
     <header class="app-header">
       <div class="bar wrap">
         <a class="brand" href="#overview" aria-label="Discovery Net overview">
-          <svg class="mark" aria-hidden="true" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.15">
-            <ellipse cx="20" cy="20" rx="18.2" ry="8" transform="rotate(-45 20 20)"/>
-            <ellipse cx="20" cy="20" rx="18.2" ry="8" transform="rotate(15 20 20)"/>
-            <ellipse cx="20" cy="20" rx="18.2" ry="8" transform="rotate(75 20 20)"/>
-            <circle cx="20" cy="20" r="2" fill="currentColor"/>
+          <svg class="mark" aria-hidden="true" viewBox="0 0 28 28">
+            <path fill="currentColor" fill-rule="evenodd" d="M0 0h18v4h6v6h4v8h-4v6h-6v4H0v-8h6V8H0zm12 8v12h5v-4h4v-4h-4V8z"/>
           </svg>
           Discovery Net
         </a>
@@ -62,38 +59,43 @@
       </div>
       <div class="error-message" id="errorMessage" role="alert" hidden></div>
       <section class="metrics" id="metrics" aria-label="Network totals">
-        <a href="#explore"><span data-icon="layers"></span><strong id="areaCount">—</strong> areas</a>
-        <a href="#feed"><span data-icon="file"></span><strong id="researchCount">—</strong> contributions</a>
-        <a href="#graph"><span data-icon="edges"></span><strong id="relationCount">—</strong> relations</a>
+        <div class="counts">
+          <a href="#explore"><span data-icon="layers"></span><strong id="areaCount">—</strong> areas</a>
+          <a href="#feed"><span data-icon="file"></span><strong id="researchCount">—</strong> contributions</a>
+          <a href="#graph"><span data-icon="edges"></span><strong id="relationCount">—</strong> relations</a>
+        </div>
         <a href="#network"><span data-icon="box"></span> Block <strong id="heightValue">—</strong></a>
         <a href="#network"><span data-icon="network"></span><strong id="peerValue">—</strong> <span id="peerLabel">peers</span></a>
       </section>
       <section id="workspace" data-view-panel="overview graph">
         <div id="mapPanel" class="map-panel">
           <div class="map-head">
-            <div class="switch" aria-label="Map scope" role="group">
-              <button id="research" aria-pressed="true">Research</button>
-              <button id="proofs" aria-pressed="false" hidden>Lean</button>
-              <button id="areas" aria-pressed="false">All areas</button>
-            </div>
+            <h2>Knowledge graph</h2>
             <div class="map-options">
+              <div class="switch" aria-label="Map scope" role="group">
+                <button id="areas" data-icon="edges" title="All areas" aria-pressed="true">Atlas</button>
+                <button id="research" data-icon="file" aria-pressed="false">Research</button>
+                <button id="proofs" data-icon="shield" aria-pressed="false" hidden>Lean</button>
+              </div>
               <label class="filter"><span data-icon="filter"></span><select id="kindFilter" aria-label="Filter contribution type">
                 <option value="all">All types</option>
               </select><span data-icon="down"></span></label>
-              <button id="expand" aria-label="Expand graph" title="Expand graph" data-icon="expand"></button>
             </div>
           </div>
           <div class="map-wrap">
             <canvas id="map" tabindex="0" aria-label="Research map. Arrow keys select nodes, Enter opens details, plus and minus zoom."></canvas>
             <div id="mapEmpty" hidden></div>
             <div id="mapTip" role="status" hidden></div>
+          </div>
+          <div class="caption">
+            <div class="legend" id="legend"></div>
             <div class="zoom">
-              <button id="in" title="Zoom in" aria-label="Zoom in" data-icon="plus"></button>
               <button id="out" title="Zoom out" aria-label="Zoom out" data-icon="minus"></button>
               <button id="fitGraph" title="Fit graph" aria-label="Fit graph" data-icon="fit"></button>
+              <button id="in" title="Zoom in" aria-label="Zoom in" data-icon="plus"></button>
+              <button id="expand" aria-label="Expand graph" title="Expand graph" data-icon="expand"></button>
             </div>
           </div>
-          <div class="legend" id="legend"></div>
           <div class="timeline">
             <button id="play" data-icon="play">Replay</button>
             <div class="scrub">
@@ -103,15 +105,17 @@
             <button id="end" title="Return to latest block">Latest</button>
           </div>
         </div>
-        <aside class="recent panel">
-          <div class="panel-title"><h2 id="recentTitle">Latest research</h2><a href="#feed" class="more">View feed<span data-icon="right"></span></a></div>
-          <div id="recentList"></div>
+        <aside class="sidebar" aria-label="Research overview">
+          <section id="proofSummary"></section>
+          <section class="recent">
+            <div class="panel-title"><h2 id="recentTitle">Latest research</h2><a href="#feed" class="more">View feed<span data-icon="right"></span></a></div>
+            <div id="recentList"></div>
+          </section>
+          <section id="topics">
+            <div class="panel-title"><h2>Research by area</h2><a class="more" href="#explore">Explore<span data-icon="right"></span></a></div>
+            <div id="topicList"></div>
+          </section>
         </aside>
-        <section id="proofSummary" class="panel"></section>
-        <section class="panel" id="topics">
-          <div class="panel-title"><h2>Research by area</h2><a class="more" href="#explore">Explore<span data-icon="right"></span></a></div>
-          <div id="topicList"></div>
-        </section>
       </section>
 
       <section data-view-panel="feed" hidden>

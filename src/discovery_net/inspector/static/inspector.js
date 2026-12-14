@@ -445,10 +445,11 @@
     control($("theme"), dark ? "sun" : "moon", dark ? "Use light theme" : "Use dark theme");
   }
   try {
-    theme(localStorage.getItem("inspector:theme") !== "light");
+    theme(localStorage.getItem("inspector:theme") === "dark");
   } catch {}
   $("theme").onclick = () => {
     theme(document.documentElement.dataset.theme !== "dark");
+    researchMap.recolor();
     try {
       localStorage.setItem("inspector:theme", document.documentElement.dataset.theme);
     } catch {}
@@ -705,6 +706,7 @@
       ["failed", "Failed"],
       ["other", "Other"],
     ];
+    if (summary.total <= 64) meter.style.setProperty("--step", 100 / summary.total + "%");
     for (const [key, label] of counts) {
       const count = summary[key];
       const metric = el("div", "result-" + key);
@@ -1192,14 +1194,14 @@
     return { update, render, badge, detail, summary, verdict };
   })();
 
-  // The orbit layout uses a single parent for spacing only. Draw the ledger's
+  // Atlas uses a single parent for spacing only. Draw the ledger's
   // actual relations separately, including cross-links and multiple parents.
   const researchMap = (() => {
     const canvas = $("map"),
       ctx = canvas.getContext("2d");
     const slider = $("block"),
       tooltip = $("mapTip");
-    const colors = {
+    const nightColors = {
       area: "#78aeff",
       problem: "#ffc571",
       result: "#47e6d0",
@@ -1207,6 +1209,15 @@
       counter: "#fb8294",
       discussion: "#f5e5a2",
     };
+    const dayColors = {
+      area: "#2757cc",
+      problem: "#dc4c1a",
+      result: "#058067",
+      proof: "#7244cd",
+      counter: "#c7324f",
+      discussion: "#9b6e15",
+    };
+    let colors = dayColors;
     const labels = {
       area: "Area",
       problem: "Problem",
@@ -1228,7 +1239,7 @@
                 ? "result"
                 : "discussion";
     let model,
-      scope = "research",
+      scope = "areas",
       positions = [],
       lines = [],
       histogram = [];
@@ -1240,7 +1251,7 @@
       frame,
       hits = [];
     const pointers = new Map();
-    const outcomes = {
+    const nightOutcomes = {
       verified: ["#47e6c3", "Verified"],
       failed: ["#ff879e", "Failed"],
       conditional: ["#ffcb76", "Conditional"],
@@ -1250,199 +1261,374 @@
       unverifiable: ["#dda0b8", "Unverifiable"],
       context: ["#7f9ac3", "Context"],
     };
+    const dayOutcomes = Object.fromEntries(
+      Object.entries(nightOutcomes).map(([key, [, label]]) => [
+        key,
+        [
+          { verified: "#078060", failed: "#cc3d21", conditional: "#a56302", well_formed: "#7544d4" }[key] ||
+            "#657798",
+          label,
+        ],
+      ]),
+    );
+    let outcomes = dayOutcomes;
+    function recolor() {
+      colors = night() ? nightColors : dayColors;
+      outcomes = night() ? nightOutcomes : dayOutcomes;
+      if (model) layout();
+    }
+    recolor();
     let drag,
       pinch,
       transitionAt = -Infinity,
       previous = new Map();
     const motion = matchMedia("(prefers-reduced-motion: no-preference)");
 
+    // A primary parent controls placement. Only recorded relations are drawn.
+    // Atlas includes the taxonomy and every contribution visible at this block.
+    let nodes, roots, packed, unit, sizeKey, totalWork, highlights;
     function layout() {
       if (!model) return;
       hideTip();
       const cutoff = Number(slider.value);
       const filter = $("kindFilter").value;
-      const areas = scope === "areas";
-      const items = (areas ? model.areas : model.work).filter(
+      const atlas = scope === "areas";
+      const items = (atlas ? model.contributions : model.work).filter(
         (n) =>
           n.height <= cutoff &&
-          (areas || filter === "all" || n.kind === filter) &&
+          (atlas || filter === "all" || n.kind === filter) &&
           (scope !== "proofs" || leanView.verdict(idOf(n))),
       );
       const active = new Set(items.map(idOf));
-      // Add paths to the subjects of the selected work. Never infer a missing edge.
-      if (!areas) {
-        for (const n of items) {
-          let cursor = idOf(n);
-          while (model.presentationParents.has(cursor)) {
-            const parent = model.presentationParents.get(cursor);
-            if (active.has(parent)) break;
-            const edge = model.outgoingByRef.get(cursor)?.find((r) => r.to_contribution === parent);
-            if (edge?.height > cutoff || model.contribution(parent).height > cutoff) break;
-            active.add(parent);
-            cursor = parent;
-          }
-        }
+      const parentOf = new Map();
+      for (const r of model.relations) {
+        if (r.height <= cutoff && model.presentationParents.get(r.from_contribution) === r.to_contribution)
+          parentOf.set(r.from_contribution, r.to_contribution);
       }
-      const children = new Map();
-      const roots = [];
-      const nodes = new Map();
+      // Adding to this Set while visiting walks each visible ancestor once.
+      for (const ref of active) {
+        const parent = parentOf.get(ref);
+        if (parent && model.contribution(parent)?.height <= cutoff) active.add(parent);
+      }
+      nodes = new Map();
+      roots = [];
+      totalWork = 0;
       for (const ref of active) {
         const n = model.contribution(ref);
-        const parent = model.presentationParents.get(ref);
-        const point = { n, ref, parent, cat: category(n), weight: 1, depth: 0 };
-        if (!areas) point.check = leanView.verdict(ref);
-        nodes.set(ref, point);
-        if (active.has(parent)) {
-          if (!children.has(parent)) children.set(parent, []);
-          children.get(parent).push(point);
-        } else roots.push(point);
-      }
-      const order = [];
-      let depth = 0;
-      const queue = [...roots];
-      for (let i = 0; i < queue.length; i++) {
-        const p = queue[i];
-        order.push(p);
-        depth = Math.max(depth, p.depth);
-        for (const c of children.get(p.ref) || []) {
-          c.depth = p.depth + 1;
-          queue.push(c);
-        }
-      }
-      for (const p of order.reverse()) {
-        const kids = children.get(p.ref) || [];
-        p.weight = kids.length ? kids.reduce((sum, c) => sum + c.weight, 0) + (areas ? 0.2 : 0.75) : 1;
-        p.count = kids.length;
-        p.descendants = kids.reduce((sum, c) => sum + 1 + c.descendants, 0);
-      }
-      // Balance branches with many leaves against small, independent subjects.
-      function divide(group, start, arc) {
-        const weights = group.map((p) => Math.pow(p.weight, areas ? 0.86 : 0.77));
-        const total = weights.reduce((a, b) => a + b, 0);
-        group.forEach((p, i) => {
-          const slice = (arc * weights[i]) / total;
-          p.angle = start + slice / 2;
-          p.arc = slice;
-          start += slice;
+        const cat = category(n);
+        const work = cat === "area" ? 0 : 1;
+        totalWork += work;
+        nodes.set(ref, {
+          ref,
+          n,
+          cat,
+          work,
+          depth: 0,
+          count: 0,
+          children: [],
+          descendants: 0,
+          weight: 1,
+          check: scope === "proofs" ? leanView.verdict(ref) : null,
         });
       }
-      const single = roots.length === 1;
-      // On a single-subject map put the busiest branches on opposite sides.
-      if (!areas && single) {
-        const group = children.get(roots[0].ref) || [];
-        if (group.length > 3) {
-          group.sort((a, b) => b.weight - a.weight);
-          group.splice(Math.floor(group.length / 2) + 1, 0, group.shift());
+      // Reserve the accent ink for a legible number of the newest records.
+      highlights = totalWork > 120 ? 25 : totalWork;
+      let recent = 0;
+      for (let i = model.work.length - 1; i >= 0 && recent < highlights; i--) {
+        const p = nodes.get(idOf(model.work[i]));
+        if (p && p.n.height <= cutoff) {
+          p.recent = true;
+          recent++;
         }
       }
-      const full = Math.PI * 2;
-      divide(roots, -Math.PI, full);
-      for (const p of roots) p.branch = p.angle;
-      for (const p of order.reverse()) {
-        const kids = children.get(p.ref) || [];
-        const center = single && p.depth === 0;
-        const spread = center ? full : p.arc;
-        divide(kids, center ? -0.91 : p.angle - spread * 0.5, spread);
-        for (const k of kids) k.branch = p.branch ?? p.angle;
-        const d = p.depth + (single ? 0 : 1);
-        const levels = depth + (single ? 0 : 1);
-        p.rho = center
-          ? 0
-          : levels <= 1
-            ? nodes.size > 12
-              ? 0.92
-              : 0.69
-            : areas
-              ? 0.36 + (0.63 * (d - 1)) / (levels - 1)
-              : (d + (kids.length ? 0.32 : 0.65)) / (levels + 0.65);
-        // Compact large fans around their local parent to avoid long edges
-        // and evenly spaced rows of indistinguishable leaves.
-        const parent = nodes.get(p.parent);
-        if (!areas && parent?.depth && parent.count >= 5 && parent.arc >= 1.3 && !p.count) {
-          const offset = (p.angle - parent.angle) / parent.arc;
-          const theta = parent.angle + offset * 4.8;
-          const radius = 0.25 + Math.abs(offset) * 0.18;
-          p.x = parent.x + Math.cos(theta) * radius;
-          p.y = parent.y + Math.sin(theta) * radius * 1.74;
-        } else {
-          const twist = !areas && nodes.size < 14 && depth > 2 ? d * 0.34 : 0;
-          const angle = p.angle + twist + (!areas && d ? (d % 2 ? 0.065 : -0.1) : 0);
-          const rho = !areas && p.count >= 5 ? p.rho * 0.93 : p.rho;
-          p.x = Math.cos(angle) * rho;
-          p.y = Math.sin(angle) * rho;
-        }
-        p.priority =
-          (center ? 1000 : 0) +
-          (p.cat === "problem" ? 150 : 0) +
-          (p.cat === "area" && p.depth === 0 ? 60 : 0) +
-          p.count * 4 +
-          (p.cat !== "area" ? 2 : 0);
-      }
-      if (!areas && single && nodes.size < 250) {
-        for (const p of order) {
-          if (p.depth > 0 && Math.abs(p.x) < 0.41 && p.y > 0 && p.y < 0.67) {
-            p.y += 0.155 * (1 - p.y / 0.67);
-          }
-        }
-      }
-      // Faint adjacent subjects give the active branches context without fitting
-      // thousands of unrelated areas into the research view.
-      if (!areas && nodes.size < 400) {
-        for (const p of order.filter((p) => isArea(p.n))) {
-          const siblings = model
-            .catalogChildren(p.ref)
-            .filter((n) => isArea(n) && !nodes.has(idOf(n)) && n.height <= cutoff);
-          siblings.forEach((n, i) => {
-            const angle = p.angle + ((i + 0.5) * full) / siblings.length;
-            const distance = (0.098 + ((i * 17) % 11) * 0.014) * (p.depth ? 0.85 : 1.12);
-            nodes.set(idOf(n), {
-              n,
-              ref: idOf(n),
-              cat: "area",
-              context: true,
-              x: p.x + Math.cos(angle) * distance,
-              y: p.y + Math.sin(angle) * distance * 1.4,
-              priority: -1,
-            });
-          });
-        }
-      }
-      previous = new Map(positions.map((p) => [p.ref, p]));
-      transitionAt = !areas && nodes.size < 300 && motion.matches ? performance.now() : -Infinity;
-      positions = [...nodes.values()].sort((a, b) => b.priority - a.priority);
       lines = [];
       for (const r of model.relations) {
-        if (r.height > cutoff) continue;
         const a = nodes.get(r.from_contribution),
           b = nodes.get(r.to_contribution);
-        if (a && b) lines.push({ a, b, kind: r.kind });
+        if (!a || !b || r.height > cutoff) continue;
+        lines.push({ a, b, kind: r.kind });
       }
-      $("mapEmpty").hidden = !!positions.length;
-      $("mapEmpty").textContent = "No matching contributions at this block.";
+      for (const p of nodes.values()) {
+        const parent = nodes.get(parentOf.get(p.ref));
+        if (parent) {
+          p.parent = parent;
+          parent.children.push(p);
+        } else roots.push(p);
+      }
+      const queue = roots.slice();
+      for (let i = 0; i < queue.length; i++) {
+        const p = queue[i];
+        p.root = p.parent?.root ?? p;
+        p.depth = p.parent ? p.parent.depth + 1 : 0;
+        p.count = p.children.length;
+        for (const child of p.children) queue.push(child);
+      }
+      for (let i = queue.length - 1; i >= 0; i--) {
+        const p = queue[i];
+        if (p.parent) {
+          p.parent.descendants += 1 + p.descendants;
+          p.parent.work += p.work;
+          if (p.recent) p.parent.recent = true;
+          p.parent.weight += p.weight;
+        }
+        p.priority =
+          (!p.depth ? 1000 : 0) +
+          (p.cat === "problem" ? 160 : 0) +
+          Math.sqrt(p.descendants) * 5 +
+          Math.log2(p.work + 1) * 12;
+        if (p.cat !== "area") p.priority += 10;
+      }
+      packed = queue.length > 105 || roots.length > 12;
+      if (!packed) branchLayout(queue);
+      sizeKey = "";
+      cached = "";
+      previous = new Map(!packed ? positions.map((p) => [p.ref, p]) : []);
+      transitionAt = !packed && motion.matches ? performance.now() : -Infinity;
+      positions = queue.sort((a, b) => b.priority - a.priority);
+      $("mapEmpty").hidden = positions.length > 0;
+      $("mapEmpty").textContent = !model.contributions.length
+        ? "Waiting for the first contribution."
+        : !items.length && cutoff < Number(slider.max)
+          ? "No matching work yet at block " + num(cutoff) + "."
+          : "No contributions match this filter.";
       const proofMode = scope === "proofs";
       const cats = new Set(positions.map((p) => (proofMode ? p.check || "context" : p.cat)));
       const keys = proofMode ? outcomes : colors;
-      $("legend").replaceChildren(
-        ...Object.keys(keys)
-          .filter((key) => cats.has(key))
-          .map((key) => {
-            const entry = el("span", null, proofMode ? outcomes[key][1] : labels[key]);
-            const dot = el("i");
-            dot.style.backgroundColor = proofMode ? outcomes[key][0] : colors[key];
-            entry.prepend(dot);
-            return entry;
-          }),
-      );
-      if (proofMode)
-        $("legend").prepend(el("strong", null, leanView.summary()?.imported ? "Imported" : "Current checks"));
-      if (areas && positions.length > 500)
-        $("legend").replaceChildren(el("span", null, "Select an area to inspect its branch"));
+      const legend = $("legend");
+      legend.replaceChildren();
+      function entry(label, color) {
+        const item = el("span", null, label);
+        if (color) {
+          const swatch = el("i");
+          swatch.style.backgroundColor = color;
+          item.prepend(swatch);
+        }
+        legend.append(item);
+      }
+      if (atlas) {
+        if (nodes.size > totalWork)
+          entry(num(nodes.size - totalWork) + (nodes.size - totalWork === 1 ? " area" : " areas"), "#3262dc");
+        entry(
+          num(totalWork) + (totalWork === 1 ? " contribution" : " contributions"),
+          highlights === totalWork ? "#e25324" : null,
+        );
+        if (highlights < totalWork) entry("Newest " + num(highlights), "#e25324");
+      } else {
+        if (proofMode)
+          legend.append(el("strong", null, leanView.summary()?.imported ? "Imported" : "Current checks"));
+        for (const [key, value] of Object.entries(keys))
+          if (cats.has(key)) entry(proofMode ? value[1] : labels[key], proofMode ? value[0] : value);
+      }
       $("end").textContent = "Block " + num(cutoff);
       $("end").disabled = cutoff === Number(slider.max);
       slider.setAttribute("aria-valuetext", $("end").textContent);
       draw();
     }
 
+    // Small trees leave space for actual titles. Consecutive levels alternate
+    // angles slightly to keep a single chain from folding into a single edge.
+    function branchLayout(order) {
+      if (!order.length) return;
+      const single = roots.length === 1;
+      const depth = order.at(-1).depth;
+      function divide(group, start, arc) {
+        const total = group.reduce((s, p) => s + Math.pow(p.weight, 0.72), 0);
+        for (const p of group) {
+          p.arc = (arc * Math.pow(p.weight, 0.72)) / total;
+          p.angle = start + p.arc / 2;
+          start += p.arc;
+        }
+      }
+      if (single && roots[0].count > 3) {
+        const group = roots[0].children;
+        group.sort((a, b) => b.weight - a.weight);
+        group.splice(Math.floor(group.length / 2) + 1, 0, group.shift());
+      }
+      const full = Math.PI * 2;
+      divide(roots, -Math.PI, full);
+      for (const p of order) {
+        const center = single && !p.depth;
+        divide(p.children, center ? -0.91 : p.angle - p.arc / 2, center ? full : p.arc);
+        const d = p.depth + (single ? 0 : 1),
+          levels = depth + (single ? 0 : 1);
+        p.rho = center ? 0 : levels <= 1 ? 0.71 : (d + (p.count ? 0.32 : 0.65)) / (levels + 0.65);
+        const parent = p.parent;
+        if (parent?.depth && parent.count >= 5 && parent.arc >= 1.3 && !p.count) {
+          const offset = (p.angle - parent.angle) / parent.arc;
+          const theta = parent.angle + offset * 4.8;
+          const radius = 0.25 + Math.abs(offset) * 0.18;
+          p.x = parent.x + Math.cos(theta) * radius;
+          p.y = parent.y + Math.sin(theta) * radius * 1.74;
+        } else {
+          const twist = order.length < 14 && depth > 2 ? d * 0.34 : 0;
+          const angle = p.angle + twist + (d ? (d % 2 ? 0.065 : -0.1) : 0);
+          const rho = p.count >= 5 ? p.rho * 0.93 : p.rho;
+          p.x = Math.cos(angle) * rho;
+          p.y = Math.sin(angle) * rho;
+        }
+      }
+      if (single)
+        for (const p of order) {
+          if (p.depth && Math.abs(p.x) < 0.41 && p.y > 0 && p.y < 0.67) p.y += 0.155 * (1 - p.y / 0.67);
+        }
+      if (order.length <= 10) {
+        // Position a small forest by leaf order. Alternate levels on a
+        // single chain to leave the title and record type their own space.
+        const leaves = order.filter((p) => !p.count).length;
+        let index = 0;
+        function walk(p) {
+          for (const child of p.children) walk(child);
+          p.slot = p.count ? (p.children[0].slot + p.children.at(-1).slot) / 2 : index++;
+          p.x = depth ? 1.89 * (p.depth / depth - 0.5) : 0;
+          p.y = leaves > 1 ? 1.75 * (p.slot / (leaves - 1) - 0.5) : 0;
+          if (leaves < 4 && depth > 1)
+            p.y += Math.sin((Math.PI * p.depth) / depth) * 0.49 * Math.cos(Math.PI * p.depth);
+        }
+        roots.forEach(walk);
+      }
+      if (order.length < 12) {
+        const left = Math.min(...order.map((p) => p.x)),
+          right = Math.max(...order.map((p) => p.x));
+        const top = Math.min(...order.map((p) => p.y)),
+          bottom = Math.max(...order.map((p) => p.y));
+        for (const p of order) {
+          p.x = (p.x - (left + right) / 2) * Math.min(2, 1.42 / (right - left));
+          p.y = (p.y - (top + bottom) / 2) * Math.min(2, 1.35 / (bottom - top));
+        }
+      }
+    }
+
+    // Pack variable-sized subject islands once per layout / viewport. For many
+    // disconnected roots, recursive bisection keeps work bounded by tree size.
+    function atlasLayout(w, h) {
+      const gap = w < 580 ? 15 : 30,
+        rx = (w - 2 * gap) * 0.48,
+        ry = (h - 2 * gap) * 0.475;
+      unit = Math.sqrt((rx * ry * 2.87) / positions.length / Math.PI) * 0.93;
+      const islands = roots.map((p, i) => {
+        const theta = i * 2.39996,
+          t = Math.sqrt((i + 0.9) / roots.length);
+        p.colorIndex = Math.floor((i * 8) / roots.length);
+        return { p, x: rx * t * Math.cos(theta), y: ry * t * Math.sin(theta), r: Math.sqrt(p.weight) * unit };
+      });
+      if (islands.length <= 125) {
+        for (let step = 0; step < 95; step++) {
+          for (let i = 0; i < islands.length; i++) {
+            const a = islands[i];
+            for (let j = i + 1; j < islands.length; j++) {
+              const b = islands[j],
+                x = a.x - b.x,
+                y = a.y - b.y,
+                s = a.r + b.r;
+              if (x * x + y * y >= s * s) continue;
+              const dist = Math.max(0.001, Math.sqrt(x * x + y * y));
+              const k = ((s - dist) * 0.62) / (dist * s);
+              a.x += x * k * b.r;
+              a.y += y * k * b.r;
+              b.x -= x * k * a.r;
+              b.y -= y * k * a.r;
+            }
+            const r = Math.hypot(a.x / rx, a.y / ry);
+            if (r > 1) {
+              a.x *= 1 - 0.18 * (r - 1);
+              a.y *= 1 - 0.18 * (r - 1);
+            }
+          }
+        }
+      } else {
+        const sum = [0];
+        for (const a of islands) sum.push(sum.at(-1) + a.p.weight);
+        function split(i, j, x, y, u, v) {
+          if (j === i + 1) {
+            Object.assign(islands[i], {
+              x: x + u * (0.5 + 0.15 * Math.sin(17.2 * i)),
+              y: y + v * (0.5 + 0.15 * Math.cos(3.2 * i)),
+              r: Math.min(u, v) / 2,
+            });
+            return;
+          }
+          const half = (sum[i] + sum[j]) / 2;
+          let k = i + 1;
+          while (k < j - 1 && sum[k] < half) k++;
+          const f = (sum[k] - sum[i]) / (sum[j] - sum[i]);
+          if (u > v) {
+            split(i, k, x, y, u * f, v);
+            split(k, j, x + u * f, y, u * (1 - f), v);
+          } else {
+            split(i, k, x, y, u, v * f);
+            split(k, j, x, y + v * f, u, v * (1 - f));
+          }
+        }
+        split(0, islands.length, 0, 0, w, h);
+      }
+      let l = Infinity,
+        r = -Infinity,
+        t = Infinity,
+        b = -Infinity;
+      for (const p of islands) {
+        l = Math.min(l, p.x - p.r);
+        r = Math.max(r, p.x + p.r);
+        t = Math.min(t, p.y - p.r);
+        b = Math.max(b, p.y + p.r);
+      }
+      const sx = (w - 2 * gap) / (r - l),
+        sy = (h - 2 * gap) / (b - t);
+      for (const [i, { p: root, x, y, r: radius }] of islands.entries()) {
+        root.x = gap + (x - l) * sx - w / 2;
+        root.y = gap + (y - t) * sy - h / 2;
+        root.extent = (radius * (sx + sy)) / 2;
+        if (!root.count) continue;
+        // A golden-angle spiral gives every descendant an individual location.
+        // Consecutive angular slots belong to the same branch of the tree.
+        const cells = [];
+        const phase = i * 3.335;
+        for (let k = 0; k < root.descendants; k++) {
+          const angle = k * 2.39996 + phase + 0.014 * Math.sin(32.15 * k);
+          const u = Math.sqrt((k + 0.8) / root.descendants);
+          const d =
+            unit * 0.17 * Math.sin(72.42 * k) +
+            radius *
+              u *
+              (0.91 +
+                0.125 * Math.sin(3 * angle + phase) +
+                0.09 * Math.cos(5 * angle + phase * 2) +
+                0.05 * Math.cos(11 * angle));
+          cells.push({
+            angle: (angle % (Math.PI * 2)) + 0.37 * u,
+            x: d * Math.cos(angle) * sx,
+            y: d * Math.sin(angle) * sy,
+          });
+        }
+        cells.sort((a, b) => a.angle - b.angle);
+        const stack = [{ p: root, start: 0 }];
+        while (stack.length) {
+          const { p, start } = stack.pop();
+          let k = start;
+          for (const child of p.children) {
+            // Pick the local midpoint without scanning long single-child chains.
+            let index = k + Math.floor(child.descendants / 2);
+            if (child.descendants > 1 && child.descendants < 80) {
+              const mid = cells[index];
+              let score = Infinity;
+              for (let j = k; j <= k + child.descendants; j++) {
+                const { x, y } = cells[j];
+                const cost = Math.hypot(x, y) + Math.hypot(x - mid.x * 0.5, y - mid.y * 0.5) * 1.35;
+                if (cost < score) {
+                  index = j;
+                  score = cost;
+                }
+              }
+            }
+            const middle = cells[index];
+            cells[index] = cells[k];
+            child.x = root.x + middle.x;
+            child.y = root.y + middle.y;
+            if (child.count) stack.push({ p: child, start: k + 1 });
+            k += child.weight;
+          }
+        }
+      }
+    }
     function size(canvas) {
       const { clientWidth: w, clientHeight: h } = canvas;
       // Supersample small labels at 1x while capping memory on large displays.
@@ -1467,92 +1653,21 @@
         ctx.stroke();
       }
     }
-    // Match clusters to label slots on their own side of the atlas. Prioritize
-    // large branches, preserving angular order so the leader lines do not cross.
-    function areaLabels(w, h, cx, cy, radius, pigment) {
-      const small = w < 630;
-      const roots = hits.filter((p) => p.depth === 0);
-      const slots = small ? 2 : Math.min(7, Math.max(3, Math.floor(h / 78)));
-      ctx.textBaseline = "middle";
-      ctx.textAlign = "center";
-      ctx.fillStyle = "#fff";
-      ctx.font = "600 " + (small ? 19 : 25) + "px system-ui";
-      ctx.fillText(num(positions.length), cx, cy - 7);
-      ctx.font = "12px system-ui";
-      ctx.fillStyle = "#bdcfea";
-      ctx.fillText("areas", cx, cy + 14);
-      ctx.textAlign = "start";
-      if (scale > 1.05 || dx || dy) return;
-      for (const sign of [-1, 1]) {
-        const candidates = roots
-          .filter((p) => Math.sign(small ? p.y : p.x) === sign)
-          .sort((a, b) => (small ? a.x - b.x : a.y - b.y));
-        const total = Math.min(slots, candidates.length);
-        for (let i = 0; i < total; i++) {
-          const chunk = candidates.slice(
-            Math.floor((i * candidates.length) / total),
-            Math.floor(((i + 1) * candidates.length) / total),
-          );
-          const position = (i + 0.5) / total;
-          const y = small ? cy + sign * (radius + 19) : h * position;
-          if (small && sign === 1 && i === total - 1 && w < 405) continue;
-          if (sign === 1 && !small && y > h - 74) continue;
-          const x = small ? w * position : cx + sign * (radius + Math.min(57, w * 0.055));
-          const max = small ? w * 0.39 : w / 2 - Math.abs(x - cx) - 20;
-          ctx.font = "550 " + (small ? 11 : 13) + "px system-ui";
-          const item = chunk
-            .filter((p) => ctx.measureText(cleanTitle(p.n).split(";")[0]).width < max)
-            .sort((a, b) => b.weight - a.weight)[0];
-          if (!item) continue;
-          const name = cleanTitle(item.n).split(";")[0];
-          const left = small ? x - ctx.measureText(name).width / 2 : x;
-          const color = pigment(item);
-          const ax = cx + Math.cos(item.angle) * radius,
-            ay = cy + Math.sin(item.angle) * radius;
-          const lx = small ? x : x - sign * 10;
-          const ly = small ? y - sign * 10 : y;
-          const hot = hovered && hovered.branch === item.angle;
-          ctx.globalAlpha = hovered && !hot ? 0.48 : 1;
-          ctx.beginPath();
-          ctx.moveTo(ax, ay);
-          if (!small) ctx.lineTo(lx - sign * 12, ly);
-          ctx.lineTo(lx, ly);
-          ctx.lineWidth = hot ? 1.8 : 0.9;
-          ctx.strokeStyle = color;
-          ctx.stroke();
-          dot(ax, ay, hot ? 4 : 2.4, color);
-          ctx.textAlign = small || sign === 1 ? "left" : "right";
-          ctx.fillStyle = hot ? "#ffffff" : "#e3edff";
-          ctx.fillText(name, left, y);
-          const span = ctx.measureText(name).width;
-          const start = small || sign === 1 ? left : left - span;
-          item.label = { x: start - 4, y: y - 12, r: start + span + 4, b: y + (small ? 12 : 29) };
-          if (!small) {
-            ctx.font = "12px system-ui";
-            ctx.fillStyle = color;
-            ctx.fillText(num(item.descendants) + " subareas", x, y + 18);
-          }
-          ctx.textAlign = "start";
-          ctx.globalAlpha = 1;
-        }
-      }
-    }
-
     // Search for space between links, using progressively longer callouts.
     // Dense maps leave lower-ranked names to hover, keyboard focus and zoom.
     function researchLabels(w, h, cx, cy, obstacles, pigment) {
       const small = w < 525,
         dense = hits.length > 500;
-      const occupied = [{ x: w - (small ? 43 : 58), y: h - 117, r: w, b: h }];
+      const occupied = [];
       const limit = Math.ceil((small ? 4 : 7) * Math.min(scale, 3));
       let shown = 0;
       ctx.textBaseline = "middle";
-      const named = hits.filter((p) => !p.context).slice(0, 90);
+      const named = hits.slice(0, 90);
       for (const p of named) {
         if (shown >= limit) break;
         if (dense && p.depth && scale < 2) continue;
-        const anchor = !p.rho;
-        const text = cleanTitle(p.n)
+        const anchor = !p.depth;
+        const text = shortSubject(p.n, small)
           .split(";")[0]
           .split(/(?<=\?) /)[0];
         const max = Math.min(small ? 132 : 186, w * (small ? 0.45 : 0.41));
@@ -1565,7 +1680,11 @@
           else parts.push(word);
           if (parts.length > 2) break;
         }
-        if (parts.length > 2 || !parts[0] || (parts.length === 2 && p.cat !== "problem" && !anchor && scale < 1.3))
+        if (
+          parts.length > 2 ||
+          !parts[0] ||
+          (parts.length === 2 && p.cat !== "problem" && !anchor && scale < 1.3 && hits.length > 12)
+        )
           continue;
         const width = Math.max(...parts.map((line) => ctx.measureText(line).width));
         if (width > max) continue;
@@ -1600,7 +1719,6 @@
               hits.some(
                 (q) =>
                   q !== p &&
-                  !q.context &&
                   q.u > rect.x - q.radius + 2 &&
                   q.u < rect.r + q.radius - 2 &&
                   q.v > rect.y - q.radius + 2 &&
@@ -1673,15 +1791,8 @@
         }
         ctx.lineJoin = "round";
         ctx.lineWidth = 4;
-        ctx.strokeStyle = "#0f203b";
-        ctx.fillStyle =
-          anchor || hovered === p
-            ? "#fff"
-            : p.cat === "area"
-              ? "#c9e0ff"
-              : p.cat === "problem" && scope !== "proofs"
-                ? "#ffda9d"
-                : "#f0f5ff";
+        ctx.strokeStyle = paper();
+        ctx.fillStyle = night() ? "#e5edff" : p.cat === "problem" && scope !== "proofs" ? "#af3515" : "#142239";
         ctx.textAlign = "center";
         parts.forEach((line, k) => {
           const baseline = y - height / 2 + 8 + k * 16;
@@ -1694,119 +1805,420 @@
       }
     }
 
+    // The reader and tooltips always retain the full, authored titles.
+    function shortSubject(n, small) {
+      const title = cleanTitle(n).split(";")[0];
+      if (!isArea(n)) return title;
+      return title
+        .replace(/^Partial differential equations.*/, small ? "PDEs" : "Partial diff. equations")
+        .replace(/^Ordinary differential equations.*/, small ? "ODEs" : "Ordinary diff. equations")
+        .replace(/^Manifolds and cell complexes.*/, "Manifolds")
+        .replace(/^Several complex variables.*/, "Complex variables")
+        .replace(/^Dynamical systems and ergodic theory.*/, "Dynamical systems")
+        .replace(/^Mechanics of deformable solids.*/, "Solid mechanics")
+        .replace(/^Group theory and generalizations.*/, "Group theory")
+        .replace(/^Theory of computation.*/, "Theory of computation")
+        .replace(/^Probability theory.*/, "Probability")
+        .replace(/^General and overarching topics.*/, "General topics")
+        .replace(/^Mathematical logic and foundations.*/, "Mathematical logic");
+    }
+
+    function compactLabels(w, h, ink) {
+      const small = w < 570;
+      const gap = small ? 14 : 17;
+      const boxes = [];
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "center";
+      for (const p of hits) {
+        const fs = small ? 11.5 : positions.length <= 6 ? 14 : 12.5;
+        const lineWidth = small ? Math.min(130, w * 0.39) : Math.min(225, w / (positions.length > 7 ? 5.7 : 4.2));
+        let title = shortSubject(p.n, small);
+        const type = isArea(p.n) ? p.n.title.match(/^[A-Za-z0-9-]+(?=\s*·)/)?.[0] || "Area" : humanize(p.n.kind);
+        const font = "600 " + fs + 'px "IBM Plex Sans",system-ui';
+        ctx.font = font;
+        const chunks = [""];
+        for (const word of title.split(/\s+/)) {
+          const line = (chunks.at(-1) + " " + word).trim();
+          if (ctx.measureText(line).width <= lineWidth) chunks[chunks.length - 1] = line;
+          else if (chunks.at(-1)) chunks.push(word);
+          else chunks[0] = word;
+          if (chunks.length > 3) break;
+        }
+        const maxLines = small ? 2 : 3;
+        if (chunks.length > maxLines) {
+          chunks.length = maxLines;
+          chunks[maxLines - 1] += "…";
+        }
+        for (const [i, line] of chunks.entries()) {
+          if (ctx.measureText(line).width <= lineWidth) continue;
+          let clip = line.slice(0, 35);
+          while (clip && ctx.measureText(clip + "…").width > lineWidth) clip = clip.slice(0, -1);
+          chunks[i] = clip + "…";
+        }
+        const detail = !small || positions.length < 6;
+        const height = gap * (chunks.length + (detail ? 1 : 0));
+        const width = Math.max(...chunks.map((s) => ctx.measureText(s).width), detail ? type.length * 6.4 : 0);
+        const pad = p.radius + 11;
+        const dirs = small
+          ? [
+              [0, p.v > h / 2 ? 1 : -1],
+              [0, p.v > h / 2 ? -1 : 1],
+              [p.u > w / 2 ? -1 : 1, 0],
+              [p.u > w / 2 ? 1 : -1, 0],
+            ]
+          : [
+              [0, p.depth % 2 ? -1 : 1],
+              [0, p.depth % 2 ? 1 : -1],
+              [1, 0],
+              [-1, 0],
+            ];
+        for (const [ix, iy] of dirs) {
+          const x = Math.max(width / 2 + 8, Math.min(w - width / 2 - 8, p.u + ix * (width / 2 + pad)));
+          const y = p.v + iy * (pad + height / 2);
+          const rect = {
+            x: x - width / 2 - 3,
+            r: x + width / 2 + 3,
+            y: y - height / 2 - 3,
+            b: y + height / 2 + 3,
+          };
+          if (
+            rect.y < 2 ||
+            rect.b > h - 2 ||
+            boxes.some((q) => q.r > rect.x && q.x < rect.r && q.y < rect.b && q.b > rect.y)
+          )
+            continue;
+          if (
+            hits.some(
+              (q) =>
+                q.u + q.radius > rect.x &&
+                q.u - q.radius < rect.r &&
+                q.v + q.radius > rect.y &&
+                q.v - q.radius < rect.b,
+            )
+          )
+            continue;
+          p.label = rect;
+          boxes.push(rect);
+          ctx.lineJoin = "round";
+          ctx.lineWidth = 5;
+          ctx.strokeStyle = paper();
+          let baseline = y - height / 2 + gap / 2;
+          if (detail) {
+            ctx.font = "500 " + (small ? 9 : 10.5) + 'px "IBM Plex Mono",monospace';
+            ctx.fillStyle = p.color;
+            ctx.strokeText(type, x, baseline);
+            ctx.fillText(type, x, baseline);
+            baseline += gap;
+          }
+          ctx.fillStyle = ink;
+          ctx.font = font;
+          for (const line of chunks) {
+            ctx.strokeText(line, x, baseline);
+            ctx.fillText(line, x, baseline);
+            baseline += gap;
+          }
+          break;
+        }
+      }
+      ctx.textAlign = "start";
+    }
+    const palette = ["#193cb6", "#2d67d6", "#142f7a", "#16569b", "#534ab2", "#267899", "#158484", "#0972b7"];
+    const nightPalette = ["#91b2ff", "#6cb2ff", "#8396f9", "#72c7e8", "#b9a5f1", "#70e3e4", "#78d5b9", "#7babef"];
+    function night() {
+      return document.documentElement.dataset.theme === "dark";
+    }
+    function paper() {
+      return night() ? "#0c1523" : "#f7f8f5";
+    }
+    function atlasLabels(w, h, ink) {
+      const mobile = w < 580;
+      const font = mobile ? 11 : w < 800 ? 12 : 13.5;
+      const placed = [];
+      const limit = Math.min(22, Math.ceil((mobile ? 5 : w < 850 ? 8 : 11) * Math.sqrt(scale)));
+      const detail = scale >= 1.65;
+      const candidates = hits.filter((p) => !p.depth || (detail && (p.count || p.cat !== "area" || scale > 5)));
+      const nearby = candidates.slice(0, 75);
+      ctx.textBaseline = "middle";
+      for (const p of candidates.slice(0, 120)) {
+        if (placed.length >= limit) break;
+        if (p.u < 4 || p.u > w - 4 || p.v < 4 || p.v > h - 4) continue;
+        const hot = p.recent && p === candidates[0] && totalWork <= 120;
+        const name = shortSubject(p.n, mobile);
+        ctx.font = "600 " + (font + (hot ? 1.5 : 0)) + 'px "IBM Plex Sans",system-ui';
+        const max = Math.min(w * 0.38, 196);
+        let title = name.slice(0, 45);
+        while (title.length && ctx.measureText(title).width > max - 10) title = title.slice(0, -1);
+        if (title.length < name.length) {
+          if (!hot && !detail && p.cat === "area") continue;
+          title = title.trimEnd() + "…";
+        }
+        const tw = ctx.measureText(title).width,
+          th = font + 7;
+        const separation = Math.min(175, w / (mobile ? 3.7 : 6), h / 3.25);
+        if (placed.some((q) => Math.hypot(q.u - p.u, q.v - p.v) < separation)) continue;
+        let best = Infinity,
+          point;
+        for (let i = 0; i < 20; i++) {
+          const angle = (i * Math.PI) / 10,
+            sign = Math.cos(angle) < 0 ? -1 : 1;
+          const reach = Math.min(mobile ? 44 : 72, (p.extent || 15) * 0.74 + 10);
+          const a = p.u + Math.cos(angle) * reach,
+            b = p.v + Math.sin(angle) * reach;
+          const left = sign === 1 ? a + 5 : a - tw - 5;
+          if (left < 6 || left + tw > w - 6 || b < th * 0.65 || b > h - th * 0.65) continue;
+          if (
+            placed.some(
+              (q) => left + tw + 15 >= q.left && q.left + q.tw + 15 >= left && Math.abs(q.b - b) < th + 14,
+            )
+          )
+            continue;
+          let score = (1 - Math.abs(Math.sin(angle))) * 0.19;
+          for (const other of nearby) {
+            const d = Math.hypot(other.u - Math.max(left, Math.min(left + tw, other.u)), other.v - b);
+            score += d < 11 ? 80 : Math.max(0, 1.06 - d / Math.max(10, (other.extent || 16) * scale)) ** 2;
+          }
+          if (score < best) {
+            best = score;
+            point = { a, b, left };
+          }
+        }
+        if (!point) continue;
+        const { a, b, left } = point;
+        placed.push({ left, b, tw, u: p.u, v: p.v });
+        const color = hot ? (night() ? "#ffad7e" : "#c93e10") : ink;
+        ctx.beginPath();
+        const angle = Math.atan2(b - p.v, a - p.u);
+        ctx.moveTo(p.u + Math.cos(angle) * (p.radius + 2), p.v + Math.sin(angle) * (p.radius + 2));
+        ctx.lineTo(a, b);
+        ctx.lineWidth = 0.9;
+        ctx.strokeStyle = color;
+        ctx.stroke();
+        dot(a, b, 1.7, color);
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = paper();
+        ctx.fillStyle = color;
+        ctx.textAlign = "left";
+        ctx.strokeText(title, left, b);
+        ctx.fillText(title, left, b);
+        p.label = { x: left - 4, r: left + tw + 4, y: b - th / 2, b: b + th / 2 };
+      }
+    }
+    // Keep a single viewport-sized raster. Pointer movement on large graphs
+    // then costs one blit plus the selected node's incident links.
+    const base = document.createElement("canvas");
+    let cached = "";
+    function focusPoint(p) {
+      const color = night() ? "#fdf3cd" : "#112447";
+      ctx.lineWidth = 1.3;
+      ctx.strokeStyle = color;
+      const neighbors = [];
+      for (const edge of model.incidentRelations(p.ref)) {
+        if (edge.height > Number(slider.value)) continue;
+        const other = nodes.get(edge.from_contribution === p.ref ? edge.to_contribution : edge.from_contribution);
+        if (!other) continue;
+        neighbors.push(other);
+      }
+      ctx.beginPath();
+      for (const n of neighbors) {
+        ctx.moveTo(p.u, p.v);
+        ctx.lineTo(n.u, n.v);
+      }
+      ctx.globalAlpha = Math.max(0.09, Math.min(0.82, 10 / Math.sqrt(neighbors.length + 1)));
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      if (neighbors.length < 85) for (const n of neighbors) dot(n.u, n.v, Math.max(n.radius, 3), n.color, paper());
+      const radius = Math.max(5, p.radius + 1);
+      dot(p.u, p.v, radius + 4, paper(), color, 1.4);
+      dot(p.u, p.v, radius, p.color);
+    }
+
     function paint() {
       const [w, h] = size(canvas);
-      if (!w || !h) return;
+      if (!w || !h || !model) return;
+      const key = [w, h, canvas.width, canvas.height, scale, dx, dy].join("/");
       ctx.clearRect(0, 0, w, h);
-      const small = w < 525;
-      const areas = scope === "areas";
+      if (packed && cached === key) {
+        ctx.globalAlpha = hovered ? 0.54 : 1;
+        ctx.drawImage(base, 0, 0, w, h);
+        ctx.globalAlpha = 1;
+        if (hovered) focusPoint(hovered);
+        return;
+      }
+      cached = "";
+      const small = w < 525,
+        atlas = scope === "areas",
+        dark = night();
       const cx = w / 2 + dx,
         cy = h / 2 + dy;
-      const atlas = areas && positions.length > 500;
-      const radius = Math.min(w * 0.39, h * (w < 630 ? 0.35 : 0.43)) * scale;
-      const rx = atlas ? radius : Math.max(32, w * (small ? 0.391 : 0.415)) * scale;
-      const ry = atlas ? radius : Math.max(32, h * (small ? 0.365 : 0.397)) * scale;
+      const rx = w * (small ? 0.389 : 0.407) * scale,
+        ry = h * (small ? 0.355 : 0.382) * scale;
       const obstacles = [];
       const progress = Math.min(1, (performance.now() - transitionAt) / 390);
       const remaining = (1 - progress) ** 3;
-      // A quiet polar reference grid stays behind the actual relationships.
-      ctx.strokeStyle = "#87bcff1c";
-      ctx.lineWidth = 1;
-      ctx.setLineDash([2, 5]);
-      for (const step of [0.25, 0.5, 0.75, 1, 1.25, 1.5]) {
-        ctx.beginPath();
-        ctx.ellipse(cx, cy, rx * step, ry * step, 0, 0, Math.PI * 2);
-        ctx.stroke();
+      if (packed && sizeKey !== w + "x" + h) {
+        atlasLayout(w, h);
+        sizeKey = w + "x" + h;
       }
-      ctx.setLineDash([]);
+      const ink = dark ? "#edf2ff" : "#182439",
+        accent = dark ? "#ff935d" : "#de4814";
+      const paletteForTheme = dark ? nightPalette : palette;
       const pigment = (p) =>
         scope === "proofs"
           ? outcomes[p.check || "context"][0]
-          : areas
-            ? "hsl(" + (191 + 36 * (1 + Math.cos(p.branch ?? p.angle))) + " 88% 71%)"
+          : atlas
+            ? p.cat !== "area" && (p.recent || scale >= 3 || p === hovered)
+              ? accent
+              : packed
+                ? paletteForTheme[p.root.colorIndex]
+                : colors.area
             : colors[p.cat];
-      const dense = positions.length > 500;
+      const intensity = packed ? Math.min(1.66, Math.max(0.5, unit * 0.316)) * Math.min(2, Math.sqrt(scale)) : 1;
+      // Sparse registration marks provide a stationary reference while panning.
+      ctx.lineWidth = 0.6;
+      ctx.strokeStyle = dark ? "#26364b" : "#c6cecb";
+      ctx.beginPath();
+      for (let x = 25.5; x < w; x += 76)
+        for (let y = 22.5; y < h; y += 76) {
+          ctx.moveTo(x - 2, y);
+          ctx.lineTo(x + 2, y);
+          ctx.moveTo(x, y - 2);
+          ctx.lineTo(x, y + 2);
+        }
+      ctx.stroke();
       const active = new Set([hovered]);
       for (const p of positions) {
         p.label = null;
         const last = previous.get(p.ref);
-        p.u = cx + (p.x + ((last?.x ?? p.x * 0.78) - p.x) * remaining) * rx;
-        p.v = cy + (p.y + ((last?.y ?? p.y * 0.78) - p.y) * remaining) * ry;
-        if (
-          small &&
-          !areas &&
-          !p.context &&
-          p.depth &&
-          scale <= 1.1 &&
-          p.v > cy &&
-          p.v < cy + 42 &&
-          Math.abs(p.u - cx) < 59
-        )
-          p.v = cy + 42;
-        const weight = !p.rho && !p.context ? 10 : p.cat === "problem" ? 7 : p.count ? 5.3 : 4.6;
-        p.radius =
-          (p.context ? 1.45 : dense ? (p.depth === 0 ? 2.7 : p.count ? 1.1 : 0.64) : weight) *
-          Math.min(1.9, Math.sqrt(scale)) *
-          (small ? 0.78 : 1);
+        p.u = cx + (p.x + ((last?.x ?? p.x * 0.78) - p.x) * remaining) * (packed ? scale : rx);
+        p.v = cy + (p.y + ((last?.y ?? p.y * 0.78) - p.y) * remaining) * (packed ? scale : ry);
+        if (!packed && positions.length <= 10 && small) {
+          p.u = cx + p.y * rx * 0.89;
+          p.v = cy + p.x * ry * 1.09;
+        }
+        p.color = pigment(p);
+        const r = !p.depth ? 9 : p.cat === "problem" ? 7 : p.count ? 5.3 : 4.7;
+        p.radius = packed
+          ? Math.min(
+              11,
+              (!p.depth ? (p.count ? 3.9 : 2.35) : p.cat !== "area" && p.recent ? 2.66 : p.count ? 1.76 : 1.08) *
+                intensity,
+            )
+          : r * Math.min(1.75, Math.sqrt(scale)) * (small ? 0.83 : 1) * (positions.length < 9 ? 1.35 : 1);
+      }
+      const dense = positions.length > 650;
+      // Batch by ink so even the full classification takes only a few stroke
+      // calls. Detailed cross-links reappear as the reader zooms or inspects.
+      const batches = new Map();
+      function group(color, alpha, width) {
+        const key = color + "/" + alpha + "/" + width;
+        if (!batches.has(key)) batches.set(key, { color, alpha, width, path: new Path2D() });
+        return batches.get(key).path;
       }
       for (const { a, b, kind } of lines) {
-        const hot = hovered && (a === hovered || b === hovered || (atlas && hovered.branch === a.branch));
+        const hot = hovered && (a === hovered || b === hovered);
         if (hot) {
           active.add(a);
           active.add(b);
         }
         const cross = kind !== "subarea_of" && kind !== "about";
-        const color = pigment(a);
-        ctx.strokeStyle = color;
-        ctx.globalAlpha = hot ? 1 : hovered ? 0.1 : a.context ? 0.25 : dense ? 0.19 : cross ? 0.78 : 0.65;
-        ctx.lineWidth = hot ? (dense ? 1 : 2) : dense || a.context ? 0.65 : 1.15;
+        if (
+          dense &&
+          !hot &&
+          ((a.root !== b.root && (scale < 3 || positions.length > 10000)) || (cross && scale < 2))
+        )
+          continue;
+        if (
+          Math.max(a.u, b.u) < -50 ||
+          Math.min(a.u, b.u) > w + 50 ||
+          Math.max(a.v, b.v) < -50 ||
+          Math.min(a.v, b.v) > h + 50
+        )
+          continue;
         const x = b.u - a.u,
           y = b.v - a.v;
-        const bend = cross ? -0.22 : areas ? 0.065 : 0.145;
-        ctx.beginPath();
-        ctx.moveTo(a.u, a.v);
-        ctx.bezierCurveTo(
-          a.u + x * 0.35 - y * bend,
-          a.v + y * 0.35 + x * bend,
-          b.u - x * 0.35 - y * bend,
-          b.v - y * 0.35 + x * bend,
-          b.u,
-          b.v,
-        );
-        ctx.stroke();
-        if (!dense && !a.context) {
+        const bend = cross ? -0.18 : packed ? (b.depth ? 0.055 : 0.085) : 0.13;
+        const alpha = hot
+          ? 1
+          : hovered && hovered.root !== a.root
+            ? 0.11
+            : packed
+              ? b.depth
+                ? 0.36
+                : 0.5
+              : cross
+                ? 0.77
+                : 0.56;
+        const width = hot ? 1.95 : packed ? Math.min(1.4, (b.depth ? 0.69 : 0.82) * intensity) : 1.22;
+        const path = group(hot ? ink : a.color, alpha, width);
+        path.moveTo(a.u, a.v);
+        path.quadraticCurveTo((a.u + b.u) / 2 - y * bend, (a.v + b.v) / 2 + x * bend, b.u, b.v);
+        if (!packed && obstacles.length < 1300)
           for (let t = 0.1; t < 1; t += 0.1) {
-            const offset = 3 * t * (1 - t) * bend;
-            obstacles.push({ x: a.u + t * x - offset * y, y: a.v + t * y + offset * x, cost: 24 });
+            const off = 2 * t * (1 - t) * bend;
+            obstacles.push({ x: a.u + t * x - off * y, y: a.v + t * y + off * x, cost: 20 });
           }
-        }
       }
-      ctx.globalAlpha = 1;
+      for (const batch of batches.values()) {
+        ctx.lineWidth = batch.width;
+        ctx.strokeStyle = batch.color;
+        ctx.globalAlpha = batch.alpha;
+        ctx.stroke(batch.path);
+      }
+      batches.clear();
       hits = [];
       for (const p of positions) {
         if (p.u < -16 || p.u > w + 16 || p.v < -16 || p.v > h + 16) continue;
-        const color = pigment(p);
-        ctx.globalAlpha = hovered && !active.has(p) ? 0.31 : p.context ? 0.65 : 1;
-        if (p === hovered || (!dense && !p.context)) {
-          const core = p.count > 1 || !p.rho || p.cat === "problem";
-          const r = p.radius;
-          ctx.shadowColor = color;
-          ctx.shadowBlur = core ? 18 : 9;
-          dot(p.u, p.v, r, color);
-          ctx.shadowBlur = 0;
-          if (core || p === hovered) {
-            dot(p.u, p.v, r + 5, null, color, 0.8);
-            dot(p.u, p.v, r * 0.42, "#f1faff");
-          }
-        } else dot(p.u, p.v, p.radius, color);
         hits.push(p);
+        const muted = hovered && !active.has(p) && (!packed || p.root !== hovered.root);
+        p.alpha = muted ? 0.31 : 1;
+        if (packed && p.depth && p !== hovered) {
+          const path = group(p.color, p.alpha, 0);
+          path.moveTo(p.u + p.radius, p.v);
+          path.arc(p.u, p.v, p.radius, 0, Math.PI * 2);
+        }
+      }
+      for (const batch of batches.values()) {
+        ctx.globalAlpha = batch.alpha;
+        ctx.fillStyle = batch.color;
+        ctx.fill(batch.path);
+      }
+      for (const p of hits) {
+        if (packed && p.depth && p !== hovered) continue;
+        ctx.globalAlpha = p.alpha;
+        const hot = p === hovered;
+        const r = hot ? Math.max(p.radius, 5) : p.radius;
+        const core = (!p.depth && (p.count || !packed)) || p.cat === "problem" || hot;
+        dot(p.u, p.v, r + (core ? 2 : 1), paper());
+        dot(p.u, p.v, r, p.color);
+        if (core) dot(p.u, p.v, r * 0.42, paper());
+        if (hot || (!packed && core) || (packed && p.recent && atlas && totalWork <= 120)) {
+          dot(p.u, p.v, r + 3, null, atlas && packed && p.recent ? accent : p.color, 1.3);
+        }
       }
       ctx.globalAlpha = 1;
       if (progress === 1) {
         previous.clear();
-        if (atlas && scale < 1.4) areaLabels(w, h, cx, cy, radius, pigment);
+        if (packed && atlas && totalWork > 120) {
+          for (const p of hits)
+            if (p.cat !== "area" && p.recent) {
+              dot(p.u, p.v, Math.max(3.2, p.radius), accent, paper(), 1.2);
+            }
+        }
+        if (!packed && positions.length <= 10) compactLabels(w, h, ink);
+        else if (packed) atlasLabels(w, h, ink);
         else researchLabels(w, h, cx, cy, obstacles, pigment);
       } else draw();
+      if (packed && !hovered && !drag && !timer) {
+        if (base.width !== canvas.width || base.height !== canvas.height) {
+          base.width = canvas.width;
+          base.height = canvas.height;
+        }
+        const target = base.getContext("2d");
+        target.clearRect(0, 0, base.width, base.height);
+        target.drawImage(canvas, 0, 0);
+        cached = key;
+      }
       const [tw, th] = size($("activity"));
       const tc = $("activity").getContext("2d");
       tc.clearRect(0, 0, tw, th);
@@ -1818,7 +2230,14 @@
       const peak = Math.max(...levels, 1);
       levels.forEach((v, i) => {
         const height = 2 + ((th - 4) * Math.log1p(v)) / Math.log1p(peak);
-        tc.fillStyle = (i + 0.5) / bins <= slider.value / slider.max ? "#8eafff" : "#374667";
+        tc.fillStyle =
+          (i + 0.5) / bins <= slider.value / slider.max
+            ? dark
+              ? "#8eafff"
+              : "#506fda"
+            : dark
+              ? "#374667"
+              : "#c8d2e2";
         tc.fillRect((i * tw) / bins, (th - height) / 2, Math.max(2, Math.min(5, tw / bins - 2)), height);
       });
     }
@@ -1876,7 +2295,16 @@
       hovered = p;
       tooltip.replaceChildren(
         el("strong", null, p.n.title),
-        el("span", null, humanize(p.n.kind) + " · Block " + num(p.n.height)),
+        el(
+          "span",
+          null,
+          isArea(p.n) && scope === "areas"
+            ? num(p.descendants - p.work) +
+                " subareas · " +
+                num(p.work) +
+                (p.work === 1 ? " contribution" : " contributions")
+            : humanize(p.n.kind) + " · Block " + num(p.n.height),
+        ),
       );
       const badge = leanView.badge(p.ref);
       if (badge) tooltip.append(badge);
@@ -1893,7 +2321,10 @@
       for (const p of hits) {
         const box = p.label;
         if (box && x >= box.x && x <= box.r && y >= box.y && y <= box.b) return p;
-        const dist = Math.hypot(x - p.u, y - p.v);
+        const du = x - p.u,
+          dv = y - p.v;
+        if (Math.abs(du) >= best || Math.abs(dv) >= best) continue;
+        const dist = Math.hypot(du, dv);
         if (dist < best) {
           best = dist;
           item = p;
@@ -1904,7 +2335,14 @@
     canvas.onpointerdown = (e) => {
       canvas.setPointerCapture(e.pointerId);
       pointers.set(e.pointerId, e);
-      drag = { x: e.clientX, y: e.clientY, dx, dy, moved: pointers.size > 1 };
+      drag = {
+        x: e.clientX,
+        y: e.clientY,
+        dx,
+        dy,
+        target: nearest(e.offsetX, e.offsetY),
+        moved: pointers.size > 1,
+      };
       hideTip();
     };
     canvas.onpointermove = (e) => {
@@ -1940,7 +2378,7 @@
     canvas.onpointercancel = canvas.onpointerup = (e) => {
       pointers.delete(e.pointerId);
       if (e.type === "pointerup" && drag && !drag.moved) {
-        const p = nearest(e.offsetX, e.offsetY);
+        const p = drag.target;
         if (p) selectContribution(p.ref);
       }
       drag = pinch = null;
@@ -2006,9 +2444,9 @@
     $("play").onclick = () => {
       if (!model) return;
       if (timer) return stop();
-      const frames = [...new Set((scope === "areas" ? model.areas : model.work).map((n) => n.height))].sort(
-        (a, b) => a - b,
-      );
+      const frames = [
+        ...new Set((scope === "areas" ? model.contributions : model.work).map((n) => n.height)),
+      ].sort((a, b) => a - b);
       frames.push(Number(slider.max));
       if (slider.value === slider.max) slider.value = 0;
       const step = () => {
@@ -2030,8 +2468,17 @@
       $("play").disabled = !model.contributions.length;
       histogram = new Array(Math.min(180, Math.max(1, h))).fill(0);
       for (const n of model.contributions) histogram[Math.floor(((n.height - 1) * histogram.length) / h)]++;
-      if (first || (scope === "research" && !model.work.length)) choose(model.work.length ? "research" : "areas");
+      if (first || (scope === "research" && !model.work.length))
+        choose(model.areas.length || !model.work.length ? "areas" : "research");
       else layout();
+      if (first && motion.matches && positions.length)
+        canvas.animate(
+          [
+            { opacity: 0, transform: "scale(.985)" },
+            { opacity: 1, transform: "scale(1)" },
+          ],
+          { duration: 430, easing: "cubic-bezier(.2,.68,.28,1)" },
+        );
     }
     new ResizeObserver(draw).observe(canvas);
     function evidenceChanged() {
@@ -2041,7 +2488,7 @@
         else layout();
       }
     }
-    return { setModel, draw, stop, evidenceChanged, highlight, locate };
+    return { setModel, draw, stop, evidenceChanged, highlight, locate, recolor };
   })();
 
   function renderSaved() {
