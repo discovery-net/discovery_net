@@ -35,34 +35,16 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy src tests
+      - name: Prepare pinned Mathlib modules for verification tests
+        run: |
+          git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mathlib4.git "$RUNNER_TEMP/mathlib4"
+          cd "$RUNNER_TEMP/mathlib4"
+          test "$(git rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+          lake exe cache get Mathlib.Tactic.NormNum.Prime
       - run: pytest
         env:
           DISCOVERY_NET_COMETBFT_BINARY: ${{ runner.temp }}/cometbft
-
-  inspector:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: inspector-ui
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: inspector-ui/package-lock.json
-      - run: python -m pip install -e ..
-      - run: npm ci
-      - run: npm test
-      - run: npm run build
-      - name: Check that the Python package includes the current dashboard
-        run: test -z "$(git status --porcelain -- ../src/discovery_net/inspector/static/dashboard)"
-      - run: npx playwright install --with-deps chromium
-      - run: npm run test:browser
+          DISCOVERY_NET_TEST_MATHLIB: ${{ runner.temp }}/mathlib4
 
   docker:
     runs-on: ubuntu-latest

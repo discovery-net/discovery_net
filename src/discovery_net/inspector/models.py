@@ -16,8 +16,7 @@ from pydantic import (
     field_validator,
 )
 
-from discovery_net.knowledge_graph import ContributionKind, LeanRole, RelationKind, SourceFile
-from discovery_net.verification import VerificationStatus
+from discovery_net.knowledge_graph import ContributionKind, RelationKind
 
 type NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 type PositiveInt = Annotated[int, Field(strict=True, gt=0)]
@@ -108,33 +107,6 @@ class InspectorNode(_InspectorModel):
     peers: tuple[InspectorPeer, ...]
 
 
-class InspectorLeanItem(_InspectorModel):
-    """Signed verification contract with a separate local verdict, if available."""
-
-    artifact_ref: StrictStr
-    role: LeanRole
-    toolchain: StrictStr
-    entrypoint: StrictStr
-    declaration: StrictStr | None
-    target: StrictStr | None
-    dependencies: tuple[StrictStr, ...]
-    assumptions: tuple[StrictStr, ...]
-    status: VerificationStatus | None
-    axioms: tuple[StrictStr, ...]
-    discharged_assumptions: tuple[StrictStr, ...]
-    undischarged_assumptions: tuple[StrictStr, ...]
-    refuted_assumptions: tuple[StrictStr, ...]
-    reason: StrictStr | None
-
-
-class InspectorLeanSnapshot(_InspectorModel):
-    """Lean artifacts at a specific indexed height. Null verdicts mean pending or disabled."""
-
-    indexed_height: NonNegativeInt
-    enabled: StrictBool
-    items: tuple[InspectorLeanItem, ...]
-
-
 class InspectorContribution(_InspectorModel):
     """A committed contribution projected for graph inspection."""
 
@@ -142,7 +114,6 @@ class InspectorContribution(_InspectorModel):
     kind: ContributionKind
     title: StrictStr
     body: StrictStr
-    files: tuple[SourceFile, ...] = Field(default=(), exclude_if=lambda value: not value)
     created_at: AwareDatetime
     signer_public_key: StrictStr
     signature: StrictStr

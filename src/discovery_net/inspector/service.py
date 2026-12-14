@@ -9,14 +9,12 @@ from threading import RLock
 from typing import final
 
 from discovery_net.indexing import IndexedArtifact, KnowledgeGraphIndex
-from discovery_net.inspector.lean import LeanChecks
 from discovery_net.inspector.models import (
     InspectorContribution,
     InspectorContributionSummary,
     InspectorFeedPage,
     InspectorFeedTransaction,
     InspectorKnowledgeGraph,
-    InspectorLeanSnapshot,
     InspectorNode,
     InspectorNodeSnapshot,
     InspectorPeer,
@@ -45,7 +43,6 @@ class InspectorService:
         "_index",
         "_indexed_chain_id",
         "_indexed_height",
-        "_lean",
         "_ledger_reader",
         "_lock",
         "_node_source",
@@ -58,13 +55,10 @@ class InspectorService:
         node_source: NodeObservationSource,
         ledger_reader: ArtifactLedgerReader,
         redact_peer_ips: bool = True,
-        verify_lean: bool = False,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if not isinstance(redact_peer_ips, bool):
             raise TypeError("redact_peer_ips must be a boolean")
-        if not isinstance(verify_lean, bool):
-            raise TypeError("verify_lean must be a boolean")
         if not callable(clock):
             raise TypeError("clock must be callable")
 
@@ -76,18 +70,6 @@ class InspectorService:
         self._indexed_height: int | None = None
         self._indexed_chain_id: str | None = None
         self._lock = RLock()
-        self._lean = LeanChecks(enabled=verify_lean)
-
-    def close(self) -> None:
-        """Stop background verification when the inspector shuts down."""
-        self._lean.close()
-
-    def lean_snapshot(self) -> InspectorLeanSnapshot:
-        """Return signed contracts and any completed local checks without waiting for Lean."""
-        node = self._observe_node()
-        with self._lock:
-            self._synchronize(node.chain_id)
-            return self._lean.snapshot(self._index)
 
     def snapshot(self) -> InspectorSnapshot:
         """Return the latest internally consistent inspector snapshot."""
@@ -152,7 +134,7 @@ class InspectorService:
             indexed = self._index.get(artifact_ref)
             if indexed is None or not isinstance(indexed.artifact, Contribution):
                 return None
-            return _contribution_view(indexed, include_files=True)
+            return _contribution_view(indexed)
 
     def _observe_node(self) -> NodeObservation:
         node = self._node_source.observe()
@@ -347,9 +329,7 @@ def _relation_summary(indexed: IndexedArtifact) -> InspectorRelationSummary:
     )
 
 
-def _contribution_view(
-    indexed: IndexedArtifact, *, include_files: bool = False
-) -> InspectorContribution:
+def _contribution_view(indexed: IndexedArtifact) -> InspectorContribution:
     artifact = indexed.artifact
     if not isinstance(artifact, Contribution):
         raise TypeError("indexed artifact must be a Contribution")
@@ -358,7 +338,6 @@ def _contribution_view(
         kind=artifact.kind,
         title=artifact.title,
         body=artifact.body,
-        files=artifact.files if include_files else (),
         created_at=artifact.created_at,
         signer_public_key=indexed.envelope.signer_public_key.hex(),
         signature=indexed.envelope.signature.hex(),

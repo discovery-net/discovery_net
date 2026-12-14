@@ -38,8 +38,6 @@ https://{$INSPECTOR_ADDRESS} {
 	@read_only path \
  / \
  /index.html \
- /classic/ \
- /dashboard/assets/* \
  /inspector.css \
  /inspector.js \
  /vendor/cytoscape/cytoscape.min.js \
@@ -52,7 +50,6 @@ https://{$INSPECTOR_ADDRESS} {
  /api/snapshot \
  /api/node \
  /api/graph \
- /api/lean \
  /api/feed \
  /api/contributions/*
 
@@ -77,7 +74,7 @@ https://{$INSPECTOR_ADDRESS} {
 	}
 
 	header {
-		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; worker-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
 		Cross-Origin-Opener-Policy "same-origin"
 		Cross-Origin-Resource-Policy "same-origin"
 		Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"

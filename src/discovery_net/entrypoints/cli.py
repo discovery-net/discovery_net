@@ -220,6 +220,7 @@ def _verify(arguments: argparse.Namespace) -> int:
     index = _load_index(arguments.ledger_path)
     with LeanVerifier(
         lean_binary=arguments.lean_binary,
+        mathlib_root=arguments.mathlib_root,
         timeout_seconds=arguments.timeout_seconds,
         total_timeout_seconds=arguments.total_timeout_seconds,
     ) as verifier:
@@ -560,6 +561,11 @@ def _argument_parser() -> argparse.ArgumentParser:
         "--lean-binary",
         default="lean",
         help="path to the local Lean 4 executable (default: lean)",
+    )
+    verify.add_argument(
+        "--mathlib-root",
+        type=Path,
+        help="trusted local checkout of the pinned Mathlib release with compiled Lake cache",
     )
     verify.add_argument(
         "--timeout-seconds",

@@ -13,8 +13,6 @@ _LE_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
 _ALLOWED_PATHS = {
     "/",
     "/index.html",
-    "/classic/",
-    "/dashboard/assets/*",
     "/inspector.css",
     "/inspector.js",
     "/vendor/cytoscape/cytoscape.min.js",
@@ -27,7 +25,6 @@ _ALLOWED_PATHS = {
     "/api/snapshot",
     "/api/node",
     "/api/graph",
-    "/api/lean",
     "/api/feed",
     "/api/contributions/*",
 }

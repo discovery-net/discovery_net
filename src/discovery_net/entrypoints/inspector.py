@@ -12,7 +12,6 @@ from discovery_net.inspector import (
     InspectorService,
     SQLiteArtifactLedgerReader,
 )
-from discovery_net.inspector.lean_seed import lean_demo_service
 from discovery_net.inspector.seed import seeded_inspector_service
 from discovery_net.inspector.server import InspectorServer
 
@@ -52,16 +51,6 @@ def _argument_parser() -> argparse.ArgumentParser:
         help="use deterministic seed node and knowledge-graph data",
     )
     mode.add_argument(
-        "--demo-lean",
-        action="store_true",
-        help="show a signed sample ledger with Lean proofs and open assumptions",
-    )
-    parser.add_argument(
-        "--verify-lean",
-        action="store_true",
-        help="run local sandboxed Lean checks in the background (off by default)",
-    )
-    mode.add_argument(
         "--ledger-path",
         type=Path,
         help="path to the local SQLite artifact ledger",
@@ -86,16 +75,13 @@ def _argument_parser() -> argparse.ArgumentParser:
 
 
 def _inspector_service(arguments: argparse.Namespace) -> InspectorService:
-    if arguments.demo_lean:
-        return lean_demo_service(verify_lean=arguments.verify_lean)
     if arguments.demo:
-        return seeded_inspector_service(verify_lean=arguments.verify_lean)
+        return seeded_inspector_service()
     if not isinstance(arguments.ledger_path, Path):
         raise RuntimeError("validated live mode has no ledger path")
     return InspectorService(
         node_source=CometBFTObservationSource(url=arguments.cometbft_rpc_url),
         ledger_reader=SQLiteArtifactLedgerReader(path=arguments.ledger_path),
-        verify_lean=arguments.verify_lean,
     )
 
 

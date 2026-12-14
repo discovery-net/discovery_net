@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import socket
 import subprocess
@@ -17,12 +16,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from discovery_net.inspector import InspectorService, InspectorSnapshot
-from discovery_net.inspector.lean_seed import lean_demo_service
 from discovery_net.inspector.models import (
     InspectorContribution,
     InspectorFeedPage,
     InspectorKnowledgeGraph,
-    InspectorLeanSnapshot,
     InspectorNodeSnapshot,
     NodeObservation,
 )
@@ -117,56 +114,6 @@ def test_server_exposes_the_browser_and_snapshot_without_write_routes() -> None:
                 assert json.loads(error.read()) == {"error": "limit must be between 1 and 50"}
             else:
                 raise AssertionError("an invalid feed page size was accepted")
-        finally:
-            server.shutdown()
-            thread.join(timeout=2)
-
-
-def test_dashboard_serves_offline_assets_and_status_bound_to_the_signed_source() -> None:
-    with InspectorServer(
-        service=lean_demo_service(), listen_host="127.0.0.1", listen_port=0
-    ) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            base = f"http://127.0.0.1:{server.listen_port}"
-            index, headers = _get(base + "/")
-            assert b"/vendor/katex/katex.min.js" in index
-            assert b"https://" not in index
-            assert "worker-src 'self'" in headers["Content-Security-Policy"]
-            assets = re.findall(r'"(/dashboard/assets/[^"]+)"', index.decode())
-            assert {Path(path).suffix for path in assets} == {".js", ".css", ".svg"}
-            static = Path(__file__).parents[1] / "src/discovery_net/inspector/static/dashboard"
-            bundled = {"/dashboard/assets/" + p.name for p in (static / "assets").iterdir()}
-            assert set(assets) <= bundled
-            for path in bundled:
-                asset, meta = _get(base + path)
-                assert asset and meta["X-Content-Type-Options"] == "nosniff"
-            classic, _ = _get(base + "/classic/")
-            assert b"/inspector.js" in classic
-            data, headers = _get(base + "/api/lean")
-            checks = InspectorLeanSnapshot.model_validate_json(data)
-            assert headers["Cache-Control"] == "no-store"
-            assert not checks.enabled and len(checks.items) == 9
-            assert all(item.status is None for item in checks.items)
-            proof = next(item for item in checks.items if len(item.assumptions) == 2)
-            body, _ = _get(base + "/api/contributions/" + proof.artifact_ref)
-            record = InspectorContribution.model_validate_json(body)
-            assert record.artifact_ref == proof.artifact_ref
-            assert record.files[0].path == proof.entrypoint
-            assert "theorem evenSum" in record.files[0].content
-            for path in (
-                "/dashboard/assets/../index.html",
-                "/dashboard/assets/missing.js",
-                "/dashboard/assets/x/y.js",
-                "/dashboard/assets/%2e%2e/service.py",
-            ):
-                try:
-                    urlopen(base + path, timeout=2)
-                except HTTPError as error:
-                    assert error.code == HTTPStatus.NOT_FOUND
-                else:
-                    raise AssertionError(f"unexpected file served for {path}")
         finally:
             server.shutdown()
             thread.join(timeout=2)
