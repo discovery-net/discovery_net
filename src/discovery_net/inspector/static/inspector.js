@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const REFRESH_INTERVAL_MS = 2000;
+  const REFRESH_INTERVAL_MS = 5000;
   const RESPONSE_RELATIONS = new Set([
     "replies_to",
     "supports",
@@ -12,16 +12,14 @@
     "refines",
   ]);
   const PROBLEM_KINDS = new Set(["problem_statement", "conjecture", "question"]);
-  const WORK_KINDS = new Set([
-    "finding",
-    "lemma",
-    "proof_attempt",
-    "counterexample",
-    "formalization",
-  ]);
+  const WORK_KINDS = new Set(["finding", "theorem", "lemma", "proof_attempt", "counterexample", "formalization"]);
   const PRESENTATION_PRIORITY = new Map([
     ["subarea_of", 0],
     ["about", 1],
+    ["proves", 1],
+    ["refutes", 1],
+    ["depends_on", 3],
+    ["cites", 4],
     ...[...RESPONSE_RELATIONS].map((kind) => [kind, 2]),
   ]);
   const state = {
@@ -30,7 +28,6 @@
     exploreRef: null,
     feedNextBefore: null,
     feedTransactions: [],
-    graphFingerprint: null,
     live: true,
     networkFingerprint: null,
     networkGraph: null,
@@ -43,31 +40,15 @@
   };
 
   const elements = {
-    chainValue: document.getElementById("chainValue"),
-    consensusValue: document.getElementById("consensusValue"),
     errorMessage: document.getElementById("errorMessage"),
     exploreBreadcrumbs: document.getElementById("exploreBreadcrumbs"),
     exploreCatalog: document.getElementById("exploreCatalog"),
-    exploreDetail: document.getElementById("exploreDetail"),
-    feedDetail: document.getElementById("feedDetail"),
     feedList: document.getElementById("feedList"),
-    fitGraph: document.getElementById("fitGraph"),
-    graphDetail: document.getElementById("graphDetail"),
-    graphValue: document.getElementById("graphValue"),
-    heightValue: document.getElementById("heightValue"),
     kindFilter: document.getElementById("kindFilter"),
     knowledgeGraph: document.getElementById("knowledgeGraph"),
-    liveLabel: document.getElementById("liveLabel"),
-    liveState: document.getElementById("liveState"),
-    liveToggle: document.getElementById("liveToggle"),
     loadOlder: document.getElementById("loadOlder"),
-    mempoolValue: document.getElementById("mempoolValue"),
     networkDetail: document.getElementById("networkDetail"),
-    observedAt: document.getElementById("observedAt"),
     peerGraph: document.getElementById("peerGraph"),
-    peerValue: document.getElementById("peerValue"),
-    refreshButton: document.getElementById("refreshButton"),
-    syncValue: document.getElementById("syncValue"),
   };
 
   class InspectorAPI {
@@ -90,7 +71,7 @@
     }
 
     async get(path) {
-      const response = await fetch(path, { cache: "no-store" });
+      const response = await fetch(path, { cache: "no-store", signal: AbortSignal.timeout(25000) });
       if (!response.ok) throw new Error(`Inspector request failed with ${response.status}`);
       return response.json();
     }
@@ -109,6 +90,11 @@
     render(markdown) {
       const container = document.createElement("div");
       container.className = "markdown-body";
+      if (markdown.length > 100000) {
+        container.textContent = markdown;
+        container.classList.add("plain");
+        return container;
+      }
       const protectedMath = protectMath(markdown);
       const rendered = this.markdown.render(protectedMath.markdown);
       container.replaceChildren(
@@ -147,6 +133,8 @@
   class KnowledgeGraphViewModel {
     constructor(graph) {
       this.graph = graph;
+      this.work = graph.contributions.filter((n) => !isArea(n)).sort(compareConsensusAscending);
+      this.areas = graph.contributions.filter(isArea).sort(compareConsensusAscending);
       this.contributions = [...graph.contributions].sort(compareConsensusAscending);
       this.relations = [...graph.relations].sort(compareConsensusAscending);
       this.contributionsByRef = new Map(
@@ -184,9 +172,7 @@
     }
 
     rootAreas() {
-      const areas = this.contributions.filter(
-        (contribution) => contribution.kind === "mathematical_area",
-      );
+      const areas = this.contributions.filter((contribution) => contribution.kind === "mathematical_area");
       const roots = areas.filter((area) => {
         const parent = this.presentationParents.get(area.artifact_ref);
         return !parent || this.contribution(parent)?.kind !== "mathematical_area";
@@ -261,10 +247,7 @@
         };
       });
       const realEdges = this.relations
-        .filter(
-          (relation) =>
-            included.has(relation.from_contribution) && included.has(relation.to_contribution),
-        )
+        .filter((relation) => included.has(relation.from_contribution) && included.has(relation.to_contribution))
         .map((relation) => ({
           classes: `real-edge relation-${relation.kind}`,
           data: {
@@ -285,11 +268,12 @@
         const candidates = (this.outgoingByRef.get(contribution.artifact_ref) ?? [])
           .filter(
             (relation) =>
-              PRESENTATION_PRIORITY.has(relation.kind) &&
-              this.contributionsByRef.has(relation.to_contribution),
+              PRESENTATION_PRIORITY.has(relation.kind) && this.contributionsByRef.has(relation.to_contribution),
           )
           .sort(
             (left, right) =>
+              Number(isArea(this.contribution(left.to_contribution))) -
+                Number(isArea(this.contribution(right.to_contribution))) ||
               PRESENTATION_PRIORITY.get(left.kind) - PRESENTATION_PRIORITY.get(right.kind) ||
               left.to_contribution.localeCompare(right.to_contribution) ||
               left.artifact_ref.localeCompare(right.artifact_ref),
@@ -380,83 +364,1885 @@
     }
   }
 
+  const $ = (id) => document.getElementById(id);
+  const icons = {
+    search: "M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0M15.5 15.5l5.5 5.5",
+    save: "M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z",
+    moon: "M20.8 13.3A9 9 0 0 1 10.7 3.2a9 9 0 1 0 10.1 10.1Z",
+    sun: "M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+    down: "m6 9 6 6 6-6",
+    right: "M4 12h16m-6-6 6 6-6 6",
+    left: "M20 12H4m6-6-6 6 6 6",
+    pause: "M8 5v14M16 5v14",
+    play: "M6 4v16l13-8Z",
+    close: "m5 5 14 14M5 19 19 5",
+    refresh: "M20 4v6h-6M4 20v-6h6M4 9a8.5 8.5 0 0 1 16 1M4 14a8.5 8.5 0 0 0 16 1",
+    layers: "m12 3 10 5-10 5L2 8ZM2 12l10 5 10-5M2 16l10 5 10-5",
+    file: "M5 3h9l5 5v13H5ZM14 3v6h5M9 13h6m-6 4h4",
+    edges:
+      "M9 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM21 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM9 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM9 6l6 4m-6 8 6-4",
+    box: "m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5",
+    network: "m12 3 4 4-4 4-4-4ZM3 16h6v5H3Zm12 0h6v5h-6ZM6 16v-3h12v3m-6-5v2",
+    filter: "M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z",
+    expand: "M4 10V4h6M14 4h6v6M4 14v6h6m4 0h6v-6M4 4l6 6M20 4l-6 6M4 20l6-6m10 6-6-6",
+    collapse: "M10 4v6H4m10-6v6h6M4 14h6v6m4 0v-6h6",
+    plus: "M5 12h14M12 5v14",
+    minus: "M5 12h14",
+    fit: "M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
+    shield: "M12 2 3.5 6v5c0 5 3.5 9 8.5 11 5-2 8.5-6 8.5-11V6ZM8 12l3 3 5-6",
+    proof: "M19 7V4H5l8 8-8 8h14v-3",
+    cross: "M12 2 2 12l10 10 10-10ZM9.5 9.5l5 5m-5 0 5-5",
+    theorem: "m12 3 10 17H2ZM7 12h10",
+    conjecture: "M8 8a4 4 0 1 1 6 3.5c-1.5.8-2 1.4-2 3.5m0 4v.5",
+  };
+  function icon(name) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", icons[name]);
+    svg.append(path);
+    return svg;
+  }
+  function el(tag, cls, value) {
+    const item = document.createElement(tag);
+    if (cls) item.className = cls;
+    if (value !== undefined) item.textContent = value;
+    return item;
+  }
+  function control(button, name, title) {
+    button.replaceChildren(icon(name));
+    button.title = title;
+    button.setAttribute("aria-label", title);
+  }
+  document.querySelectorAll("[data-icon]").forEach((item) => item.prepend(icon(item.dataset.icon)));
+  const views = new Map(
+    Object.entries({
+      overview: "Network overview",
+      graph: "Knowledge graph",
+      feed: "Contribution feed",
+      explore: "Explore mathematics",
+      lean: "Lean verification",
+      network: "Peer network",
+      saved: "Saved contributions",
+    }),
+  );
+  const isArea = (n) => n.kind === "mathematical_area";
+  const idOf = (n) => n.artifact_ref;
+  const cleanTitle = (n) => (isArea(n) ? n.title.replace(/^[\dA-Za-z-]{2,6}\s*·\s*/, "") : n.title);
+  const num = (n) => n.toLocaleString("en-US");
+  const saved = new Set();
+  const trail = [];
   const api = new InspectorAPI();
   const markdownRenderer = new MarkdownRenderer();
   const knowledgeGraph = new RadialKnowledgeGraph(elements.knowledgeGraph, selectContribution);
 
-  document.querySelectorAll("[data-view]").forEach((button) => {
-    button.addEventListener("click", () => showView(button.dataset.view));
-  });
-  document.querySelectorAll("[data-view-link]").forEach((link) => {
-    link.addEventListener("click", (event) => {
-      event.preventDefault();
-      showView(link.dataset.viewLink);
-    });
-  });
-  elements.liveToggle.addEventListener("click", () => {
+  function savedKey() {
+    return "inspector:saved:" + state.nodeSnapshot?.node.chain_id;
+  }
+  function theme(dark) {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    control($("theme"), dark ? "sun" : "moon", dark ? "Use light theme" : "Use dark theme");
+  }
+  try {
+    theme(localStorage.getItem("inspector:theme") !== "light");
+  } catch {}
+  $("theme").onclick = () => {
+    theme(document.documentElement.dataset.theme !== "dark");
+    try {
+      localStorage.setItem("inspector:theme", document.documentElement.dataset.theme);
+    } catch {}
+  };
+  $("liveToggle").onclick = () => {
     state.live = !state.live;
-    state.nextRefresh = Date.now() + REFRESH_INTERVAL_MS;
-    elements.liveToggle.textContent = state.live ? "Pause" : "Resume";
-    elements.liveToggle.setAttribute("aria-pressed", String(!state.live));
+    $("liveToggle").setAttribute("aria-pressed", String(!state.live));
+    control($("liveToggle"), state.live ? "pause" : "play", state.live ? "Pause updates" : "Resume updates");
     renderLiveState();
+    if (state.live) refresh();
+  };
+  $("refreshButton").onclick = $("mobileRefresh").onclick = refresh;
+  $("loadOlder").onclick = loadOlderActivity;
+  function popover(open) {
+    $("sourceDetails").hidden = !open;
+    $("source").setAttribute("aria-expanded", String(open));
+  }
+  $("source").onclick = () => popover($("sourceDetails").hidden);
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest("#source")) popover(false);
   });
-  elements.refreshButton.addEventListener("click", refresh);
-  elements.loadOlder.addEventListener("click", loadOlderActivity);
-  elements.kindFilter.addEventListener("change", () => renderKnowledgeGraph(true));
-  elements.fitGraph.addEventListener("click", () => knowledgeGraph.fit());
+  function renderLiveState() {
+    $("liveState").classList.toggle("paused", !state.live);
+    $("liveLabel").textContent = !$("errorMessage").hidden
+      ? "Offline"
+      : !state.live
+        ? "Paused"
+        : !state.nodeSnapshot
+          ? "Connecting"
+          : state.nodeSnapshot.node.catching_up
+            ? "Syncing"
+            : "Live";
+  }
 
   async function refresh() {
     if (state.refreshing) return;
     state.refreshing = true;
-    elements.refreshButton.disabled = true;
+    $("refreshButton").disabled = $("mobileRefresh").disabled = true;
     try {
-      const nodeRequest = api.node().then((snapshot) => {
-        state.nodeSnapshot = snapshot;
-        renderSummary();
-        if (state.currentView === "network") renderPeerGraph();
-      });
-      if (!state.viewModel) {
-        const graphRequest = api.graph().then((graph) => applyGraphUpdate(graph));
-        const feedRequest = api.feed().then((page) => applyFeedPage(page, false));
-        await Promise.all([nodeRequest, graphRequest, feedRequest]);
-      } else {
-        await nodeRequest;
-        const previousHeight = state.viewModel.graph.indexed_height;
-        const graph = await api.graph(previousHeight);
-        const changed =
-          graph.indexed_height !== previousHeight ||
-          graph.contributions.length > 0 ||
-          graph.relations.length > 0;
-        if (changed) {
+      const snapshot = await api.node();
+      const last = state.nodeSnapshot?.node;
+      const reset =
+        !last ||
+        last.chain_id !== snapshot.node.chain_id ||
+        snapshot.node.application_height < (state.viewModel?.graph.indexed_height ?? 0);
+      if (reset) {
+        $("reader").close();
+        $("searchDialog").close();
+        state.viewModel = null;
+        state.exploreRef = state.selectedRef = null;
+        state.details.clear();
+        state.feedTransactions = [];
+        state.feedNextBefore = null;
+        saved.clear();
+        try {
+          for (const ref of JSON.parse(
+            localStorage.getItem("inspector:saved:" + snapshot.node.chain_id) || "[]",
+          )) {
+            if (typeof ref === "string") saved.add(ref);
+          }
+        } catch {}
+      }
+      state.nodeSnapshot = snapshot;
+      const height = state.viewModel?.graph.indexed_height;
+      if (height !== snapshot.node.application_height) {
+        const graph = height === undefined ? await api.graph() : await api.graph(height);
+        if (height === undefined || graph.contributions.length || graph.relations.length) {
+          const page = await api.feed();
           applyGraphUpdate(graph);
-          if (graph.contributions.length > 0 || graph.relations.length > 0) {
-            applyFeedPage(await api.feed(), false);
+          applyFeedPage(page, false);
+        } else {
+          state.viewModel.graph.indexed_height = graph.indexed_height;
+          researchMap.setModel(state.viewModel);
+        }
+      }
+      if (state.currentView === "network") renderPeerGraph();
+      renderSummary();
+      $("errorMessage").hidden = true;
+      leanView.update({
+        height: state.viewModel.graph.indexed_height,
+        chain: snapshot.node.chain_id,
+        nodes: state.viewModel.contributions,
+        onOpen: selectContribution,
+        onChange: updateEvidence,
+      });
+    } catch (error) {
+      $("errorMessage").textContent = "Couldn’t refresh the Inspector. Check the connection and try again.";
+      $("errorMessage").hidden = false;
+    } finally {
+      state.nextRefresh = Date.now() + REFRESH_INTERVAL_MS;
+      state.refreshing = false;
+      $("refreshButton").disabled = $("mobileRefresh").disabled = false;
+      renderLiveState();
+    }
+  }
+
+  function updateEvidence() {
+    if (state.currentView === "lean") leanView.render();
+    researchMap.evidenceChanged();
+    renderEvidence();
+    if ($("reader").open) renderInlineEvidence();
+  }
+
+  function renderSummary() {
+    const snapshot = state.nodeSnapshot;
+    if (!snapshot) return;
+    const { node } = snapshot;
+    const model = state.viewModel;
+    $("chainValue").textContent = $("sourceChain").textContent = node.chain_id;
+    $("syncValue").textContent = node.catching_up ? "Catching up" : "Synchronized";
+    $("heightValue").textContent = num(node.application_height);
+    $("consensusValue").textContent = "Round " + node.consensus_round + " · " + humanize(node.consensus_step);
+    $("peerValue").textContent = num(node.peers.length);
+    $("peerLabel").textContent = node.peers.length === 1 ? "peer" : "peers";
+    $("mempoolValue").textContent = num(node.mempool_transactions) + " transactions in local mempool";
+    $("observedAt").textContent = "Observed " + new Date(snapshot.observed_at).toLocaleString();
+    if (model) {
+      $("areaCount").textContent = num(model.areas.length);
+      $("researchCount").textContent = num(model.work.length);
+      $("relationCount").textContent = num(model.relations.length);
+    }
+  }
+
+  function showView() {
+    const route = location.hash.slice(1);
+    const view = views.has(route) ? route : "overview";
+    $("reader").close();
+    $("searchDialog").close();
+    state.currentView = view;
+    document.body.dataset.view = view;
+    document.title = views.get(view) + " · Discovery Net Inspector";
+    $("pageTitle").textContent = views.get(view);
+    $("metrics").hidden = view !== "overview";
+    document.querySelectorAll("[data-view-panel]").forEach((panel) => {
+      panel.hidden = !panel.dataset.viewPanel.split(" ").includes(view);
+    });
+    document.querySelectorAll("[data-view]").forEach((a) => {
+      if (a.dataset.view === view && a.tagName === "A") {
+        a.setAttribute("aria-current", "page");
+        if (a.offsetParent && a.closest(".tabs")) a.scrollIntoView({ inline: "nearest", block: "nearest" });
+      } else a.removeAttribute("aria-current");
+    });
+    if (view !== "graph" && view !== "overview") researchMap.stop();
+    control(
+      $("expand"),
+      view === "graph" ? "collapse" : "expand",
+      view === "graph" ? "Back to overview" : "Expand graph",
+    );
+    renderActiveKnowledgeView();
+    window.scrollTo(0, 0);
+  }
+  function renderActiveKnowledgeView() {
+    if (!state.viewModel) return;
+    switch (state.currentView) {
+      case "feed":
+        renderFeed();
+        break;
+      case "explore":
+        renderExplore();
+        break;
+      case "lean":
+        leanView.render();
+        break;
+      case "network":
+        renderPeerGraph();
+        state.networkGraph?.resize();
+        break;
+      case "saved":
+        renderSaved();
+        break;
+      default:
+        researchMap.draw();
+        renderOverview();
+    }
+  }
+
+  function row(n, onClick = selectContribution) {
+    const btn = el("button", "result " + kindClass(n.kind));
+    const glyph = el("span", "glyph");
+    const art = isArea(n)
+      ? "layers"
+      : PROBLEM_KINDS.has(n.kind)
+        ? "conjecture"
+        : n.kind === "counterexample"
+          ? "cross"
+          : n.kind === "proof_attempt"
+            ? "proof"
+            : n.kind === "theorem" || n.kind === "lemma"
+              ? "theorem"
+              : "file";
+    glyph.append(icon(art));
+    const text = el("span", "row-text");
+    const meta = el("span", "meta");
+    meta.append(el("span", "kind", humanize(n.kind)), el("span", "block", "Block " + num(n.height)));
+    text.append(meta, el("span", "row-title", n.title));
+    btn.append(glyph, text);
+    btn.onclick = () => onClick(idOf(n));
+    return btn;
+  }
+  function renderOverview() {
+    const model = state.viewModel;
+    if (!model) return;
+    const latest = (model.work.length ? model.work : model.areas).slice(-5).reverse();
+    $("recentTitle").textContent = model.work.length ? "Latest research" : "Latest areas";
+    $("recentList").replaceChildren(
+      ...latest.map((n) => {
+        const item = row(n);
+        item.onpointerenter = () => researchMap.highlight(idOf(n));
+        item.onpointerleave = () => researchMap.highlight(null);
+        return item;
+      }),
+    );
+    if (!latest.length) $("recentList").append(emptyState("No contributions yet."));
+    const subjects = new Map();
+    for (const n of model.work) {
+      const path = model.breadcrumb(idOf(n)).filter(isArea);
+      const area = path.at(-1);
+      if (area) subjects.set(area, (subjects.get(area) || 0) + 1);
+    }
+    const counts = [...subjects.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+    $("topicList").replaceChildren(
+      ...counts.map(([area, total]) => {
+        const button = linkButton("", () => {
+          state.exploreRef = idOf(area);
+          location.hash = "explore";
+        });
+        button.append(el("span", null, cleanTitle(area)), el("strong", null, num(total)));
+        return button;
+      }),
+    );
+    if (!counts.length) $("topicList").append(emptyState("No research linked to areas yet."));
+    renderEvidence();
+  }
+  function renderEvidence() {
+    const target = $("proofSummary");
+    const head = el("div", "panel-title");
+    const title = el("h2");
+    title.append(icon("shield"), "Lean verification");
+    const more = el("a", "more", "Open Lean");
+    more.href = "#lean";
+    more.append(icon("right"));
+    head.append(title, more);
+    target.replaceChildren(head);
+    const summary = leanView.summary();
+    if (!summary?.total) {
+      target.append(paragraph("Open Lean to inspect contributions and load a verifier report."));
+      return;
+    }
+    const totals = el("div", "totals"),
+      meter = el("div", "meter");
+    const counts = [
+      ["verified", "Verified"],
+      ["conditional", "Conditional"],
+      ["failed", "Failed"],
+      ["other", "Other"],
+    ];
+    for (const [key, label] of counts) {
+      const count = summary[key];
+      const metric = el("div", "result-" + key);
+      metric.append(el("strong", null, num(count)), el("span", null, label));
+      totals.append(metric);
+      if (count) {
+        const segment = el("i", "result-" + key);
+        segment.style.flex = String(count);
+        meter.append(segment);
+      }
+    }
+    target.append(
+      totals,
+      meter,
+      el(
+        "p",
+        "hint",
+        num(summary.total) +
+          (summary.imported ? " reports loaded in this browser" : " Lean artifacts · Local verifier results"),
+      ),
+    );
+  }
+
+  // Lean evidence is optional. Neither graph relations nor contribution text imply a verdict.
+  const leanView = (() => {
+    const statuses = new Map([
+      ["verified", "Verified"],
+      ["well_formed", "Well-formed"],
+      ["conditional", "Conditional"],
+      ["failed", "Failed"],
+      ["unverifiable", "Unverifiable"],
+    ]);
+    const roles = ["context", "statement", "proof", "refutation"];
+    const outcomes = [
+      ["discharged_assumptions", "Discharged"],
+      ["undischarged_assumptions", "Open"],
+      ["refuted_assumptions", "Refuted"],
+    ];
+    const candidates = new Set([
+      "formalization",
+      "theorem",
+      "lemma",
+      "proof_attempt",
+      "counterexample",
+      "axiom",
+      "conjecture",
+      "corollary",
+      "definition",
+    ]);
+    let graph,
+      byRef = new Map(),
+      live,
+      imported,
+      request,
+      missing = false;
+    let notice = "Looking for local results…",
+      issue = "",
+      signature,
+      ui,
+      limit = 50;
+    const source = () => imported || live;
+    const get = (ref) => source()?.records.get(ref);
+    const label = (value) => value[0].toUpperCase() + value.slice(1).replaceAll("_", " ");
+    const text = (value) => typeof value === "string" && !!value.trim();
+    const strings = (values) => Array.isArray(values) && values.every(text);
+
+    function el(tag, className, value) {
+      const node = document.createElement(tag);
+      if (className) node.className = "lv-" + className;
+      if (value != null) node.textContent = value;
+      return node;
+    }
+
+    function action(name, handler, style = "button") {
+      const button = el("button", style, name);
+      button.type = "button";
+      button.addEventListener("click", handler);
+      return button;
+    }
+
+    // Optional /api/lean snapshots carry signed contract fields. CLI output has no height.
+    function parse(data, fromFile) {
+      const snapshot = !fromFile || data?.items !== undefined;
+      if (
+        snapshot &&
+        (!Array.isArray(data?.items) ||
+          typeof data.enabled !== "boolean" ||
+          !Number.isSafeInteger(data.indexed_height))
+      )
+        throw new Error();
+      if (
+        (data?.indexed_height != null && data.indexed_height !== graph.height) ||
+        (data?.chain_id != null && data.chain_id !== graph.chain)
+      ) {
+        throw new RangeError("Lean data belongs to a different chain or height.");
+      }
+      const items = snapshot ? data.items : Array.isArray(data) ? data : [data];
+      if (!snapshot && !items.length) throw new Error();
+      const records = new Map();
+      for (const item of items) {
+        if (
+          !text(item?.artifact_ref) ||
+          records.has(item.artifact_ref) ||
+          !(roles.includes(item.role) || (!snapshot && item.role === null && item.status === "failed")) ||
+          !(statuses.has(item.status) || (snapshot && item.status === null)) ||
+          ![item.declaration, item.reason, item.target].every((v) => v === null || text(v)) ||
+          !strings(item.axioms) ||
+          !outcomes.every(([key]) => strings(item[key])) ||
+          (snapshot &&
+            (!text(item.toolchain) ||
+              !text(item.entrypoint) ||
+              !strings(item.dependencies) ||
+              !strings(item.assumptions))) ||
+          (!snapshot &&
+            (item.indexed_height != null ||
+              item.chain_id != null ||
+              item.dependencies != null ||
+              item.assumptions != null ||
+              item.toolchain != null ||
+              item.entrypoint != null)) ||
+          (item.role === "refutation" && !item.target) ||
+          (item.status === "verified" &&
+            (item.role === "context" || item.undischarged_assumptions.length || item.refuted_assumptions.length))
+        )
+          throw new Error();
+        if (!byRef.has(item.artifact_ref)) throw new RangeError("A Lean record is missing from this graph.");
+        records.set(item.artifact_ref, item);
+      }
+      return { records, enabled: !snapshot || data.enabled, snapshot };
+    }
+
+    async function refresh() {
+      const controller = new AbortController();
+      request = controller;
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      let result, message, key;
+      try {
+        const response = await fetch("/api/lean", { cache: "no-store", signal: controller.signal });
+        if (request !== controller) return;
+        if (response.status === 404) {
+          missing = true;
+          message = "This server does not publish Lean results.";
+        } else if (!response.ok) {
+          message = "Could not load Lean results. The next refresh will retry.";
+        } else {
+          const data = await response.json();
+          if (request !== controller) return;
+          result = parse(data, false);
+          key = JSON.stringify(data);
+          message = result.enabled ? "Local verifier" : "Local checks are off";
+        }
+      } catch (error) {
+        message =
+          error instanceof RangeError
+            ? error.message
+            : error instanceof TypeError || controller.signal.aborted
+              ? "Lean results are unavailable."
+              : "The server returned invalid Lean data.";
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (request !== controller) return;
+      request = null;
+      if (key === signature && message === notice) return;
+      [live, signature, notice] = [result, key, message];
+      if (!imported) graph.onChange();
+    }
+
+    function update(next) {
+      const changed =
+        !graph ||
+        graph.chain !== next.chain ||
+        graph.height > next.height ||
+        next.nodes.length !== byRef.size ||
+        (graph.nodes !== next.nodes &&
+          (graph.height !== next.height || next.nodes.some((node) => !byRef.has(node.artifact_ref))));
+      const reset = changed || graph.height !== next.height;
+      if (graph?.chain !== next.chain) missing = false;
+      if (reset) {
+        request?.abort();
+        request = live = signature = undefined;
+        // A heightless CLI report can survive empty blocks with an unchanged contribution index.
+        if (imported && (changed || imported.snapshot)) {
+          imported = undefined;
+          issue = "The graph changed. Import results again for this height.";
+        }
+        if (!missing) notice = "Looking for local results…";
+        if (changed) byRef = new Map(next.nodes.map((node) => [node.artifact_ref, node]));
+      }
+      graph = { ...next };
+      if (!missing && !request) void refresh();
+      if (reset && (changed || !(missing || imported) || issue)) graph.onChange();
+    }
+
+    async function loadFile() {
+      const file = ui.file.files[0];
+      if (!file) return;
+      const context = byRef;
+      ui.file.value = "";
+      ui.load.disabled = true;
+      try {
+        if (file.size > 5 * 1024 * 1024) throw new RangeError("Choose a JSON file up to 5 MB.");
+        const data = JSON.parse(await file.text());
+        if (context !== byRef) throw new RangeError("The graph changed. Please select the file again.");
+        imported = parse(data, true);
+        issue = "";
+        resetFilters();
+      } catch (error) {
+        issue =
+          error instanceof RangeError
+            ? error.message
+            : "Invalid Lean JSON. Use verifier output or a Lean snapshot.";
+        if (imported) issue += " The previous import is still shown.";
+      } finally {
+        ui.load.disabled = false;
+        graph.onChange();
+      }
+    }
+
+    function status(item) {
+      if (!source().enabled) return "unchecked";
+      return item.status || "pending";
+    }
+
+    function summary() {
+      const data = source();
+      if (!data) return null;
+      const totals = {
+        total: data.records.size,
+        verified: 0,
+        conditional: 0,
+        failed: 0,
+        other: 0,
+        imported: !!imported,
+      };
+      for (const item of data.records.values()) {
+        const state = status(item);
+        totals[["verified", "conditional", "failed"].includes(state) ? state : "other"]++;
+      }
+      return totals;
+    }
+
+    function badge(ref) {
+      const item = get(ref);
+      if (!item) return null;
+      const state = status(item);
+      let value = statuses.get(state) || (state === "pending" ? "Checking" : "Unchecked");
+      if (state === "verified" && item.role === "refutation") value = "Refutation verified";
+      if (state === "verified" && item.role === "statement") value = "Proved";
+      if (state === "well_formed" && item.role === "statement") value = "Unproved statement";
+      if (!item.role) value = "No Lean contract";
+      if (state === "failed" && item.refuted_assumptions.length) {
+        value = item.refuted_assumptions.includes(ref) ? "Refuted" : "Assumption refuted";
+      }
+      const tag = el("span", "badge", (imported ? "Imported · " : "Lean · ") + value);
+      tag.dataset.state = state;
+      return tag;
+    }
+
+    function link(ref) {
+      const node = byRef.get(ref);
+      if (!node) return el("code", "", ref + " (outside this graph)");
+      const button = action(node.title || ref, () => graph.onOpen(ref), "link");
+      button.title = ref;
+      return button;
+    }
+
+    function detail(ref) {
+      const item = get(ref);
+      if (!item) return null;
+      const section = el("section", "detail");
+      const heading = el("h3", "heading", "Lean 4" + (item.role ? " " + item.role : ""));
+      heading.append(badge(ref));
+      section.append(heading, el("p", "note", provenance()));
+      const fields = el("dl", "fields");
+      function entry(key, value) {
+        const description = el("dd");
+        description.append(value);
+        fields.append(el("dt", "", key), description);
+      }
+      if (item.declaration) entry("Declaration", el("code", "", item.declaration));
+      if (item.entrypoint) entry("Entrypoint", el("code", "", item.entrypoint));
+      if (item.toolchain) entry("Toolchain", el("code", "", item.toolchain));
+      if (item.target) entry("Target", link(item.target));
+      for (const id of item.dependencies || []) entry("Dependency", link(id));
+      const assumptions = new Map((item.assumptions || []).map((id) => [id, "Declared"]));
+      if (source().enabled && item.status) {
+        if (item.reason) entry("Reason", item.reason);
+        if (item.axioms.length) entry("Axioms", el("code", "", item.axioms.join(", ")));
+        for (const [key, outcome] of outcomes) {
+          for (const id of item[key]) if (id !== ref) assumptions.set(id, outcome);
+        }
+      }
+      section.append(fields);
+      if (assumptions.size) {
+        const list = el("ul", "assumptions");
+        for (const [id, result] of assumptions) {
+          const row = el("li");
+          row.append(link(id), el("span", "note", result));
+          list.append(row);
+        }
+        section.append(el("h4", "", "Assumptions"), list);
+      }
+      section.append(
+        el("p", "note", "Lean checks formal code. Its mathematical interpretation needs separate review."),
+      );
+      return section;
+    }
+
+    function provenance() {
+      if (!imported) return notice + (live ? " · Graph height " + graph.height : "");
+      return (
+        "Imported JSON · " +
+        (imported.snapshot ? "Height " + graph.height : "Height unknown") +
+        " · Inspector has not verified these results."
+      );
+    }
+
+    function resetFilters() {
+      ui.search.value = ui.filter.value = "";
+      limit = 50;
+    }
+
+    function mount(root) {
+      const head = el("div", "head");
+      const file = el("input");
+      file.type = "file";
+      file.accept = ".json,application/json";
+      file.hidden = true;
+      file.addEventListener("change", loadFile);
+      const load = action("Import JSON", () => file.click());
+      const clear = action("Clear import", () => {
+        imported = undefined;
+        issue = "";
+        resetFilters();
+        graph.onChange();
+        load.focus();
+      });
+      const heading = el("h2", "", "Verification records");
+      head.append(heading, file, load, clear);
+      const origin = el("p", "note");
+      origin.setAttribute("role", "status");
+      const error = el("p", "error");
+      error.setAttribute("role", "alert");
+      const help = el("details", "help");
+      help.append(
+        el("summary", "", "How to import results"),
+        el("p", "", "Run the verifier against your local ledger. Replace the path and contribution ID as needed."),
+        el("code", "command", "discovery-net verify --ledger-path ./ledger.sqlite ARTIFACT_REF > result.json"),
+        el(
+          "p",
+          "",
+          "Choose a result, a JSON array of results, or a matching /api/lean snapshot. Files stay in this tab. Each import replaces the previous one.",
+        ),
+      );
+      const controls = el("div", "controls");
+      const search = el("input");
+      search.type = "search";
+      search.placeholder = "Search titles, declarations or IDs";
+      search.setAttribute("aria-label", "Search Lean contributions");
+      const filter = el("select");
+      search.addEventListener("input", () => {
+        limit = 50;
+        renderRows();
+      });
+      filter.addEventListener("change", () => {
+        limit = 50;
+        renderRows();
+      });
+      controls.append(search, filter);
+      const count = el("p", "note");
+      count.setAttribute("role", "status");
+      const rows = el("ul", "rows");
+      const more = action("Show more", () => {
+        limit += 50;
+        renderRows();
+      });
+      ui = { heading, file, load, clear, origin, error, search, filter, count, rows, more, refs: [] };
+      root.replaceChildren(head, origin, error, help, controls, count, rows, more);
+    }
+
+    function row(ref) {
+      const node = byRef.get(ref),
+        item = get(ref);
+      const li = el("li", "row");
+      const main = el("div", "main");
+      main.append(link(ref), el("code", "", item?.declaration || item?.entrypoint || ref));
+      li.append(main, el("span", "role", label(item ? item.role || "unknown" : node.kind)));
+      if (item) li.append(badge(ref));
+      else {
+        const command = el("details", "local");
+        const id = /^b[a-z2-7]+$/.test(ref) ? ref : "ARTIFACT_REF";
+        command.append(
+          el("summary", "", "CLI command"),
+          el("code", "command", "discovery-net verify --ledger-path ./ledger.sqlite " + id + " > result.json"),
+        );
+        li.append(command);
+      }
+      return li;
+    }
+
+    function renderRows() {
+      const q = ui.search.value.trim().toLowerCase(),
+        filter = ui.filter.value;
+      const matches = ui.refs.filter((ref) => {
+        const node = byRef.get(ref),
+          item = get(ref);
+        return (
+          (!filter || filter === (item ? status(item) : node.kind)) &&
+          (!q ||
+            [node.title, ref, node.kind, item?.role, item?.declaration, item?.entrypoint, item?.target]
+              .join(" ")
+              .toLowerCase()
+              .includes(q))
+        );
+      });
+      ui.count.textContent =
+        matches.length && matches.length === ui.refs.length && ui.breakdown
+          ? ui.breakdown
+          : matches.length
+            ? matches.length + " of " + ui.refs.length + (source() ? " Lean records" : " candidate contributions")
+            : ui.refs.length
+              ? "No matches. Try a different search or filter."
+              : source()
+                ? "No Lean records at this height."
+                : "No candidate contributions at this height.";
+      ui.rows.replaceChildren(...matches.slice(0, limit).map(row));
+      ui.more.hidden = matches.length <= limit;
+    }
+
+    function render() {
+      const root = document.getElementById("leanView");
+      if (!ui || !root.contains(ui.rows)) mount(root);
+      if (!graph) {
+        ui.origin.textContent = "Waiting for graph data…";
+        ui.load.hidden = ui.clear.hidden = ui.more.hidden = true;
+        return;
+      }
+      const data = source();
+      ui.load.hidden = false;
+      ui.clear.hidden = !imported;
+      ui.origin.textContent =
+        provenance() + (data ? "" : " These candidates are selected by kind. Their Lean status is unknown.");
+      ui.error.textContent = issue;
+      ui.error.hidden = !issue;
+      if (ui.graph === byRef && ui.data === data) return;
+      ui.graph = byRef;
+      ui.data = data;
+      ui.heading.textContent = imported
+        ? "Imported results"
+        : data
+          ? "Verification records"
+          : "Check contributions locally";
+      ui.refs = data
+        ? [...data.records.keys()]
+        : [...byRef.values()]
+            .filter((n) => candidates.has(n.kind))
+            .sort((a, b) => b.height - a.height)
+            .map((n) => n.artifact_ref);
+      const counts = new Map();
+      for (const ref of ui.refs) {
+        const key = data ? status(get(ref)) : byRef.get(ref).kind;
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+      if (data && counts.size) {
+        const totals = [...counts].map(([key, count]) => count + " " + key.replaceAll("_", " "));
+        ui.heading.textContent += " · " + data.records.size;
+        ui.breakdown = totals.join(" · ");
+      } else ui.breakdown = "";
+      const previous = ui.filter.value;
+      const all = data ? "All statuses" : "All kinds";
+      ui.filter.setAttribute("aria-label", data ? "Filter by check status" : "Filter by kind");
+      ui.filter.replaceChildren(new Option(all, ""));
+      for (const [key, count] of counts) {
+        ui.filter.add(new Option((statuses.get(key) || label(key)) + " (" + count + ")", key));
+      }
+      if (counts.has(previous)) ui.filter.value = previous;
+      renderRows();
+    }
+
+    function verdict(ref) {
+      const item = get(ref);
+      return item ? status(item) : null;
+    }
+    return { update, render, badge, detail, summary, verdict };
+  })();
+
+  // The orbit layout uses a single parent for spacing only. Draw the ledger's
+  // actual relations separately, including cross-links and multiple parents.
+  const researchMap = (() => {
+    const canvas = $("map"),
+      ctx = canvas.getContext("2d");
+    const slider = $("block"),
+      tooltip = $("mapTip");
+    const colors = {
+      area: "#78aeff",
+      problem: "#ffc571",
+      result: "#47e6d0",
+      proof: "#c0a4ff",
+      counter: "#fb8294",
+      discussion: "#f5e5a2",
+    };
+    const labels = {
+      area: "Area",
+      problem: "Problem",
+      result: "Result",
+      proof: "Proof",
+      counter: "Counterexample",
+      discussion: "Discussion",
+    };
+    const category = (n) =>
+      isArea(n)
+        ? "area"
+        : PROBLEM_KINDS.has(n.kind)
+          ? "problem"
+          : n.kind === "counterexample"
+            ? "counter"
+            : ["proof_attempt", "formalization"].includes(n.kind)
+              ? "proof"
+              : WORK_KINDS.has(n.kind)
+                ? "result"
+                : "discussion";
+    let model,
+      scope = "research",
+      positions = [],
+      lines = [],
+      histogram = [];
+    let scale = 1,
+      dx = 0,
+      dy = 0,
+      hovered,
+      timer,
+      frame,
+      hits = [];
+    const pointers = new Map();
+    const outcomes = {
+      verified: ["#47e6c3", "Verified"],
+      failed: ["#ff879e", "Failed"],
+      conditional: ["#ffcb76", "Conditional"],
+      well_formed: ["#a99dfa", "Well-formed"],
+      pending: ["#a7b9d8", "Checking"],
+      unchecked: ["#a7b9d8", "Unchecked"],
+      unverifiable: ["#dda0b8", "Unverifiable"],
+      context: ["#7f9ac3", "Context"],
+    };
+    let drag,
+      pinch,
+      transitionAt = -Infinity,
+      previous = new Map();
+    const motion = matchMedia("(prefers-reduced-motion: no-preference)");
+
+    function layout() {
+      if (!model) return;
+      hideTip();
+      const cutoff = Number(slider.value);
+      const filter = $("kindFilter").value;
+      const areas = scope === "areas";
+      const items = (areas ? model.areas : model.work).filter(
+        (n) =>
+          n.height <= cutoff &&
+          (areas || filter === "all" || n.kind === filter) &&
+          (scope !== "proofs" || leanView.verdict(idOf(n))),
+      );
+      const active = new Set(items.map(idOf));
+      // Add paths to the subjects of the selected work. Never infer a missing edge.
+      if (!areas) {
+        for (const n of items) {
+          let cursor = idOf(n);
+          while (model.presentationParents.has(cursor)) {
+            const parent = model.presentationParents.get(cursor);
+            if (active.has(parent)) break;
+            const edge = model.outgoingByRef.get(cursor)?.find((r) => r.to_contribution === parent);
+            if (edge?.height > cutoff || model.contribution(parent).height > cutoff) break;
+            active.add(parent);
+            cursor = parent;
           }
         }
       }
-      state.nextRefresh = Date.now() + REFRESH_INTERVAL_MS;
-      elements.errorMessage.hidden = true;
-      elements.liveState.classList.remove("error");
-    } catch (error) {
-      elements.errorMessage.textContent =
-        error instanceof Error ? error.message : "Inspector data unavailable";
-      elements.errorMessage.hidden = false;
-      elements.liveState.classList.add("error");
-    } finally {
-      state.refreshing = false;
-      elements.refreshButton.disabled = false;
-      renderLiveState();
+      const children = new Map();
+      const roots = [];
+      const nodes = new Map();
+      for (const ref of active) {
+        const n = model.contribution(ref);
+        const parent = model.presentationParents.get(ref);
+        const point = { n, ref, parent, cat: category(n), weight: 1, depth: 0 };
+        if (!areas) point.check = leanView.verdict(ref);
+        nodes.set(ref, point);
+        if (active.has(parent)) {
+          if (!children.has(parent)) children.set(parent, []);
+          children.get(parent).push(point);
+        } else roots.push(point);
+      }
+      const order = [];
+      let depth = 0;
+      const queue = [...roots];
+      for (let i = 0; i < queue.length; i++) {
+        const p = queue[i];
+        order.push(p);
+        depth = Math.max(depth, p.depth);
+        for (const c of children.get(p.ref) || []) {
+          c.depth = p.depth + 1;
+          queue.push(c);
+        }
+      }
+      for (const p of order.reverse()) {
+        const kids = children.get(p.ref) || [];
+        p.weight = kids.length ? kids.reduce((sum, c) => sum + c.weight, 0) + (areas ? 0.2 : 0.75) : 1;
+        p.count = kids.length;
+        p.descendants = kids.reduce((sum, c) => sum + 1 + c.descendants, 0);
+      }
+      // Balance branches with many leaves against small, independent subjects.
+      function divide(group, start, arc) {
+        const weights = group.map((p) => Math.pow(p.weight, areas ? 0.86 : 0.77));
+        const total = weights.reduce((a, b) => a + b, 0);
+        group.forEach((p, i) => {
+          const slice = (arc * weights[i]) / total;
+          p.angle = start + slice / 2;
+          p.arc = slice;
+          start += slice;
+        });
+      }
+      const single = roots.length === 1;
+      // On a single-subject map put the busiest branches on opposite sides.
+      if (!areas && single) {
+        const group = children.get(roots[0].ref) || [];
+        if (group.length > 3) {
+          group.sort((a, b) => b.weight - a.weight);
+          group.splice(Math.floor(group.length / 2) + 1, 0, group.shift());
+        }
+      }
+      const full = Math.PI * 2;
+      divide(roots, -Math.PI, full);
+      for (const p of roots) p.branch = p.angle;
+      for (const p of order.reverse()) {
+        const kids = children.get(p.ref) || [];
+        const center = single && p.depth === 0;
+        const spread = center ? full : p.arc;
+        divide(kids, center ? -0.91 : p.angle - spread * 0.5, spread);
+        for (const k of kids) k.branch = p.branch ?? p.angle;
+        const d = p.depth + (single ? 0 : 1);
+        const levels = depth + (single ? 0 : 1);
+        p.rho = center
+          ? 0
+          : levels <= 1
+            ? nodes.size > 12
+              ? 0.92
+              : 0.69
+            : areas
+              ? 0.36 + (0.63 * (d - 1)) / (levels - 1)
+              : (d + (kids.length ? 0.32 : 0.65)) / (levels + 0.65);
+        // Compact large fans around their local parent to avoid long edges
+        // and evenly spaced rows of indistinguishable leaves.
+        const parent = nodes.get(p.parent);
+        if (!areas && parent?.depth && parent.count >= 5 && parent.arc >= 1.3 && !p.count) {
+          const offset = (p.angle - parent.angle) / parent.arc;
+          const theta = parent.angle + offset * 4.8;
+          const radius = 0.25 + Math.abs(offset) * 0.18;
+          p.x = parent.x + Math.cos(theta) * radius;
+          p.y = parent.y + Math.sin(theta) * radius * 1.74;
+        } else {
+          const twist = !areas && nodes.size < 14 && depth > 2 ? d * 0.34 : 0;
+          const angle = p.angle + twist + (!areas && d ? (d % 2 ? 0.065 : -0.1) : 0);
+          const rho = !areas && p.count >= 5 ? p.rho * 0.93 : p.rho;
+          p.x = Math.cos(angle) * rho;
+          p.y = Math.sin(angle) * rho;
+        }
+        p.priority =
+          (center ? 1000 : 0) +
+          (p.cat === "problem" ? 150 : 0) +
+          (p.cat === "area" && p.depth === 0 ? 60 : 0) +
+          p.count * 4 +
+          (p.cat !== "area" ? 2 : 0);
+      }
+      if (!areas && single && nodes.size < 250) {
+        for (const p of order) {
+          if (p.depth > 0 && Math.abs(p.x) < 0.41 && p.y > 0 && p.y < 0.67) {
+            p.y += 0.155 * (1 - p.y / 0.67);
+          }
+        }
+      }
+      // Faint adjacent subjects give the active branches context without fitting
+      // thousands of unrelated areas into the research view.
+      if (!areas && nodes.size < 400) {
+        for (const p of order.filter((p) => isArea(p.n))) {
+          const siblings = model
+            .catalogChildren(p.ref)
+            .filter((n) => isArea(n) && !nodes.has(idOf(n)) && n.height <= cutoff);
+          siblings.forEach((n, i) => {
+            const angle = p.angle + ((i + 0.5) * full) / siblings.length;
+            const distance = (0.098 + ((i * 17) % 11) * 0.014) * (p.depth ? 0.85 : 1.12);
+            nodes.set(idOf(n), {
+              n,
+              ref: idOf(n),
+              cat: "area",
+              context: true,
+              x: p.x + Math.cos(angle) * distance,
+              y: p.y + Math.sin(angle) * distance * 1.4,
+              priority: -1,
+            });
+          });
+        }
+      }
+      previous = new Map(positions.map((p) => [p.ref, p]));
+      transitionAt = !areas && nodes.size < 300 && motion.matches ? performance.now() : -Infinity;
+      positions = [...nodes.values()].sort((a, b) => b.priority - a.priority);
+      lines = [];
+      for (const r of model.relations) {
+        if (r.height > cutoff) continue;
+        const a = nodes.get(r.from_contribution),
+          b = nodes.get(r.to_contribution);
+        if (a && b) lines.push({ a, b, kind: r.kind });
+      }
+      $("mapEmpty").hidden = !!positions.length;
+      $("mapEmpty").textContent = "No matching contributions at this block.";
+      const proofMode = scope === "proofs";
+      const cats = new Set(positions.map((p) => (proofMode ? p.check || "context" : p.cat)));
+      const keys = proofMode ? outcomes : colors;
+      $("legend").replaceChildren(
+        ...Object.keys(keys)
+          .filter((key) => cats.has(key))
+          .map((key) => {
+            const entry = el("span", null, proofMode ? outcomes[key][1] : labels[key]);
+            const dot = el("i");
+            dot.style.backgroundColor = proofMode ? outcomes[key][0] : colors[key];
+            entry.prepend(dot);
+            return entry;
+          }),
+      );
+      if (proofMode)
+        $("legend").prepend(el("strong", null, leanView.summary()?.imported ? "Imported" : "Current checks"));
+      if (areas && positions.length > 500)
+        $("legend").replaceChildren(el("span", null, "Select an area to inspect its branch"));
+      $("end").textContent = "Block " + num(cutoff);
+      $("end").disabled = cutoff === Number(slider.max);
+      slider.setAttribute("aria-valuetext", $("end").textContent);
+      draw();
     }
+
+    function size(canvas) {
+      const { clientWidth: w, clientHeight: h } = canvas;
+      // Supersample small labels at 1x while capping memory on large displays.
+      const dpr = Math.min(2, Math.max(1, Math.sqrt(8_000_000 / Math.max(1, w * h))));
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      canvas.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
+      return [w, h];
+    }
+    function dot(x, y, r, fill, stroke, width = 1) {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      if (fill) {
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
+      if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = width;
+        ctx.stroke();
+      }
+    }
+    // Match clusters to label slots on their own side of the atlas. Prioritize
+    // large branches, preserving angular order so the leader lines do not cross.
+    function areaLabels(w, h, cx, cy, radius, pigment) {
+      const small = w < 630;
+      const roots = hits.filter((p) => p.depth === 0);
+      const slots = small ? 2 : Math.min(7, Math.max(3, Math.floor(h / 78)));
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#fff";
+      ctx.font = "600 " + (small ? 19 : 25) + "px system-ui";
+      ctx.fillText(num(positions.length), cx, cy - 7);
+      ctx.font = "12px system-ui";
+      ctx.fillStyle = "#bdcfea";
+      ctx.fillText("areas", cx, cy + 14);
+      ctx.textAlign = "start";
+      if (scale > 1.05 || dx || dy) return;
+      for (const sign of [-1, 1]) {
+        const candidates = roots
+          .filter((p) => Math.sign(small ? p.y : p.x) === sign)
+          .sort((a, b) => (small ? a.x - b.x : a.y - b.y));
+        const total = Math.min(slots, candidates.length);
+        for (let i = 0; i < total; i++) {
+          const chunk = candidates.slice(
+            Math.floor((i * candidates.length) / total),
+            Math.floor(((i + 1) * candidates.length) / total),
+          );
+          const position = (i + 0.5) / total;
+          const y = small ? cy + sign * (radius + 19) : h * position;
+          if (small && sign === 1 && i === total - 1 && w < 405) continue;
+          if (sign === 1 && !small && y > h - 74) continue;
+          const x = small ? w * position : cx + sign * (radius + Math.min(57, w * 0.055));
+          const max = small ? w * 0.39 : w / 2 - Math.abs(x - cx) - 20;
+          ctx.font = "550 " + (small ? 11 : 13) + "px system-ui";
+          const item = chunk
+            .filter((p) => ctx.measureText(cleanTitle(p.n).split(";")[0]).width < max)
+            .sort((a, b) => b.weight - a.weight)[0];
+          if (!item) continue;
+          const name = cleanTitle(item.n).split(";")[0];
+          const left = small ? x - ctx.measureText(name).width / 2 : x;
+          const color = pigment(item);
+          const ax = cx + Math.cos(item.angle) * radius,
+            ay = cy + Math.sin(item.angle) * radius;
+          const lx = small ? x : x - sign * 10;
+          const ly = small ? y - sign * 10 : y;
+          const hot = hovered && hovered.branch === item.angle;
+          ctx.globalAlpha = hovered && !hot ? 0.48 : 1;
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          if (!small) ctx.lineTo(lx - sign * 12, ly);
+          ctx.lineTo(lx, ly);
+          ctx.lineWidth = hot ? 1.8 : 0.9;
+          ctx.strokeStyle = color;
+          ctx.stroke();
+          dot(ax, ay, hot ? 4 : 2.4, color);
+          ctx.textAlign = small || sign === 1 ? "left" : "right";
+          ctx.fillStyle = hot ? "#ffffff" : "#e3edff";
+          ctx.fillText(name, left, y);
+          const span = ctx.measureText(name).width;
+          const start = small || sign === 1 ? left : left - span;
+          item.label = { x: start - 4, y: y - 12, r: start + span + 4, b: y + (small ? 12 : 29) };
+          if (!small) {
+            ctx.font = "12px system-ui";
+            ctx.fillStyle = color;
+            ctx.fillText(num(item.descendants) + " subareas", x, y + 18);
+          }
+          ctx.textAlign = "start";
+          ctx.globalAlpha = 1;
+        }
+      }
+    }
+
+    // Search for space between links, using progressively longer callouts.
+    // Dense maps leave lower-ranked names to hover, keyboard focus and zoom.
+    function researchLabels(w, h, cx, cy, obstacles, pigment) {
+      const small = w < 525,
+        dense = hits.length > 500;
+      const occupied = [{ x: w - (small ? 43 : 58), y: h - 117, r: w, b: h }];
+      const limit = Math.ceil((small ? 4 : 7) * Math.min(scale, 3));
+      let shown = 0;
+      ctx.textBaseline = "middle";
+      const named = hits.filter((p) => !p.context).slice(0, 90);
+      for (const p of named) {
+        if (shown >= limit) break;
+        if (dense && p.depth && scale < 2) continue;
+        const anchor = !p.rho;
+        const text = cleanTitle(p.n)
+          .split(";")[0]
+          .split(/(?<=\?) /)[0];
+        const max = Math.min(small ? 132 : 186, w * (small ? 0.45 : 0.41));
+        const size = anchor ? (small ? 12 : 16) : small ? 11 : 13;
+        ctx.font = (anchor ? 655 : 535) + " " + size + "px system-ui";
+        const parts = [""];
+        for (const word of text.split(" ")) {
+          const candidate = (parts.at(-1) + " " + word).trim();
+          if (ctx.measureText(candidate).width <= max) parts[parts.length - 1] = candidate;
+          else parts.push(word);
+          if (parts.length > 2) break;
+        }
+        if (parts.length > 2 || !parts[0] || (parts.length === 2 && p.cat !== "problem" && !anchor && scale < 1.3))
+          continue;
+        const width = Math.max(...parts.map((line) => ctx.measureText(line).width));
+        if (width > max) continue;
+        const height = parts.length * 16;
+        const extent = p.radius + (p.count || p.cat === "problem" ? 10 : 6);
+        const sign = p.u > cx ? 1 : -1;
+        const vertical = anchor ? 1 : p.v > cy ? 1 : -1;
+        let best;
+        const dirs = [
+          [0, vertical],
+          [0, -vertical],
+          [sign, 0],
+          [-sign, 0],
+        ];
+        if (!anchor && small && p.cat !== "problem" && p.count < 3) continue;
+        for (const dist of [0, 16, 34, 56, 78, 100, 110, 124, 137, 150, 180]) {
+          for (const [i, j] of dirs) {
+            const x = i
+              ? p.u + i * (extent + width / 2 + dist * 0.74)
+              : Math.max(width / 2 + 16, Math.min(w - width / 2 - 16, p.u));
+            const y = p.v + j * (extent + height / 2 + dist);
+            const rect = {
+              x: x - width / 2 - 6,
+              y: y - height / 2 - 4,
+              r: x + width / 2 + 6,
+              b: y + height / 2 + 4,
+            };
+            if (rect.x < 7 || rect.r > w - 7 || rect.y < 1 || rect.b > h - 1) continue;
+            if (occupied.some((q) => rect.r >= q.x && rect.x <= q.r && rect.y <= q.b && rect.b >= q.y)) continue;
+            if (
+              !dense &&
+              hits.some(
+                (q) =>
+                  q !== p &&
+                  !q.context &&
+                  q.u > rect.x - q.radius + 2 &&
+                  q.u < rect.r + q.radius - 2 &&
+                  q.v > rect.y - q.radius + 2 &&
+                  q.v < rect.b + q.radius - 2,
+              )
+            )
+              continue;
+            let cost = dist + (i ? 12 : 0) + (j && j !== vertical ? 6 : 0);
+            if (!dist && i && (p.cat === "problem" || anchor)) cost += 45;
+            if (dist) {
+              if (i && dist > 34) continue;
+              // A leader must never appear to point at a different contribution.
+              const ex = i ? x - i * (width / 2 + 5) : Math.max(x - width / 2, Math.min(x + width / 2, p.u)),
+                ey = y - j * (height / 2 + 4);
+              const vx = ex - p.u,
+                vy = ey - p.v;
+              if (
+                occupied.some(
+                  (q) => !i && ex > q.x && ex < q.r && Math.max(p.v, ey) > q.y && Math.min(p.v, ey) < q.b,
+                )
+              )
+                continue;
+              if (
+                named.some((q) => {
+                  const t = ((q.u - p.u) * vx + (q.v - p.v) * vy) / (vx * vx + vy * vy);
+                  return (
+                    q !== p &&
+                    t > 0 &&
+                    t < 1.1 &&
+                    Math.hypot(q.u - p.u - t * vx, q.v - p.v - t * vy) < q.radius + 7
+                  );
+                })
+              )
+                cost += 80;
+              cost += small ? dist * 0.35 : 0;
+            }
+            if (anchor) cost += dist * 12 + (i ? 80 : j < 0 ? 12 : 0);
+            if (p.cat === "problem" && p.count >= 4 && j > 0) cost += 95;
+            for (const pt of obstacles) {
+              if (pt.x >= rect.x && pt.x <= rect.r && pt.y >= rect.y && pt.y <= rect.b)
+                cost += anchor ? 1 : small ? 11 : pt.cost;
+            }
+            if (anchor && small && dist > 0) cost += 140;
+            if (!best || cost < best.cost) best = { cost, rect, x, y, dist, i, j };
+          }
+        }
+        if (!best || (best.cost > 85 && !anchor && p.cat !== "problem")) continue;
+        const { rect, x, y, dist, i, j } = best;
+        occupied.push(rect);
+        p.label = rect;
+        const color = pigment(p);
+        ctx.globalAlpha = hovered && hovered !== p ? 0.62 : 1;
+        if (dist) {
+          const ex = i ? x - i * (width / 2 + 5) : Math.max(x - width / 2, Math.min(x + width / 2, p.u)),
+            ey = y - j * (height / 2 + 4);
+          const theta = Math.atan2(ey - p.v, ex - p.u);
+          ctx.beginPath();
+          ctx.moveTo(p.u + Math.cos(theta) * extent, p.v + Math.sin(theta) * extent);
+          ctx.lineTo(ex, ey);
+          ctx.lineWidth = 0.8;
+          ctx.strokeStyle = color;
+          ctx.stroke();
+          dot(ex, ey, 1.5, color);
+          occupied.push({
+            x: Math.min(ex, p.u) - 2,
+            r: Math.max(ex, p.u) + 2,
+            y: Math.min(ey, p.v) - 2,
+            b: Math.max(ey, p.v) + 2,
+          });
+        }
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "#0f203b";
+        ctx.fillStyle =
+          anchor || hovered === p
+            ? "#fff"
+            : p.cat === "area"
+              ? "#c9e0ff"
+              : p.cat === "problem" && scope !== "proofs"
+                ? "#ffda9d"
+                : "#f0f5ff";
+        ctx.textAlign = "center";
+        parts.forEach((line, k) => {
+          const baseline = y - height / 2 + 8 + k * 16;
+          ctx.strokeText(line, x, baseline);
+          ctx.fillText(line, x, baseline);
+        });
+        ctx.textAlign = "start";
+        ctx.globalAlpha = 1;
+        shown++;
+      }
+    }
+
+    function paint() {
+      const [w, h] = size(canvas);
+      if (!w || !h) return;
+      ctx.clearRect(0, 0, w, h);
+      const small = w < 525;
+      const areas = scope === "areas";
+      const cx = w / 2 + dx,
+        cy = h / 2 + dy;
+      const atlas = areas && positions.length > 500;
+      const radius = Math.min(w * 0.39, h * (w < 630 ? 0.35 : 0.43)) * scale;
+      const rx = atlas ? radius : Math.max(32, w * (small ? 0.391 : 0.415)) * scale;
+      const ry = atlas ? radius : Math.max(32, h * (small ? 0.365 : 0.397)) * scale;
+      const obstacles = [];
+      const progress = Math.min(1, (performance.now() - transitionAt) / 390);
+      const remaining = (1 - progress) ** 3;
+      // A quiet polar reference grid stays behind the actual relationships.
+      ctx.strokeStyle = "#87bcff1c";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 5]);
+      for (const step of [0.25, 0.5, 0.75, 1, 1.25, 1.5]) {
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx * step, ry * step, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      const pigment = (p) =>
+        scope === "proofs"
+          ? outcomes[p.check || "context"][0]
+          : areas
+            ? "hsl(" + (191 + 36 * (1 + Math.cos(p.branch ?? p.angle))) + " 88% 71%)"
+            : colors[p.cat];
+      const dense = positions.length > 500;
+      const active = new Set([hovered]);
+      for (const p of positions) {
+        p.label = null;
+        const last = previous.get(p.ref);
+        p.u = cx + (p.x + ((last?.x ?? p.x * 0.78) - p.x) * remaining) * rx;
+        p.v = cy + (p.y + ((last?.y ?? p.y * 0.78) - p.y) * remaining) * ry;
+        if (
+          small &&
+          !areas &&
+          !p.context &&
+          p.depth &&
+          scale <= 1.1 &&
+          p.v > cy &&
+          p.v < cy + 42 &&
+          Math.abs(p.u - cx) < 59
+        )
+          p.v = cy + 42;
+        const weight = !p.rho && !p.context ? 10 : p.cat === "problem" ? 7 : p.count ? 5.3 : 4.6;
+        p.radius =
+          (p.context ? 1.45 : dense ? (p.depth === 0 ? 2.7 : p.count ? 1.1 : 0.64) : weight) *
+          Math.min(1.9, Math.sqrt(scale)) *
+          (small ? 0.78 : 1);
+      }
+      for (const { a, b, kind } of lines) {
+        const hot = hovered && (a === hovered || b === hovered || (atlas && hovered.branch === a.branch));
+        if (hot) {
+          active.add(a);
+          active.add(b);
+        }
+        const cross = kind !== "subarea_of" && kind !== "about";
+        const color = pigment(a);
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = hot ? 1 : hovered ? 0.1 : a.context ? 0.25 : dense ? 0.19 : cross ? 0.78 : 0.65;
+        ctx.lineWidth = hot ? (dense ? 1 : 2) : dense || a.context ? 0.65 : 1.15;
+        const x = b.u - a.u,
+          y = b.v - a.v;
+        const bend = cross ? -0.22 : areas ? 0.065 : 0.145;
+        ctx.beginPath();
+        ctx.moveTo(a.u, a.v);
+        ctx.bezierCurveTo(
+          a.u + x * 0.35 - y * bend,
+          a.v + y * 0.35 + x * bend,
+          b.u - x * 0.35 - y * bend,
+          b.v - y * 0.35 + x * bend,
+          b.u,
+          b.v,
+        );
+        ctx.stroke();
+        if (!dense && !a.context) {
+          for (let t = 0.1; t < 1; t += 0.1) {
+            const offset = 3 * t * (1 - t) * bend;
+            obstacles.push({ x: a.u + t * x - offset * y, y: a.v + t * y + offset * x, cost: 24 });
+          }
+        }
+      }
+      ctx.globalAlpha = 1;
+      hits = [];
+      for (const p of positions) {
+        if (p.u < -16 || p.u > w + 16 || p.v < -16 || p.v > h + 16) continue;
+        const color = pigment(p);
+        ctx.globalAlpha = hovered && !active.has(p) ? 0.31 : p.context ? 0.65 : 1;
+        if (p === hovered || (!dense && !p.context)) {
+          const core = p.count > 1 || !p.rho || p.cat === "problem";
+          const r = p.radius;
+          ctx.shadowColor = color;
+          ctx.shadowBlur = core ? 18 : 9;
+          dot(p.u, p.v, r, color);
+          ctx.shadowBlur = 0;
+          if (core || p === hovered) {
+            dot(p.u, p.v, r + 5, null, color, 0.8);
+            dot(p.u, p.v, r * 0.42, "#f1faff");
+          }
+        } else dot(p.u, p.v, p.radius, color);
+        hits.push(p);
+      }
+      ctx.globalAlpha = 1;
+      if (progress === 1) {
+        previous.clear();
+        if (atlas && scale < 1.4) areaLabels(w, h, cx, cy, radius, pigment);
+        else researchLabels(w, h, cx, cy, obstacles, pigment);
+      } else draw();
+      const [tw, th] = size($("activity"));
+      const tc = $("activity").getContext("2d");
+      tc.clearRect(0, 0, tw, th);
+      const bins = Math.min(histogram.length, Math.max(1, Math.floor(tw / 5)));
+      const levels = new Array(bins).fill(0);
+      histogram.forEach((v, i) => {
+        levels[Math.floor((i * bins) / histogram.length)] += v;
+      });
+      const peak = Math.max(...levels, 1);
+      levels.forEach((v, i) => {
+        const height = 2 + ((th - 4) * Math.log1p(v)) / Math.log1p(peak);
+        tc.fillStyle = (i + 0.5) / bins <= slider.value / slider.max ? "#8eafff" : "#374667";
+        tc.fillRect((i * tw) / bins, (th - height) / 2, Math.max(2, Math.min(5, tw / bins - 2)), height);
+      });
+    }
+    function highlight(ref) {
+      if (ref) {
+        const p = hits.find((p) => p.ref === ref);
+        if (!p) return;
+        hovered = p;
+      } else hideTip();
+      draw();
+    }
+    function draw() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(paint);
+    }
+    function fit() {
+      scale = 1;
+      dx = dy = 0;
+      hideTip();
+      draw();
+    }
+    function zoom(factor, x = 0, y = 0) {
+      const next = Math.min(22, Math.max(0.55, scale * factor));
+      dx = x + ((dx - x) * next) / scale;
+      dy = y + ((dy - y) * next) / scale;
+      scale = next;
+      hideTip();
+      draw();
+    }
+    function locate(ref) {
+      if (!model?.contribution(ref)) return;
+      stop();
+      slider.value = slider.max;
+      $("kindFilter").value = "all";
+      $("kindFilter").classList.remove("filtered");
+      choose(isArea(model.contribution(ref)) ? "areas" : "research");
+      const p = positions.find((item) => item.ref === ref);
+      if (!p) return;
+      transitionAt = -Infinity;
+      scale = scope === "areas" ? 3.2 : 1.55;
+      paint();
+      dx = canvas.clientWidth / 2 - p.u;
+      dy = canvas.clientHeight / 2 - p.v;
+      paint();
+      describe(p);
+      draw();
+      canvas.focus({ preventScroll: true });
+    }
+    function hideTip() {
+      hovered = null;
+      tooltip.hidden = true;
+      canvas.style.cursor = "grab";
+    }
+    function describe(p) {
+      hovered = p;
+      tooltip.replaceChildren(
+        el("strong", null, p.n.title),
+        el("span", null, humanize(p.n.kind) + " · Block " + num(p.n.height)),
+      );
+      const badge = leanView.badge(p.ref);
+      if (badge) tooltip.append(badge);
+      tooltip.hidden = false;
+      const w = tooltip.offsetWidth,
+        h = tooltip.offsetHeight;
+      tooltip.style.left = Math.max(6, Math.min(canvas.clientWidth - w - 6, p.u - w / 2)) + "px";
+      tooltip.style.top = (p.v > h + 25 ? p.v - h - 18 : p.v + 18) + "px";
+      canvas.style.cursor = "pointer";
+    }
+    function nearest(x, y) {
+      let best = 15,
+        item;
+      for (const p of hits) {
+        const box = p.label;
+        if (box && x >= box.x && x <= box.r && y >= box.y && y <= box.b) return p;
+        const dist = Math.hypot(x - p.u, y - p.v);
+        if (dist < best) {
+          best = dist;
+          item = p;
+        }
+      }
+      return item;
+    }
+    canvas.onpointerdown = (e) => {
+      canvas.setPointerCapture(e.pointerId);
+      pointers.set(e.pointerId, e);
+      drag = { x: e.clientX, y: e.clientY, dx, dy, moved: pointers.size > 1 };
+      hideTip();
+    };
+    canvas.onpointermove = (e) => {
+      if (pointers.has(e.pointerId)) {
+        pointers.set(e.pointerId, e);
+        if (pointers.size === 2) {
+          const [a, b] = pointers.values();
+          const distance = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+          if (pinch) zoom(distance / pinch);
+          pinch = distance;
+        } else if (drag) {
+          const x = e.clientX - drag.x,
+            y = e.clientY - drag.y;
+          if (drag.moved || Math.hypot(x, y) > 4) {
+            drag.moved = true;
+            dx = drag.dx + x;
+            dy = drag.dy + y;
+            draw();
+          }
+        }
+      } else if (e.pointerType !== "touch") {
+        const p = nearest(e.offsetX, e.offsetY);
+        if ((p || null) === hovered) return;
+        if (p) describe(p);
+        else hideTip();
+        draw();
+      }
+    };
+    canvas.onpointerleave = () => {
+      hideTip();
+      draw();
+    };
+    canvas.onpointercancel = canvas.onpointerup = (e) => {
+      pointers.delete(e.pointerId);
+      if (e.type === "pointerup" && drag && !drag.moved) {
+        const p = nearest(e.offsetX, e.offsetY);
+        if (p) selectContribution(p.ref);
+      }
+      drag = pinch = null;
+      draw();
+    };
+    canvas.onwheel = (e) => {
+      if (!e.ctrlKey && state.currentView !== "graph") return;
+      e.preventDefault();
+      zoom(
+        Math.exp(Math.max(-0.5, Math.min(0.5, -e.deltaY * 0.005))),
+        e.offsetX - canvas.clientWidth / 2,
+        e.offsetY - canvas.clientHeight / 2,
+      );
+    };
+    canvas.onkeydown = (e) => {
+      if (e.key === "Enter" && hovered) {
+        e.preventDefault();
+        selectContribution(hovered.ref);
+      } else if (["+", "=", "-"].includes(e.key)) zoom(e.key === "-" ? 0.8 : 1.25);
+      else if (e.key === "Escape") fit();
+      else if (e.key.startsWith("Arrow") && hits.length) {
+        e.preventDefault();
+        const dir = ["ArrowDown", "ArrowRight"].includes(e.key) ? 1 : -1;
+        describe(hits[(hits.indexOf(hovered) + dir + hits.length) % hits.length]);
+        draw();
+      }
+    };
+    $("in").onclick = () => zoom(1.4);
+    $("out").onclick = () => zoom(1 / 1.4);
+    $("fitGraph").onclick = fit;
+    $("expand").onclick = () => {
+      location.hash = state.currentView === "graph" ? "overview" : "graph";
+    };
+    function choose(value) {
+      scope = value;
+      for (const id of ["areas", "research", "proofs"]) $(id).setAttribute("aria-pressed", String(id === value));
+      $("kindFilter").parentElement.hidden = scope === "areas";
+      fit();
+      layout();
+    }
+    $("proofs").onclick = () => choose("proofs");
+    $("areas").onclick = () => choose("areas");
+    $("research").onclick = () => choose("research");
+    $("kindFilter").onchange = () => {
+      $("kindFilter").classList.toggle("filtered", $("kindFilter").value !== "all");
+      fit();
+      layout();
+    };
+    function stop() {
+      clearInterval(timer);
+      timer = null;
+      $("play").replaceChildren(icon("play"), "Replay");
+    }
+    slider.oninput = () => {
+      stop();
+      layout();
+    };
+    $("end").onclick = () => {
+      stop();
+      slider.value = slider.max;
+      layout();
+    };
+    $("play").onclick = () => {
+      if (!model) return;
+      if (timer) return stop();
+      const frames = [...new Set((scope === "areas" ? model.areas : model.work).map((n) => n.height))].sort(
+        (a, b) => a - b,
+      );
+      frames.push(Number(slider.max));
+      if (slider.value === slider.max) slider.value = 0;
+      const step = () => {
+        slider.value = frames.find((h) => h > Number(slider.value)) ?? slider.max;
+        layout();
+        if (slider.value === slider.max) stop();
+      };
+      $("play").replaceChildren(icon("pause"), "Pause");
+      timer = setInterval(step, 650);
+      step();
+    };
+    function setModel(next) {
+      const first = !model || model.graph.indexed_height > next.graph.indexed_height;
+      model = next;
+      const h = model.graph.indexed_height;
+      const live = first || slider.value === slider.max;
+      slider.max = Math.max(1, h);
+      if (live) slider.value = h;
+      $("play").disabled = !model.contributions.length;
+      histogram = new Array(Math.min(180, Math.max(1, h))).fill(0);
+      for (const n of model.contributions) histogram[Math.floor(((n.height - 1) * histogram.length) / h)]++;
+      if (first || (scope === "research" && !model.work.length)) choose(model.work.length ? "research" : "areas");
+      else layout();
+    }
+    new ResizeObserver(draw).observe(canvas);
+    function evidenceChanged() {
+      $("proofs").hidden = !leanView.summary()?.total;
+      if (scope === "proofs") {
+        if ($("proofs").hidden) choose("research");
+        else layout();
+      }
+    }
+    return { setModel, draw, stop, evidenceChanged, highlight, locate };
+  })();
+
+  function renderSaved() {
+    const nodes = [...saved]
+      .map((ref) => state.viewModel.contribution(ref))
+      .filter(Boolean)
+      .reverse();
+    $("savedView").replaceChildren(...nodes.map((n) => row(n)));
+    if (!nodes.length)
+      $("savedView").append(emptyState("Use the bookmark in a contribution to save it on this device."));
+  }
+
+  function renderSearch() {
+    const value = $("query").value.toLowerCase().trim();
+    const list = state.viewModel?.contributions ?? [];
+    const matches = list
+      .filter((n) => !value || n.title.toLowerCase().includes(value) || idOf(n).includes(value))
+      .reverse();
+    $("results").replaceChildren(...matches.slice(0, 50).map((n) => row(n)));
+    if (!matches.length) $("results").append(emptyState("No contributions found."));
+    if (value && matches.length > 50)
+      $("results").append(
+        paragraph("Showing 50 of " + num(matches.length) + " matches. Refine your search to see more."),
+      );
+    $("results").scrollTop = 0;
+  }
+  $("find").onclick = () => {
+    $("query").value = "";
+    renderSearch();
+    $("searchDialog").showModal();
+  };
+  $("query").oninput = renderSearch;
+  $("query").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("results").querySelector("button")?.click();
+    }
+    if (e.key === "ArrowDown") $("results").querySelector("button")?.focus();
+  };
+  $("closeSearch").onclick = () => $("searchDialog").close();
+  $("closeReader").onclick = () => $("reader").close();
+  $("locate").onclick = () => {
+    const ref = state.selectedRef;
+    $("reader").close();
+    if (state.currentView === "graph") researchMap.locate(ref);
+    else {
+      window.addEventListener("hashchange", () => researchMap.locate(ref), { once: true });
+      location.hash = "graph";
+    }
+  };
+  for (const dialog of document.querySelectorAll("dialog")) {
+    dialog.addEventListener("click", (e) => {
+      const box = dialog.getBoundingClientRect();
+      if (
+        e.target === dialog &&
+        (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)
+      )
+        dialog.close();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") popover(false);
+    if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      if (!$("reader").open && !$("searchDialog").open) $("find").click();
+    }
+  });
+  $("back").onclick = () => {
+    const ref = trail.pop();
+    if (ref) selectContribution(ref, true);
+  };
+  function bookmark() {
+    const marked = saved.has(state.selectedRef);
+    control($("bookmark"), "save", marked ? "Remove bookmark" : "Save contribution");
+    $("bookmark").setAttribute("aria-pressed", String(marked));
+  }
+  $("bookmark").onclick = () => {
+    if (saved.has(state.selectedRef)) saved.delete(state.selectedRef);
+    else saved.add(state.selectedRef);
+    try {
+      localStorage.setItem(savedKey(), JSON.stringify([...saved]));
+    } catch {}
+    bookmark();
+    if (state.currentView === "saved") renderSaved();
+  };
+  $("reader").onclose = () => {
+    knowledgeGraph.destroy();
+    trail.length = 0;
+    state.selectedRef = null;
+  };
+  $("neighborhood").ontoggle = () => {
+    if (!$("neighborhood").open) return;
+    const model = state.viewModel,
+      ref = state.selectedRef;
+    if (!model || !ref) return;
+    const edges = model.incidentRelations(ref);
+    const slice = edges.slice(0, 40);
+    const refs = new Set([ref]);
+    for (const r of slice) {
+      refs.add(r.from_contribution);
+      refs.add(r.to_contribution);
+    }
+    knowledgeGraph.render(
+      new KnowledgeGraphViewModel({
+        contributions: [...refs].map((id) => model.contribution(id)).filter(Boolean),
+        relations: slice,
+      }),
+      "all",
+    );
+    knowledgeGraph.highlight(ref);
+    $("treeNote").textContent =
+      (edges.length > 40 ? "Showing 40 of " + num(edges.length) + " relations. " : "") +
+      "The Mathematics root groups this view. Arrows show committed relations.";
+  };
+  async function selectContribution(ref, back = false) {
+    const model = state.viewModel;
+    if (!model?.contribution(ref)) return;
+    $("searchDialog").close();
+    researchMap.stop();
+    if ($("reader").open && !back && ref !== state.selectedRef) trail.push(state.selectedRef);
+    state.selectedRef = ref;
+    $("back").disabled = !trail.length;
+    $("neighborhood").open = false;
+    $("neighborhood").hidden = true;
+    knowledgeGraph.destroy();
+    bookmark();
+    if (!$("reader").open) $("reader").showModal();
+    $("reader").querySelector(".reader-content").scrollTop = 0;
+    $("details").replaceChildren(emptyState("Loading contribution…"));
+    if (!state.details.has(ref)) {
+      const chain = state.nodeSnapshot.node.chain_id;
+      try {
+        const detail = await api.contribution(ref);
+        if (chain !== state.nodeSnapshot.node.chain_id) return;
+        if (detail.artifact_ref !== ref) throw new Error("Mismatched contribution");
+        state.details.set(ref, detail);
+      } catch {
+        if (state.selectedRef === ref)
+          $("details").replaceChildren(
+            emptyState("Couldn’t load this contribution."),
+            linkButton("Retry", () => selectContribution(ref)),
+          );
+        return;
+      }
+    }
+    if (ref !== state.selectedRef) return;
+    const n = state.details.get(ref);
+    const header = detailHeading(n.title, humanize(n.kind) + " · Block " + num(n.height), "");
+    if (isArea(n)) {
+      const branch = linkButton("Browse area", () => {
+        state.exploreRef = ref;
+        $("reader").close();
+        if (location.hash === "#explore") renderExplore();
+        else location.hash = "explore";
+      });
+      header.append(branch);
+    }
+    const signature = el("details", "signature");
+    signature.append(
+      el("summary", null, "Signature and provenance"),
+      detailGrid([
+        ["Artifact reference", n.artifact_ref, true],
+        ["Signer public key", n.signer_public_key, true],
+        [
+          "Committed",
+          "Block " + n.height + " · Transaction " + n.transaction_index + " · Artifact " + artifactIndex(n, 0),
+        ],
+        ["Created", new Date(n.created_at).toLocaleString()],
+        ["Signature", n.signature, true],
+      ]),
+    );
+    const evidence = el("div");
+    evidence.id = "inlineEvidence";
+    $("details").replaceChildren(
+      header,
+      markdownRenderer.render(n.body),
+      evidence,
+      signature,
+      relatedArtifacts(model.incidentRelations(ref), ref, model),
+      renderThread(ref, model),
+    );
+    renderInlineEvidence();
+    $("neighborhood").hidden = false;
+  }
+  function renderInlineEvidence() {
+    const target = $("inlineEvidence");
+    if (!target) return;
+    const detail = leanView.detail(state.selectedRef);
+    target.replaceChildren(...(detail ? [detail] : []));
   }
 
   async function loadOlderActivity() {
     if (!state.feedNextBefore) return;
     elements.loadOlder.disabled = true;
     try {
-      applyFeedPage(await api.feed(state.feedNextBefore), true);
+      const cursor = state.feedNextBefore;
+      const current = state.viewModel;
+      const page = await api.feed(cursor);
+      if (current === state.viewModel && cursor === state.feedNextBefore) applyFeedPage(page, true);
     } catch (error) {
-      elements.errorMessage.textContent =
-        error instanceof Error ? error.message : "Older activity unavailable";
+      elements.errorMessage.textContent = error instanceof Error ? error.message : "Older activity unavailable";
       elements.errorMessage.hidden = false;
     } finally {
       elements.loadOlder.disabled = false;
@@ -472,21 +2258,17 @@
             [...current.contributions, ...graph.contributions],
             (contribution) => contribution.artifact_ref,
           ),
-          relations: uniqueBy(
-            [...current.relations, ...graph.relations],
-            (relation) => relation.artifact_ref,
-          ),
+          relations: uniqueBy([...current.relations, ...graph.relations], (relation) => relation.artifact_ref),
         }
       : graph;
     state.viewModel = new KnowledgeGraphViewModel(merged);
     if (state.selectedRef && !state.viewModel.contribution(state.selectedRef)) {
       state.selectedRef = null;
     }
-    state.graphFingerprint = null;
-    renderSummary();
     renderKindFilter();
+    researchMap.setModel(state.viewModel);
+    renderSummary();
     renderActiveKnowledgeView();
-    renderSelectedDetails();
   }
 
   function applyFeedPage(page, append) {
@@ -495,73 +2277,33 @@
         state.details.set(contribution.artifact_ref, contribution);
       });
     });
+    const oldest = page.transactions.at(-1);
+    const newWindow =
+      !append &&
+      oldest &&
+      !state.feedTransactions.some(
+        (tx) => tx.height === oldest.height && tx.transaction_index === oldest.transaction_index,
+      );
     state.feedTransactions = uniqueBy(
       append
         ? [...state.feedTransactions, ...page.transactions]
-        : [...page.transactions, ...state.feedTransactions],
+        : newWindow
+          ? page.transactions
+          : [...page.transactions, ...state.feedTransactions],
       (transaction) => `${transaction.height}:${transaction.transaction_index}`,
-    ).sort(
-      (left, right) =>
-        right.height - left.height || right.transaction_index - left.transaction_index,
-    );
-    if (append || state.feedNextBefore === null) state.feedNextBefore = page.next_before;
+    ).sort((left, right) => right.height - left.height || right.transaction_index - left.transaction_index);
+    if (append || newWindow) state.feedNextBefore = page.next_before;
     elements.loadOlder.hidden = state.feedNextBefore === null;
     if (state.currentView === "feed") renderFeed();
-    renderSelectedDetails();
-  }
-
-  function renderActiveKnowledgeView() {
-    if (state.currentView === "feed") renderFeed();
-    if (state.currentView === "explore") renderExplore();
-    if (state.currentView === "graph") renderKnowledgeGraph(false);
-  }
-
-  function showView(view) {
-    if (!["feed", "explore", "graph", "network"].includes(view)) return;
-    state.currentView = view;
-    document.querySelectorAll("[data-view-panel]").forEach((panel) => {
-      panel.hidden = panel.dataset.viewPanel !== view;
-    });
-    document.querySelectorAll("[data-view]").forEach((button) => {
-      button.setAttribute("aria-pressed", String(button.dataset.view === view));
-    });
-    renderActiveKnowledgeView();
-    renderSelectedDetails();
-    if (view === "graph") {
-      knowledgeGraph.resize();
-      knowledgeGraph.fit();
-    }
-    if (view === "network") {
-      renderPeerGraph();
-      state.networkGraph?.resize();
-      state.networkGraph?.fit(undefined, 52);
-    }
-  }
-
-  function renderSummary() {
-    const snapshot = state.nodeSnapshot;
-    if (!snapshot) return;
-    const node = snapshot.node;
-    const graph = state.viewModel?.graph;
-    elements.chainValue.textContent = node.chain_id;
-    elements.syncValue.textContent = node.catching_up ? "Catching up" : "Synchronized";
-    elements.heightValue.textContent = node.application_height.toLocaleString();
-    elements.consensusValue.textContent = `Round ${node.consensus_round} · ${humanize(node.consensus_step)}`;
-    elements.peerValue.textContent = node.peers.length.toLocaleString();
-    elements.graphValue.textContent = graph
-      ? `${graph.contributions.length} nodes · ${graph.relations.length} edges`
-      : "Indexing…";
-    elements.mempoolValue.textContent = `${node.mempool_transactions} transactions in local mempool`;
-    elements.observedAt.textContent = `Observed ${new Date(snapshot.observed_at).toLocaleString()}`;
   }
 
   function renderKindFilter() {
     const viewModel = state.viewModel;
     if (!viewModel) return;
     const selected = elements.kindFilter.value;
-    const kinds = [...new Set(viewModel.contributions.map((value) => value.kind))].sort();
+    const kinds = [...new Set(viewModel.work.map((value) => value.kind))].sort();
     elements.kindFilter.replaceChildren(
-      option("all", "All contribution kinds"),
+      option("all", "All types"),
       ...kinds.map((kind) => option(kind, humanize(kind))),
     );
     elements.kindFilter.value = kinds.includes(selected) ? selected : "all";
@@ -590,12 +2332,34 @@
         heading.append(position, count);
         const content = document.createElement("div");
         content.className = "feed-card-content";
-        group.contributions.forEach((contribution) => {
-          content.append(feedContribution(contribution));
-        });
-        if (group.relations.length > 0) {
-          content.append(relationContext(group.relations, viewModel));
+        function populate() {
+          const items = group.contributions;
+          let visible = 0;
+          const more = linkButton("Show more contributions", expand);
+          function expand() {
+            more.remove();
+            for (const n of items.slice(visible, visible + 12)) content.append(feedContribution(n));
+            visible += 12;
+            if (items.length > visible) content.append(more);
+          }
+          expand();
+          if (group.relations.length) {
+            const relations = el("details", "relation-fold");
+            relations.append(el("summary", null, num(group.relations.length) + " relations"));
+            relations.ontoggle = () => {
+              if (relations.open && !relations.querySelector("ul"))
+                relations.append(relationContext(group.relations, viewModel));
+            };
+            content.append(relations);
+          }
         }
+        if (artifactCount > 24) {
+          const reveal = linkButton("Show transaction", () => {
+            reveal.remove();
+            populate();
+          });
+          content.append(reveal);
+        } else populate();
         article.append(heading, content);
         return article;
       }),
@@ -651,26 +2415,26 @@
         separator(),
         linkButton(contribution.title, () => {
           state.exploreRef = contribution.artifact_ref;
-          selectContribution(contribution.artifact_ref);
           renderExplore();
         }),
       ]),
     );
-    const children = state.exploreRef
-      ? viewModel.catalogChildren(state.exploreRef)
-      : viewModel.rootAreas();
+    if (current)
+      elements.exploreBreadcrumbs.append(linkButton("Read contribution", () => selectContribution(idOf(current))));
+    const children = state.exploreRef ? viewModel.catalogChildren(state.exploreRef) : viewModel.rootAreas();
     const sections = state.exploreRef
       ? [
           ["Subareas", children.filter((value) => value.kind === "mathematical_area")],
           ["Problems", children.filter((value) => PROBLEM_KINDS.has(value.kind))],
           [
             "Work and discussion",
-            children.filter(
-              (value) => value.kind !== "mathematical_area" && !PROBLEM_KINDS.has(value.kind),
-            ),
+            children.filter((value) => value.kind !== "mathematical_area" && !PROBLEM_KINDS.has(value.kind)),
           ],
         ]
-      : [["Areas of mathematics", children]];
+      : [
+          ["Areas of mathematics", children],
+          ["Research", viewModel.work.slice().reverse()],
+        ];
     const rendered = sections
       .filter(([_title, contributions]) => contributions.length > 0)
       .map(([title, contributions]) => catalogSection(title, contributions));
@@ -686,54 +2450,68 @@
     heading.textContent = title;
     const list = document.createElement("div");
     list.className = "catalog-list";
-    contributions.forEach((contribution) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "catalog-item";
-      button.addEventListener("click", () => {
-        selectContribution(contribution.artifact_ref);
-        if (contribution.kind === "mathematical_area" || PROBLEM_KINDS.has(contribution.kind)) {
-          state.exploreRef = contribution.artifact_ref;
-          renderExplore();
-        }
+    let offset = 0;
+    const more = linkButton("Show more", append);
+    function append() {
+      more.remove();
+      contributions.slice(offset, offset + 90).forEach((contribution) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "catalog-item";
+        button.addEventListener("click", () => {
+          if (isArea(contribution) && state.viewModel.catalogChildren(contribution.artifact_ref).length) {
+            state.exploreRef = contribution.artifact_ref;
+            renderExplore();
+          } else selectContribution(contribution.artifact_ref);
+        });
+        const label = document.createElement("span");
+        label.className = "catalog-title";
+        label.textContent = contribution.title;
+        const meta = document.createElement("span");
+        meta.className = "catalog-meta";
+        meta.textContent = humanize(contribution.kind);
+        const arrow = document.createElement("span");
+        arrow.className = "catalog-arrow";
+        arrow.setAttribute("aria-hidden", "true");
+        arrow.textContent = "→";
+        button.append(label, meta, arrow);
+        list.append(button);
       });
-      const label = document.createElement("span");
-      label.className = "catalog-title";
-      label.textContent = contribution.title;
-      const meta = document.createElement("span");
-      meta.className = "catalog-meta";
-      meta.textContent = humanize(contribution.kind);
-      const arrow = document.createElement("span");
-      arrow.className = "catalog-arrow";
-      arrow.setAttribute("aria-hidden", "true");
-      arrow.textContent = "→";
-      button.append(label, meta, arrow);
-      list.append(button);
-    });
+      offset += 90;
+      if (offset < contributions.length) list.append(more);
+    }
+    append();
     section.append(heading, list);
     return section;
-  }
-
-  function renderKnowledgeGraph(force) {
-    const viewModel = state.viewModel;
-    if (!viewModel) return;
-    const fingerprint = `${elements.kindFilter.value}:${viewModel.contributions.map((item) => item.artifact_ref).join(",")}:${viewModel.relations.map((item) => item.artifact_ref).join(",")}`;
-    if (!force && fingerprint === state.graphFingerprint) return;
-    state.graphFingerprint = fingerprint;
-    knowledgeGraph.render(viewModel, elements.kindFilter.value);
-    if (state.selectedRef) knowledgeGraph.highlight(state.selectedRef);
   }
 
   function renderPeerGraph() {
     const node = state.nodeSnapshot?.node;
     if (!node) return;
-    const fingerprint = `${node.node_id}:${node.peers.map((peer) => `${peer.node_id}:${peer.direction}`).join(",")}`;
+    const fingerprint = JSON.stringify([
+      node.node_id,
+      node.moniker,
+      ...node.peers.map((p) => [p.node_id, p.moniker, p.direction]),
+    ]);
     if (fingerprint === state.networkFingerprint) {
       renderNetworkDetails();
       return;
     }
     state.networkFingerprint = fingerprint;
     state.networkGraph?.destroy();
+    const select = (id) => {
+      state.selectedPeerRef = id;
+      state.networkGraph.nodes().removeClass("selected");
+      state.networkGraph.getElementById(id).addClass("selected");
+      renderNetworkDetails();
+    };
+    $("peerList").replaceChildren(
+      ...[{ node_id: "local", moniker: node.moniker }, ...node.peers].map((peer) => {
+        const button = linkButton(peer.moniker, () => select(peer.node_id));
+        button.prepend(icon(peer.node_id === "local" ? "box" : "network"));
+        return button;
+      }),
+    );
     const graphElements = [
       {
         data: { id: "local", label: node.moniker, scope: "local" },
@@ -746,6 +2524,7 @@
       ...node.peers.map((peer) => ({
         data: {
           id: `peer:${peer.node_id}`,
+          label: humanize(peer.direction),
           source: peer.direction === "outbound" ? "local" : peer.node_id,
           target: peer.direction === "outbound" ? peer.node_id : "local",
         },
@@ -758,15 +2537,10 @@
       minZoom: 0.35,
       maxZoom: 2.5,
       style: networkStyles(),
-      layout: { name: "circle", padding: 52, avoidOverlap: true },
+      layout: { name: "circle", radius: Math.max(92, node.peers.length * 36), padding: 52, avoidOverlap: true },
     });
-    state.networkGraph.on("tap", "node", (event) => {
-      state.selectedPeerRef = event.target.id();
-      state.networkGraph.nodes().removeClass("selected");
-      event.target.addClass("selected");
-      renderNetworkDetails();
-    });
-    renderNetworkDetails();
+    state.networkGraph.on("tap", "node", (event) => select(event.target.id()));
+    select(state.selectedPeerRef);
   }
 
   function renderNetworkDetails() {
@@ -794,9 +2568,7 @@
     }
     elements.networkDetail.replaceChildren(
       detailHeading(peer.moniker, "Directly connected CometBFT peer", "Observed + peer-reported"),
-      paragraph(
-        "The node ID and socket address are locally observed. The moniker is reported by the peer.",
-      ),
+      paragraph("The node ID and socket address are locally observed. The moniker is reported by the peer."),
       detailGrid([
         ["Authenticated node ID", peer.node_id, true],
         ["Observed address", peer.observed_address, true],
@@ -806,65 +2578,6 @@
         ["Received", formatBytes(peer.bytes_received)],
       ]),
     );
-  }
-
-  async function selectContribution(ref) {
-    state.selectedRef = ref;
-    renderSelectedDetails();
-    knowledgeGraph.highlight(ref);
-    if (state.details.has(ref)) return;
-    try {
-      state.details.set(ref, await api.contribution(ref));
-      if (state.selectedRef === ref) renderSelectedDetails();
-    } catch (error) {
-      if (state.selectedRef !== ref) return;
-      const message = error instanceof Error ? error.message : "Contribution unavailable";
-      [elements.feedDetail, elements.exploreDetail, elements.graphDetail].forEach((container) => {
-        container.replaceChildren(emptyState(message));
-      });
-    }
-  }
-
-  function renderSelectedDetails() {
-    const viewModel = state.viewModel;
-    if (!viewModel || !state.selectedRef) return;
-    const container = {
-      explore: elements.exploreDetail,
-      feed: elements.feedDetail,
-      graph: elements.graphDetail,
-    }[state.currentView];
-    if (!container) return;
-    const detail = state.details.get(state.selectedRef);
-    if (!detail) {
-      container.replaceChildren(emptyState("Loading contribution…"));
-      return;
-    }
-    renderContributionDetail(container, state.selectedRef, detail, viewModel);
-  }
-
-  function renderContributionDetail(container, ref, contribution, viewModel) {
-    const summary = viewModel.contribution(ref);
-    if (!summary) return;
-    const relations = viewModel.incidentRelations(ref);
-    const article = document.createElement("article");
-    article.className = "artifact-detail";
-    article.append(
-      detailHeading(summary.title, humanize(summary.kind), "Consensus-derived"),
-      markdownRenderer.render(contribution.body),
-      detailGrid([
-        ["Artifact reference", contribution.artifact_ref, true],
-        ["Signer public key", contribution.signer_public_key, true],
-        [
-          "Committed",
-          `height ${contribution.height} · tx ${contribution.transaction_index} · artifact ${artifactIndex(contribution, 0)}`,
-        ],
-        ["Created", new Date(contribution.created_at).toLocaleString()],
-        ["Signature", contribution.signature, true],
-      ]),
-      relatedArtifacts(relations, ref, viewModel),
-      renderThread(ref, viewModel),
-    );
-    container.replaceChildren(article);
   }
 
   function relatedArtifacts(relations, currentRef, viewModel) {
@@ -903,9 +2616,10 @@
     return section;
   }
 
-  function appendThreadChildren(container, parentRef, viewModel, seen) {
+  function appendThreadChildren(container, parentRef, viewModel, seen, depth = 0) {
+    if (depth >= 12 || seen.size > 80) return;
     viewModel.threadChildren(parentRef).forEach(({ contribution, relation }) => {
-      if (seen.has(contribution.artifact_ref)) return;
+      if (seen.has(contribution.artifact_ref) || seen.size > 80) return;
       seen.add(contribution.artifact_ref);
       const branch = document.createElement("article");
       branch.className = "thread-branch";
@@ -916,7 +2630,7 @@
       title.className = "thread-title";
       const children = document.createElement("div");
       children.className = "thread-children";
-      appendThreadChildren(children, contribution.artifact_ref, viewModel, seen);
+      appendThreadChildren(children, contribution.artifact_ref, viewModel, seen, depth + 1);
       branch.append(relationLabel, title);
       const detail = state.details.get(contribution.artifact_ref);
       if (detail) {
@@ -962,7 +2676,7 @@
   }
 
   function graphStyles() {
-    const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const dark = document.documentElement.dataset.theme === "dark";
     const palette = dark
       ? { surface: "#181b21", text: "#f2f4f7", muted: "#9fa8b7", border: "#3a414d" }
       : { surface: "#ffffff", text: "#17191d", muted: "#69707c", border: "#cfd5de" };
@@ -986,7 +2700,10 @@
           "text-halign": "center",
         },
       },
-      { selector: ".synthetic-root", style: { "background-color": palette.text, color: palette.surface, width: 96 } },
+      {
+        selector: ".synthetic-root",
+        style: { "background-color": palette.text, color: palette.surface, width: 96 },
+      },
       { selector: ".kind-area", style: { "border-color": "#7650bd", "border-width": 3 } },
       { selector: ".kind-problem", style: { "border-color": "#b36b14", "border-width": 3 } },
       { selector: ".kind-work", style: { "border-color": "#4169d8", "border-width": 3 } },
@@ -1015,7 +2732,10 @@
         },
       },
       { selector: ".relation-contradicts", style: { "line-color": "#c44750", "target-arrow-color": "#c44750" } },
-      { selector: ".relation-supports, .relation-verifies", style: { "line-color": "#2c9464", "target-arrow-color": "#2c9464" } },
+      {
+        selector: ".relation-supports, .relation-verifies",
+        style: { "line-color": "#2c9464", "target-arrow-color": "#2c9464" },
+      },
       { selector: ".selected", style: { "border-color": "#3157d5", "border-width": 5 } },
       { selector: ".incident", style: { opacity: 1, "z-index": 10 } },
       { selector: ".faded", style: { opacity: 0.13 } },
@@ -1028,31 +2748,44 @@
         selector: "node",
         style: {
           label: "data(label)",
-          width: 72,
-          height: 72,
-          shape: "ellipse",
-          "background-color": "#4169d8",
-          color: "#ffffff",
-          "font-size": 10,
+          width: 158,
+          height: 54,
+          shape: "round-rectangle",
+          "background-color": "#152d4a",
+          "border-color": "#4adbc7",
+          "border-width": 1.2,
+          color: "#eff6ff",
+          "font-family": "system-ui",
+          "font-size": 13,
+          "font-weight": 550,
           "text-wrap": "ellipsis",
-          "text-max-width": 62,
+          "text-max-width": 142,
           "text-valign": "center",
           "text-halign": "center",
         },
       },
-      { selector: ".network-local", style: { "background-color": "#17191d", width: 88, height: 88 } },
+      { selector: ".network-local", style: { "background-color": "#233d6b", "border-color": "#90b6ff" } },
       {
         selector: "edge",
         style: {
-          width: 2,
-          "curve-style": "bezier",
-          "line-color": "#5c76c8",
-          "target-arrow-color": "#5c76c8",
+          label: "data(label)",
+          width: 1.6,
+          color: "#c3d6f6",
+          "font-size": 12,
+          "line-color": "#80acff",
+          "target-arrow-color": "#80acff",
           "target-arrow-shape": "triangle",
+          "curve-style": "bezier",
+          "text-background-color": "#0d192f",
+          "text-background-opacity": 1,
+          "text-background-padding": 5,
         },
       },
-      { selector: ".inbound", style: { "line-style": "dashed", "line-color": "#2c9464", "target-arrow-color": "#2c9464" } },
-      { selector: ".selected", style: { "border-width": 5, "border-color": "#d9e2ff" } },
+      {
+        selector: ".inbound",
+        style: { "line-style": "dashed", "line-color": "#4adbc7", "target-arrow-color": "#4adbc7" },
+      },
+      { selector: ".selected", style: { "border-width": 2.4, "border-color": "#f2f7ff" } },
     ];
   }
 
@@ -1116,6 +2849,8 @@
   }
 
   function kindClass(kind) {
+    if (kind === "counterexample") return "kind-counter";
+    if (kind === "proof_attempt" || kind === "formalization") return "kind-proof";
     if (kind === "mathematical_area") return "kind-area";
     if (PROBLEM_KINDS.has(kind)) return "kind-problem";
     if (WORK_KINDS.has(kind)) return "kind-work";
@@ -1160,28 +2895,10 @@
     return element;
   }
 
-  function renderLiveState() {
-    elements.liveState.classList.toggle("paused", !state.live);
-    if (!elements.errorMessage.hidden) {
-      elements.liveLabel.textContent = "Connection error";
-      return;
-    }
-    if (!state.nodeSnapshot) {
-      elements.liveLabel.textContent = "Connecting";
-      return;
-    }
-    if (!state.live) {
-      elements.liveLabel.textContent = "Paused";
-      return;
-    }
-    const remaining = Math.max(0, state.nextRefresh - Date.now());
-    elements.liveLabel.textContent = `Live · refresh in ${Math.ceil(remaining / 1000)}s`;
-  }
-
   function humanize(value) {
     return String(value)
       .replaceAll("_", " ")
-      .replace(/\b\w/g, (character) => character.toUpperCase());
+      .replace(/^./, (c) => c.toUpperCase());
   }
 
   function shortRef(value) {
@@ -1202,7 +2919,7 @@
 
   function protectMath(markdown) {
     const expressions = [];
-    const pattern = /(?<!\\)(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?!\$)(?:\\.|[^$\n])+\$)/g;
+    const pattern = /(?<!\\)(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?!\$)(?:\\.|[^$\\\n])+\$)/g;
     return {
       markdown: markdown.replace(pattern, (expression) => {
         const placeholder = `\uE000MATH${expressions.length}\uE001`;
@@ -1217,20 +2934,17 @@
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
       const node = walker.currentNode;
-      let value = node.data;
-      expressions.forEach(([placeholder, expression]) => {
-        value = value.replaceAll(placeholder, expression);
-      });
-      node.data = value;
+      node.data = node.data.replace(/\uE000MATH(\d+)\uE001/g, (match, index) => expressions[index]?.[1] ?? match);
     }
   }
 
   function tick() {
     renderLiveState();
-    if (state.live && Date.now() >= state.nextRefresh) refresh();
+    if (!document.hidden && state.live && Date.now() >= state.nextRefresh) refresh();
   }
 
-  showView("feed");
+  window.addEventListener("hashchange", showView);
+  showView();
   refresh();
-  window.setInterval(tick, 250);
+  window.setInterval(tick, 1000);
 })();

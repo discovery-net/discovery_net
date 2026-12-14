@@ -1,167 +1,164 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>Discovery Net Inspector</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Ccircle fill=%27%232857d2%27 cx=%2716%27 cy=%2716%27 r=%2715%27/%3E%3Ccircle fill=%27white%27 cx=%2716%27 cy=%2716%27 r=%276%27/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-    <link rel="stylesheet" href="/inspector.css">
+    <!-- Preload the Cytoscape container rule locally under the strict stylesheet policy. -->
+    <link id="__________cytoscape_stylesheet" rel="stylesheet" href="/inspector.css">
   </head>
   <body>
-    <div class="app-shell">
-      <header class="app-header">
-        <a class="brand" href="#feed" data-view-link="feed">
-          <span class="brand-mark" aria-hidden="true">∿</span>
-          <span>
-            <strong>Discovery Net</strong>
-            <small>Knowledge inspector</small>
-          </span>
+    <a class="skip" href="#content">Skip to content</a>
+    <header class="app-header">
+      <div class="bar wrap">
+        <a class="brand" href="#overview" aria-label="Discovery Net overview">
+          <svg class="mark" aria-hidden="true" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.15">
+            <ellipse cx="20" cy="20" rx="18.2" ry="8" transform="rotate(-45 20 20)"/>
+            <ellipse cx="20" cy="20" rx="18.2" ry="8" transform="rotate(15 20 20)"/>
+            <ellipse cx="20" cy="20" rx="18.2" ry="8" transform="rotate(75 20 20)"/>
+            <circle cx="20" cy="20" r="2" fill="currentColor"/>
+          </svg>
+          Discovery Net
         </a>
-
-        <nav class="view-navigation" aria-label="Inspector views">
-          <button type="button" data-view="feed" aria-pressed="true">Feed</button>
-          <button type="button" data-view="explore" aria-pressed="false">Explore</button>
-          <button type="button" data-view="graph" aria-pressed="false">Graph</button>
-          <button type="button" data-view="network" aria-pressed="false">Network</button>
+        <nav class="tabs" aria-label="Inspector">
+          <a data-view="overview" href="#overview">Overview</a>
+          <a data-view="graph" href="#graph">Graph</a>
+          <a data-view="feed" href="#feed">Feed</a>
+          <a data-view="explore" href="#explore">Explore</a>
+          <a data-view="lean" href="#lean">Lean</a>
+          <a data-view="network" href="#network">Network</a>
         </nav>
-
-        <div class="live-controls">
-          <span class="live-state" id="liveState" aria-live="polite">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span id="liveLabel">Connecting</span>
-          </span>
-          <button type="button" id="liveToggle" aria-pressed="false">Pause</button>
-          <button type="button" id="refreshButton">Update now</button>
+        <div class="tools">
+          <button id="find" aria-label="Search contributions" data-icon="search"><span>Search</span><kbd>⌘ K</kbd></button>
+          <a data-view="saved" href="#saved" aria-label="Saved contributions" title="Saved" data-icon="save"></a>
+          <button id="theme" aria-label="Switch theme" title="Switch theme" data-icon="moon"></button>
         </div>
-      </header>
+      </div>
+    </header>
 
-      <main>
-        <div class="error-message" id="errorMessage" role="alert" hidden></div>
-
-        <section class="node-summary" aria-label="Local node status">
-          <div>
-            <span>Chain</span>
-            <strong id="chainValue">—</strong>
-            <small id="syncValue">Waiting for observation</small>
+    <main class="wrap" id="content" tabindex="-1">
+      <div class="title-line">
+        <h1 id="pageTitle">Network overview</h1>
+        <div class="tools source">
+          <button id="source" aria-label="Node details" aria-expanded="false" aria-controls="sourceDetails">
+            <span id="liveState" role="status"><i></i><span id="liveLabel">Connecting</span></span>
+            <span id="chainValue"></span><span data-icon="down"></span>
+          </button>
+          <button id="liveToggle" aria-pressed="false" title="Pause updates" aria-label="Pause updates" data-icon="pause"></button>
+          <button id="refreshButton" title="Refresh" aria-label="Refresh" data-icon="refresh"></button>
+          <div id="sourceDetails" class="panel" hidden>
+            <strong id="sourceChain"></strong>
+            <span id="syncValue"></span>
+            <span id="consensusValue"></span>
+            <span id="mempoolValue"></span>
+            <span id="observedAt"></span>
+            <a href="#network">View node and peers</a>
+            <button id="mobileRefresh">Refresh now</button>
           </div>
-          <div>
-            <span>Height</span>
-            <strong id="heightValue" class="tabular">—</strong>
-            <small id="consensusValue">Consensus unavailable</small>
+        </div>
+      </div>
+      <div class="error-message" id="errorMessage" role="alert" hidden></div>
+      <section class="metrics" id="metrics" aria-label="Network totals">
+        <a href="#explore"><span data-icon="layers"></span><strong id="areaCount">—</strong> areas</a>
+        <a href="#feed"><span data-icon="file"></span><strong id="researchCount">—</strong> contributions</a>
+        <a href="#graph"><span data-icon="edges"></span><strong id="relationCount">—</strong> relations</a>
+        <a href="#network"><span data-icon="box"></span> Block <strong id="heightValue">—</strong></a>
+        <a href="#network"><span data-icon="network"></span><strong id="peerValue">—</strong> <span id="peerLabel">peers</span></a>
+      </section>
+      <section id="workspace" data-view-panel="overview graph">
+        <div id="mapPanel" class="map-panel">
+          <div class="map-head">
+            <div class="switch" aria-label="Map scope" role="group">
+              <button id="research" aria-pressed="true">Research</button>
+              <button id="proofs" aria-pressed="false" hidden>Lean</button>
+              <button id="areas" aria-pressed="false">All areas</button>
+            </div>
+            <div class="map-options">
+              <label class="filter"><span data-icon="filter"></span><select id="kindFilter" aria-label="Filter contribution type">
+                <option value="all">All types</option>
+              </select><span data-icon="down"></span></label>
+              <button id="expand" aria-label="Expand graph" title="Expand graph" data-icon="expand"></button>
+            </div>
           </div>
-          <div>
-            <span>Peers</span>
-            <strong id="peerValue" class="tabular">—</strong>
-            <small>Direct connections</small>
+          <div class="map-wrap">
+            <canvas id="map" tabindex="0" aria-label="Research map. Arrow keys select nodes, Enter opens details, plus and minus zoom."></canvas>
+            <div id="mapEmpty" hidden></div>
+            <div id="mapTip" role="status" hidden></div>
+            <div class="zoom">
+              <button id="in" title="Zoom in" aria-label="Zoom in" data-icon="plus"></button>
+              <button id="out" title="Zoom out" aria-label="Zoom out" data-icon="minus"></button>
+              <button id="fitGraph" title="Fit graph" aria-label="Fit graph" data-icon="fit"></button>
+            </div>
           </div>
-          <div>
-            <span>Knowledge</span>
-            <strong id="graphValue" class="tabular">—</strong>
-            <small id="mempoolValue">Mempool unavailable</small>
+          <div class="legend" id="legend"></div>
+          <div class="timeline">
+            <button id="play" data-icon="play">Replay</button>
+            <div class="scrub">
+              <canvas id="activity" aria-hidden="true"></canvas>
+              <input type="range" min="0" max="1" value="1" id="block" aria-label="Replay up to block">
+            </div>
+            <button id="end" title="Return to latest block">Latest</button>
           </div>
+        </div>
+        <aside class="recent panel">
+          <div class="panel-title"><h2 id="recentTitle">Latest research</h2><a href="#feed" class="more">View feed<span data-icon="right"></span></a></div>
+          <div id="recentList"></div>
+        </aside>
+        <section id="proofSummary" class="panel"></section>
+        <section class="panel" id="topics">
+          <div class="panel-title"><h2>Research by area</h2><a class="more" href="#explore">Explore<span data-icon="right"></span></a></div>
+          <div id="topicList"></div>
         </section>
+      </section>
 
-        <section class="view" id="feedView" data-view-panel="feed">
-          <div class="view-heading">
-            <div>
-              <p class="eyebrow">Committed activity</p>
-              <h1>Network feed</h1>
-              <p>Atomic transactions, ordered by their consensus position.</p>
-            </div>
-            <span class="provenance">Consensus-derived · read only</span>
-          </div>
-          <div class="feed-layout">
-            <div>
-              <div class="feed-list" id="feedList"></div>
-              <button class="load-older" type="button" id="loadOlder" hidden>
-                Load older activity
-              </button>
-            </div>
-            <aside class="detail-panel sticky-detail" id="feedDetail">
-              <div class="empty-state">Select a contribution to read it and its discussion.</div>
-            </aside>
-          </div>
-        </section>
+      <section data-view-panel="feed" hidden>
+        <div class="feed-list" id="feedList"></div>
+        <button class="secondary load" id="loadOlder" hidden>Load older activity</button>
+      </section>
+      <section data-view-panel="explore" class="panel catalog" hidden>
+        <nav class="breadcrumbs" id="exploreBreadcrumbs" aria-label="Knowledge path"></nav>
+        <div id="exploreCatalog"></div>
+      </section>
+      <section data-view-panel="lean" id="leanView" hidden></section>
+      <section data-view-panel="saved" class="panel" id="savedView" hidden></section>
+      <section data-view-panel="network" hidden>
+        <p class="hint">Direct connections observed by this node. Select a peer to inspect its connection.</p>
+        <div class="network-layout">
+          <div class="panel" id="peerGraph" aria-label="Direct peer graph"></div>
+          <aside class="panel" id="networkDetail"></aside>
+        </div>
+        <div id="peerList"></div>
+      </section>
+    </main>
 
-        <section class="view" id="exploreView" data-view-panel="explore" hidden>
-          <div class="view-heading">
-            <div>
-              <p class="eyebrow">Knowledge catalog</p>
-              <h1>Explore mathematics</h1>
-              <p>Browse areas, problems, mathematical work, and discussion.</p>
-            </div>
-            <span class="provenance">Locally indexed consensus</span>
-          </div>
-          <div class="explore-layout">
-            <section class="catalog-panel">
-              <nav class="breadcrumbs" id="exploreBreadcrumbs" aria-label="Knowledge path"></nav>
-              <div class="catalog-content" id="exploreCatalog"></div>
-            </section>
-            <aside class="detail-panel" id="exploreDetail">
-              <div class="empty-state">Choose an area or contribution to begin.</div>
-            </aside>
-          </div>
-        </section>
-
-        <section class="view" id="graphView" data-view-panel="graph" hidden>
-          <div class="view-heading graph-heading">
-            <div>
-              <p class="eyebrow">Structure</p>
-              <h1>Knowledge graph</h1>
-              <p>One deterministic presentation tree with every committed relation retained.</p>
-            </div>
-            <div class="graph-controls">
-              <label for="kindFilter">Show</label>
-              <select id="kindFilter">
-                <option value="all">All contribution kinds</option>
-              </select>
-              <button type="button" id="fitGraph">Fit graph</button>
-            </div>
-          </div>
-          <div class="graph-layout">
-            <div class="knowledge-stage" id="knowledgeGraph" aria-label="Committed knowledge graph"></div>
-            <aside class="detail-panel graph-detail" id="graphDetail">
-              <div class="empty-state">Select a node to inspect its content and relations.</div>
-            </aside>
-          </div>
-          <div class="legend">
-            <span><i class="legend-node area-node"></i>Area</span>
-            <span><i class="legend-node problem-node"></i>Problem</span>
-            <span><i class="legend-node work-node"></i>Mathematical work</span>
-            <span><i class="legend-node discourse-node"></i>Review and discussion</span>
-            <span><i class="legend-line real-relation-line"></i>Committed relation</span>
-          </div>
-        </section>
-
-        <section class="view" id="networkView" data-view-panel="network" hidden>
-          <div class="view-heading">
-            <div>
-              <p class="eyebrow">Local observation</p>
-              <h1>Peer network</h1>
-              <p>This node and its authenticated direct connections; it is not a global topology.</p>
-            </div>
-            <span class="provenance">Observed + peer-reported</span>
-          </div>
-          <div class="network-layout">
-            <div class="peer-stage" id="peerGraph" aria-label="Direct peer graph"></div>
-            <aside class="detail-panel" id="networkDetail"></aside>
-          </div>
-          <div class="legend">
-            <span><i class="legend-node local-node"></i>Local node</span>
-            <span><i class="legend-node peer-node"></i>Direct peer</span>
-            <span><i class="legend-line outbound-line"></i>Outbound</span>
-            <span><i class="legend-line inbound-line"></i>Inbound</span>
-          </div>
-        </section>
-
-        <footer>
-          <span id="observedAt">No snapshot observed</span>
-          <span>Knowledge is consensus-derived. Peer metadata is local or peer-reported.</span>
-        </footer>
-      </main>
-    </div>
-
+    <dialog id="reader" aria-labelledby="readerTitle">
+      <div class="dialog-bar">
+        <button id="back" aria-label="Previous contribution" data-icon="left"></button>
+        <span id="readerTitle">Contribution</span>
+        <button id="locate" aria-label="Locate on graph" title="Locate on graph" data-icon="edges"></button>
+        <button id="bookmark" aria-label="Save contribution" data-icon="save"></button>
+        <button id="closeReader" autofocus aria-label="Close contribution" data-icon="close"></button>
+      </div>
+      <div class="reader-content">
+        <div id="details"></div>
+        <details id="neighborhood">
+          <summary>Relation tree</summary>
+          <div class="knowledge-stage" id="knowledgeGraph" aria-label="Contribution neighborhood"></div>
+          <p class="hint" id="treeNote"></p>
+        </details>
+      </div>
+    </dialog>
+    <dialog id="searchDialog" aria-label="Search contributions">
+      <div class="dialog-bar">
+        <span data-icon="search"></span>
+        <input type="search" id="query" autofocus placeholder="Search titles, areas or references" aria-label="Search titles, areas or references">
+        <button id="closeSearch" aria-label="Close search" data-icon="close"></button>
+      </div>
+      <div id="results"></div>
+    </dialog>
     <!-- Vendored: markdown-it 15.0.1, DOMPurify 3.4.14, KaTeX 0.18.4, Cytoscape.js 3.34.2. -->
     <script src="/vendor/markdown-it/markdown-it.min.js" defer></script>
     <script src="/vendor/dompurify/purify.min.js" defer></script>
