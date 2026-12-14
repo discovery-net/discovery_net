@@ -189,7 +189,7 @@ h2,
 }
 .brand {
   justify-self: start;
-  color: var(--ink);
+  color: #fff;
   flex: none;
 }
 .mark {
@@ -198,13 +198,13 @@ h2,
   height: auto;
 }
 .brand-symbol {
-  fill: var(--accent);
+  fill: #91adff;
 }
 html[data-theme="light"] .brand {
-  color: #10141b;
+  color: #151c2d;
 }
 html[data-theme="light"] .brand-symbol {
-  fill: #2247ed;
+  fill: #2852e9;
 }
 .tabs {
   gap: clamp(20px, 2.25vw, 44px);
@@ -1936,9 +1936,6 @@ code {
   }
 }
 @media (max-width: 420px) {
-  .mark {
-    width: 151px;
-  }
   .bar .tools button,
   .bar .tools a {
     min-width: 33px;
