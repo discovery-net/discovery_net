@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,7 +29,10 @@ from discovery_net.knowledge_graph import (
 from discovery_net.node import (
     ArtifactLedgerEntry,
     ArtifactLedgerSnapshot,
+    LocalArtifactLedger,
     SQLiteArtifactLedgerStore,
+    TransactionCode,
+    TransactionValidator,
 )
 from discovery_net.submission import (
     ArtifactSubmitter,
@@ -37,7 +41,7 @@ from discovery_net.submission import (
     SubmissionReceipt,
 )
 from discovery_net.verification import LeanVerifier
-from discovery_net.wire import artifact_ref, sign_artifact, sign_transaction
+from discovery_net.wire import artifact_ref, encode_transaction, sign_artifact, sign_transaction
 
 PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 TRANSACTION_HASH = "A" * 64
@@ -519,6 +523,69 @@ def test_cli_verify_checks_a_committed_lean_proof_against_local_ledger(
     assert payload["status"] == "verified"
     assert payload["declaration"] == "two_plus_two"
     assert payload["axioms"] == []
+
+
+def test_mathlib_statement_and_proof_on_existing_ledger_format(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def entry(
+        index: int, name: str, role: LeanRole, source: str, target: ArtifactRef | None = None
+    ) -> ArtifactLedgerEntry:
+        path = f"Primes/{name}.lean"
+        return _ledger_entry(
+            Contribution(
+                kind=ContributionKind.FORMALIZATION,
+                title=name,
+                body="",
+                created_at=datetime(2026, 12, 13, tzinfo=UTC),
+                files=(SourceFile(path=path, content=source),),
+                lean=LeanSpec(
+                    toolchain="leanprover/lean4:v4.36.0",
+                    role=role,
+                    entrypoint=path,
+                    declaration=name,
+                    target=target,
+                ),
+            ),
+            transaction_index=index,
+        )
+
+    statement = entry(
+        0,
+        "claim",
+        LeanRole.STATEMENT,
+        "import Mathlib.Data.Nat.Prime.Basic\ntheorem claim : Nat.Prime 17 := by sorry\n",
+    )
+    target = artifact_ref(statement.transaction.envelopes[0])
+    proof = entry(
+        1,
+        "proof17",
+        LeanRole.PROOF,
+        "import Mathlib.Tactic.NormNum.Prime\ntheorem proof17 : Nat.Prime 17 := by norm_num\n",
+        target,
+    )
+    validator = TransactionValidator(expected_chain_id="discovery-net-devnet")
+    ledger = LocalArtifactLedger()
+    for item in (statement, proof):
+        result = validator.validate(encode_transaction(item.transaction), ledger)
+        assert result.code == TransactionCode.ACCEPTED
+        ledger, _ = ledger.append_transaction(item)
+
+    root = os.environ.get("DISCOVERY_NET_TEST_MATHLIB")
+    if not root:
+        pytest.skip("set DISCOVERY_NET_TEST_MATHLIB to the pinned checkout for kernel replay")
+    ledger_path = tmp_path / "mathlib.sqlite"
+    SQLiteArtifactLedgerStore(path=ledger_path).save(
+        ArtifactLedgerSnapshot(height=1, entries=(statement, proof))
+    )
+    ref = artifact_ref(proof.transaction.envelopes[0])
+    args = ("verify", "--require-verified", "--ledger-path", str(ledger_path), ref)
+    assert main((*args, "--mathlib-root", root)) == 0
+    result_json = json.loads(capsys.readouterr().out)
+    assert result_json["status"] == "verified"
+    assert result_json["target"] == target
+    assert result_json["undischarged_assumptions"] == []
+    assert set(result_json["axioms"]) <= {"propext", "Quot.sound", "Classical.choice"}
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="lean executable is not installed")

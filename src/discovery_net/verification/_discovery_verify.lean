@@ -18,11 +18,14 @@ private def forbiddenExtensions : Std.HashSet Name :=
     `Lean.builtinInitAttr
   ]
 
-private def isTrustedSysrootModule (modName : Name) : Bool :=
-  match modName.getRoot with
-  | `Init => true
-  | `Std => true
-  | _ => false
+-- Import names come from untrusted module headers. Each component must be a single
+-- path segment before Lean resolves it in a trusted library directory.
+private def safeModuleName : Name → Bool
+  | .anonymous => true
+  | .num .. => false
+  | .str parent part =>
+    !part.isEmpty && part != "." && part != ".." &&
+      !part.contains '/' && !part.contains '\\' && !part.contains '\x00' && safeModuleName parent
 
 private def parseName (s : String) : Name :=
   s.toName
@@ -70,18 +73,6 @@ private def checkForbiddenExtensions (md : ModuleData) (modName : Name) : Except
     if forbiddenExtensions.contains extName && !entries.isEmpty then
       throw s!"module '{modName}' uses forbidden attribute/extension '{extName}'"
 
-private def checkImports (md : ModuleData) (modName : Name) (allowedWorkspace : Std.HashSet Name) :
-    Except String (Array Name) := do
-  let mut sysroot : Array Name := #[]
-  for imp in md.imports do
-    if isTrustedSysrootModule imp.module then
-      sysroot := sysroot.push imp.module
-    else if allowedWorkspace.contains imp.module then
-      pure ()
-    else
-      throw s!"module '{modName}' imports disallowed module '{imp.module}'"
-  return sysroot
-
 private def readFullModuleData (path : String) :
     IO (Except String (ModuleData × Array ModuleData)) := do
   let mFile := System.FilePath.mk path
@@ -98,7 +89,9 @@ private def readFullModuleData (path : String) :
   | some (priv, _) => return .ok (priv, allMds)
   | none => return .error s!"module '{path}' failed to load .olean.private companion data"
 
-private def collectSysrootImports (oleans : Array OleanEntry) : IO (Except String (Array Import)) := do
+private def loadTrustedImports (req : Json) (oleans : Array OleanEntry) :
+    IO (Except String (Environment × Std.HashSet Name)) := do
+  let mathlib := (req.getObjValAs? Bool "mathlib").toOption.getD false
   let mut seen : Std.HashSet Name := Std.HashSet.ofList [`Init]
   let mut imports : Array Import := #[{ module := `Init }]
   for entry in oleans do
@@ -107,15 +100,21 @@ private def collectSysrootImports (oleans : Array OleanEntry) : IO (Except Strin
     | .ok (_, allMds) =>
       for md in allMds do
         for imp in md.imports do
-          if isTrustedSysrootModule imp.module && !seen.contains imp.module then
+          let root := imp.module.getRoot
+          let trusted := root == `Init || root == `Std || (mathlib && root == `Mathlib)
+          if trusted && !seen.contains imp.module then
+            unless safeModuleName imp.module do
+              return .error s!"invalid library module name '{imp.module}'"
             seen := seen.insert imp.module
             imports := imports.push { module := imp.module }
-  return .ok imports
+  -- Do not extend the direct import allowlist with transitive dependencies of Mathlib.
+  let env ← importModules imports {} 0 (loadExts := false)
+  return .ok (env, seen)
 
 private def replayOleanIntoEnv
     (env : Environment)
     (entry : OleanEntry)
-    (allowedWorkspace : Std.HashSet Name)
+    (allowedImports : Std.HashSet Name)
     (enforceUserRules : Bool)
     (skipDecl? : Option Name := none) :
     IO (Except String (Environment × Array ConstantInfo × Option ConstantInfo)) := do
@@ -126,8 +125,9 @@ private def replayOleanIntoEnv
   for partMd in allMds do
     if let .error err := checkForbiddenExtensions partMd entry.moduleName then
       return .error err
-    if let .error err := checkImports partMd entry.moduleName allowedWorkspace then
-      return .error err
+    for imp in partMd.imports do
+      unless allowedImports.contains imp.module do
+        return .error s!"module '{entry.moduleName}' imports disallowed module '{imp.module}'"
   let mut safeDefnNames : Std.HashSet Name := {}
   for c in md.constants do
     match c with
@@ -491,15 +491,13 @@ private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit :
     | failJson resp? "invalid allowed_assumptions"
 
   initSearchPath (System.FilePath.mk sysroot)
-  let sysrootImports ←
-    match ← collectSysrootImports (depOleans ++ selfOleans) with
+  let (baseEnv, trusted) ←
+    match ← loadTrustedImports req (depOleans ++ selfOleans) with
     | .error err =>
       failJson resp? err
       return
     | .ok imps => pure imps
-  let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
-
-  match ← replaySequence baseEnv depOleans {} false with
+  match ← replaySequence baseEnv depOleans trusted false with
   | .error err => failJson resp? err
   | .ok (depEnv, allowedMods, _) =>
     match ← replaySequence depEnv selfOleans allowedMods true with
@@ -542,15 +540,13 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
 
   initSearchPath (System.FilePath.mk sysroot)
   let allOle := depOleans ++ helperOleans ++ #[entrypointOlean]
-  let sysrootImports ←
-    match ← collectSysrootImports allOle with
+  let (baseEnv, trusted) ←
+    match ← loadTrustedImports req allOle with
     | .error err =>
       failJson resp? err
       return
     | .ok imps => pure imps
-  let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
-
-  match ← replaySequence baseEnv depOleans {} false with
+  match ← replaySequence baseEnv depOleans trusted false with
   | .error err => failJson resp? err
   | .ok (depEnv, allowedAfterDeps, _) =>
     match ← replaySequence depEnv helperOleans allowedAfterDeps true with
@@ -718,17 +714,15 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
     targetSelfOleans := tSelf
     targetDeclName := parseName tDecl
 
-  let allForSysroot := depOleans ++ selfOleans ++ targetDepOleans ++ targetSelfOleans
-  let sysrootImports ←
-    match ← collectSysrootImports allForSysroot with
+  let allOleans := depOleans ++ selfOleans ++ targetDepOleans ++ targetSelfOleans
+  let (baseEnv, trusted) ←
+    match ← loadTrustedImports req allOleans with
     | .error err =>
       failJson resp? err
       return
     | .ok imps => pure imps
-  let baseEnv ← importModules sysrootImports {} 0 (loadExts := false)
-
   -- Step 1: Verify Proof artifact in complete isolation
-  match ← replaySequence baseEnv depOleans {} false with
+  match ← replaySequence baseEnv depOleans trusted false with
   | .error err => failJson resp? err
   | .ok (depEnv, allowedAfterDeps, _) =>
     match ← replaySequence depEnv selfOleans allowedAfterDeps true with
@@ -810,7 +804,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
         return
 
       -- Step 2: Independently replay Target statement & run kernel-checked comparison in envCheck
-      match ← replaySequence baseEnv targetDepOleans {} false with
+      match ← replaySequence baseEnv targetDepOleans trusted false with
       | .error err => failJson resp? s!"target dependency replay failed: {err}"
       | .ok (tDepEnv, tAllowedAfterDeps, _) =>
         match ← replaySequence tDepEnv targetSelfOleans tAllowedAfterDeps true with
@@ -841,7 +835,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
                 seenDepMods := seenDepMods.insert dep.moduleName dep.path
                 mergedDeps := mergedDeps.push dep
 
-          match ← replaySequence baseEnv mergedDeps {} false with
+          match ← replaySequence baseEnv mergedDeps trusted false with
           | .error err => failJson resp? s!"check environment dependency replay failed: {err}"
           | .ok (checkEnv0, _, _) =>
             let tLocalMap ←

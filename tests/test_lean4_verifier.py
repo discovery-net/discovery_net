@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -77,6 +78,76 @@ def _register(
     ref = artifact_ref(envelope)
     store[ref] = contribution
     return ref
+
+
+def test_mathlib_requires_a_configured_build(
+    verifier: LeanVerifier, toolchain: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store: dict[ArtifactRef, Contribution] = {}
+    ref = _register(
+        store,
+        kind=ContributionKind.THEOREM,
+        title="Two is prime",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(
+            SourceFile(
+                path="Primes.lean",
+                content=(
+                    "import Mathlib.Data.Nat.Prime.Basic\n"
+                    "theorem two : Nat.Prime 2 := Nat.prime_two\n"
+                ),
+            ),
+        ),
+        entrypoint="Primes.lean",
+        declaration="two",
+    )
+    if root := os.environ.get("DISCOVERY_NET_TEST_MATHLIB"):
+        monkeypatch.setenv("LEAN_PATH", str(Path(root) / ".lake/build/lib/lean"))
+    missing = verifier.verify(ref, store)
+    assert missing.status is VerificationStatus.UNVERIFIABLE
+    assert "--mathlib-root" in (missing.reason or "")
+    with LeanVerifier(mathlib_root=tmp_path) as invalid:
+        result = invalid.verify(ref, store)
+        assert result.status is VerificationStatus.UNVERIFIABLE
+        assert "Mathlib" in (result.reason or "")
+
+
+def test_mathlib_trust_boundary(toolchain: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from discovery_net.verification._mathlib import MATHLIB_REVISIONS, load_mathlib
+
+    root = os.environ.get("DISCOVERY_NET_TEST_MATHLIB")
+    if not root:
+        pytest.skip("set DISCOVERY_NET_TEST_MATHLIB to the pinned Mathlib checkout")
+    store: dict[ArtifactRef, Contribution] = {}
+    with LeanVerifier(mathlib_root=Path(root)) as enabled:
+        for path, imports, expected in (
+            ("mathlib/Fake.lean", "", "shadows"),
+            ("Batteries.lean", "", "shadows"),
+            ("Extra.lean", "import Aesop\n", "disallowed module"),
+            ("Invalid.lean", "import Mathlib.Data.Nat.Prime.Basic\n", "sorryAx"),
+        ):
+            ref = _register(
+                store,
+                kind=ContributionKind.PROOF_ATTEMPT,
+                title=path,
+                toolchain=toolchain,
+                role=LeanRole.PROOF,
+                files=(
+                    SourceFile(path=path, content=imports + "theorem claim : True := by sorry\n"),
+                ),
+                entrypoint=path,
+                declaration="claim",
+            )
+            result = enabled.verify(ref, store)
+            assert result.status is VerificationStatus.FAILED
+            assert expected in (result.reason or "")
+
+    with pytest.raises(ValueError, match="no pinned Mathlib"):
+        load_mathlib(Path(root), "0.0.0")
+    monkeypatch.setitem(MATHLIB_REVISIONS, "4.36.0", "0" * 40)
+    with pytest.raises(ValueError, match=r"expected .* at .*found"):
+        load_mathlib(Path(root), "4.36.0")
 
 
 # ---------------------------------------------------------------------------

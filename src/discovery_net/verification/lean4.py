@@ -39,6 +39,7 @@ from discovery_net.verification._checker_source import (
     CHECKER_RUNNER_SOURCE,
     load_checker_lean_source,
 )
+from discovery_net.verification._mathlib import MathlibInstallation, load_mathlib
 from discovery_net.wire import artifact_ref as envelope_artifact_ref
 from discovery_net.wire import decode_payload
 
@@ -208,6 +209,11 @@ class _ToolchainInfo:
     checker_dir: Path
     checker_runner: Path
     checker_executable: Path | None
+    mathlib: MathlibInstallation | None
+
+    @property
+    def library_paths(self) -> tuple[Path, ...]:
+        return self.mathlib.libraries if self.mathlib else ()
 
 
 @dataclass(slots=True)
@@ -234,6 +240,7 @@ class LeanVerifier:
         "_checker_finalizer",
         "_checker_tempdir",
         "_lean_binary",
+        "_mathlib_root",
         "_timeout_seconds",
         "_toolchain_info",
         "_total_timeout_seconds",
@@ -243,6 +250,7 @@ class LeanVerifier:
         self,
         *,
         lean_binary: str = "lean",
+        mathlib_root: Path | None = None,
         timeout_seconds: float = 60.0,
         total_timeout_seconds: float = 300.0,
         allow_unsandboxed: bool = False,
@@ -266,6 +274,7 @@ class LeanVerifier:
         if not isinstance(allow_unsandboxed, bool):
             raise TypeError("allow_unsandboxed must be a bool")
         self._lean_binary = lean_binary
+        self._mathlib_root = mathlib_root
         self._timeout_seconds = float(timeout_seconds)
         self._total_timeout_seconds = float(total_timeout_seconds)
         self._allow_unsandboxed = allow_unsandboxed
@@ -853,7 +862,9 @@ class LeanVerifier:
         _require_matching_toolchain(spec.toolchain, toolchain.version)
 
         # Enforce unique `.lean` module paths and toolchain consistency across closure
-        self._check_closure_invariants(reference, session.lookup, expected_toolchain=spec.toolchain)
+        self._check_closure_invariants(
+            reference, session.lookup, expected_toolchain=spec.toolchain, mathlib=toolchain.mathlib
+        )
 
         next_stack = stack | {reference}
 
@@ -1066,6 +1077,7 @@ class LeanVerifier:
         lookup: ContributionLookup,
         *,
         expected_toolchain: str,
+        mathlib: MathlibInstallation | None,
     ) -> None:
         visited: set[ArtifactRef] = set()
         seen_paths: dict[str, tuple[ArtifactRef, str]] = {}
@@ -1093,6 +1105,12 @@ class LeanVerifier:
                     validate_lean_module_path(source_file.path)
                 except ValueError as error:
                     raise _VerificationFailure(str(error)) from error
+                if mathlib is not None:
+                    root = _path_to_module(source_file.path).partition(".")[0]
+                    if root.casefold() in mathlib.reserved_roots:
+                        raise _VerificationFailure(
+                            f"'{source_file.path}' shadows a trusted Mathlib package"
+                        )
                 folded = source_file.path.casefold()
                 previous = seen_paths.get(folded)
                 if previous is not None and previous[0] != ref:
@@ -1149,9 +1167,9 @@ class LeanVerifier:
             _set_tree_readonly(ro_deps_dir)
             try:
                 compiled: list[_OleanEntry] = []
-                lean_path = os.pathsep.join((str(toolchain.libdir), str(ro_deps_dir), str(out_dir)))
+                search_dirs = (toolchain.libdir, *toolchain.library_paths, ro_deps_dir, out_dir)
                 clean_env = _clean_subprocess_env(
-                    lean_path=lean_path,
+                    lean_path=os.pathsep.join(map(str, search_dirs)),
                     home_dir=home_dir,
                     tmp_dir=tmp_dir,
                 )
@@ -1175,6 +1193,7 @@ class LeanVerifier:
                         writable_dir=work_dir,
                         ro_deps_dir=ro_deps_dir,
                         sysroot=toolchain.sysroot,
+                        library_paths=toolchain.library_paths,
                         allow_unsandboxed=self._allow_unsandboxed,
                     )
                     self._run_lean_process(
@@ -1230,13 +1249,14 @@ class LeanVerifier:
         request_path = work_dir / "checker_request.json"
         response_path = work_dir / "checker_response.json"
         request_payload = dict(payload)
+        request_payload["mathlib"] = toolchain.mathlib is not None
         request_payload["response_path"] = str(response_path)
         request_path.write_text(json.dumps(request_payload), encoding="utf-8")
         home_dir = work_dir / "checker_home"
         home_dir.mkdir(parents=True, exist_ok=True)
-        lean_path = os.pathsep.join((str(toolchain.libdir), str(toolchain.checker_dir)))
+        search_dirs = (toolchain.libdir, toolchain.checker_dir, *toolchain.library_paths)
         clean_env = _clean_subprocess_env(
-            lean_path=lean_path,
+            lean_path=os.pathsep.join(map(str, search_dirs)),
             home_dir=home_dir,
             shared_lib_dir=toolchain.libdir,
         )
@@ -1286,6 +1306,12 @@ class LeanVerifier:
         if match is None:
             raise _UnverifiableError(f"could not parse Lean version from: {version_out.strip()}")
         version = match.group(1)
+        mathlib = None
+        if self._mathlib_root is not None:
+            try:
+                mathlib = load_mathlib(self._mathlib_root, version)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                raise _UnverifiableError(f"Mathlib unavailable: {error}") from error
         sysroot = Path(self._run_simple_lean_query(("--print-prefix",)).strip()).resolve()
         libdir = Path(self._run_simple_lean_query(("--print-libdir",)).strip()).resolve()
         direct_lean = sysroot / "bin" / "lean"
@@ -1392,6 +1418,7 @@ class LeanVerifier:
             checker_dir=checker_dir,
             checker_runner=checker_runner,
             checker_executable=checker_executable,
+            mathlib=mathlib,
         )
         return self._toolchain_info
 
@@ -1520,6 +1547,10 @@ class LeanVerifier:
                     f"Lean process timed out (CPU limit {cpu_limit}s) while {label}"
                 )
             details = (stderr or stdout).strip()
+            if self._mathlib_root is None and "unknown module prefix 'Mathlib'" in details:
+                raise _UnverifiableError(
+                    "Mathlib is unavailable. Pass --mathlib-root with a trusted pinned build."
+                )
             snippet = details[:600] if details else f"exit code {returncode}"
             if failure_is_unverifiable:
                 raise _UnverifiableError(f"Lean checker error while {label}: {snippet}")
@@ -1628,6 +1659,7 @@ def _wrap_with_os_sandbox(
     writable_dir: Path,
     ro_deps_dir: Path,
     sysroot: Path,
+    library_paths: tuple[Path, ...] = (),
     allow_unsandboxed: bool = False,
 ) -> tuple[str, ...]:
     """Run untrusted Lean compilation in an OS sandbox (fail closed unless opted out)."""
@@ -1636,6 +1668,7 @@ def _wrap_with_os_sandbox(
             writable_dir=writable_dir,
             ro_deps_dir=ro_deps_dir,
             sysroot=sysroot,
+            library_paths=library_paths,
         )
         return ("sandbox-exec", "-p", profile, *args)
     if sys.platform.startswith("linux") and shutil.which("bwrap") is not None:
@@ -1664,6 +1697,8 @@ def _wrap_with_os_sandbox(
         ro_deps_real = str(ro_deps_dir.resolve())
         writable_real = str(writable_dir.resolve())
         sysroot_real = str(sysroot.resolve())
+        for library in library_paths:
+            bwrap_args.extend(("--ro-bind", str(library), str(library)))
         bwrap_args.extend(
             (
                 "--ro-bind",
@@ -1693,14 +1728,16 @@ def _seatbelt_quote(path: Path) -> str:
     return f'"{escaped}"'
 
 
-def _macos_seatbelt_profile(*, writable_dir: Path, ro_deps_dir: Path, sysroot: Path) -> str:
+def _macos_seatbelt_profile(
+    *, writable_dir: Path, ro_deps_dir: Path, sysroot: Path, library_paths: tuple[Path, ...]
+) -> str:
     # Deny-default Seatbelt profile restricting untrusted Lean elaboration:
     # - Denies network access
-    # - Allows reading only system BSD runtime (`bsd.sb`), Lean sysroot, ro_deps, and work dir
+    # - Read access to the runtime, pinned libraries, upstream modules and work dir
     # - Allows writing ONLY inside `writable_dir` and `/dev/null`
     writable_real = writable_dir.resolve()
-    ro_deps_real = ro_deps_dir.resolve()
-    sysroot_real = sysroot.resolve()
+    readable = (sysroot.resolve(), *library_paths, ro_deps_dir.resolve(), writable_real)
+    read_rules = " ".join(f"(subpath {_seatbelt_quote(path)})" for path in readable)
     return "\n".join(
         (
             "(version 1)",
@@ -1708,12 +1745,7 @@ def _macos_seatbelt_profile(*, writable_dir: Path, ro_deps_dir: Path, sysroot: P
             '(import "bsd.sb")',
             "(deny network*)",
             "(allow process-exec process-fork)",
-            (
-                "(allow file-read* "
-                f"(subpath {_seatbelt_quote(sysroot_real)}) "
-                f"(subpath {_seatbelt_quote(ro_deps_real)}) "
-                f"(subpath {_seatbelt_quote(writable_real)}))"
-            ),
+            f"(allow file-read* {read_rules})",
             f'(allow file-write* (subpath {_seatbelt_quote(writable_real)}) (literal "/dev/null"))',
         )
     )

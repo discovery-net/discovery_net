@@ -35,9 +35,16 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy src tests
+      - name: Prepare pinned Mathlib modules for verification tests
+        run: |
+          git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mathlib4.git "$RUNNER_TEMP/mathlib4"
+          cd "$RUNNER_TEMP/mathlib4"
+          test "$(git rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+          lake exe cache get Mathlib.Tactic.NormNum.Prime
       - run: pytest
         env:
           DISCOVERY_NET_COMETBFT_BINARY: ${{ runner.temp }}/cometbft
+          DISCOVERY_NET_TEST_MATHLIB: ${{ runner.temp }}/mathlib4
 
   docker:
     runs-on: ubuntu-latest
