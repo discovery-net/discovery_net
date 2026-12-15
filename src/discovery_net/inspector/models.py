@@ -16,7 +16,13 @@ from pydantic import (
     field_validator,
 )
 
-from discovery_net.knowledge_graph import ContributionKind, RelationKind
+from discovery_net.knowledge_graph import (
+    ContributionKind,
+    LeanRole,
+    LeanSpec,
+    RelationKind,
+    SourceFile,
+)
 
 type NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 type PositiveInt = Annotated[int, Field(strict=True, gt=0)]
@@ -107,8 +113,8 @@ class InspectorNode(_InspectorModel):
     peers: tuple[InspectorPeer, ...]
 
 
-class InspectorContribution(_InspectorModel):
-    """A committed contribution projected for graph inspection."""
+class InspectorFeedContribution(_InspectorModel):
+    """Body and provenance included in the feed without the embedded source files."""
 
     artifact_ref: StrictStr
     kind: ContributionKind
@@ -122,11 +128,19 @@ class InspectorContribution(_InspectorModel):
     artifact_index: NonNegativeInt
 
 
+class InspectorContribution(InspectorFeedContribution):
+    """One full contribution, including its signed files and optional Lean contract."""
+
+    files: tuple[SourceFile, ...] = ()
+    lean: LeanSpec | None = None
+
+
 class InspectorContributionSummary(_InspectorModel):
     """Contribution metadata sufficient for topology and catalog views."""
 
     artifact_ref: StrictStr
     kind: ContributionKind
+    lean_role: LeanRole | None = None
     title: StrictStr
     created_at: AwareDatetime
     height: PositiveInt
@@ -175,7 +189,7 @@ class InspectorFeedTransaction(_InspectorModel):
 
     height: PositiveInt
     transaction_index: NonNegativeInt
-    contributions: tuple[InspectorContribution, ...]
+    contributions: tuple[InspectorFeedContribution, ...]
     relations: tuple[InspectorRelation, ...]
 
 

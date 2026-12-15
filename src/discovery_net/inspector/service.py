@@ -12,6 +12,7 @@ from discovery_net.indexing import IndexedArtifact, KnowledgeGraphIndex
 from discovery_net.inspector.models import (
     InspectorContribution,
     InspectorContributionSummary,
+    InspectorFeedContribution,
     InspectorFeedPage,
     InspectorFeedTransaction,
     InspectorKnowledgeGraph,
@@ -125,7 +126,7 @@ class InspectorService:
             return _feed_page(self._index, before=before, limit=limit)
 
     def contribution(self, artifact_ref: ArtifactRef) -> InspectorContribution | None:
-        """Return one full contribution body and provenance by artifact reference."""
+        """Return one signed contribution, including its source files and Lean contract."""
         if not isinstance(artifact_ref, str):
             raise TypeError("artifact_ref must be a string")
         node = self._observe_node()
@@ -134,7 +135,12 @@ class InspectorService:
             indexed = self._index.get(artifact_ref)
             if indexed is None or not isinstance(indexed.artifact, Contribution):
                 return None
-            return _contribution_view(indexed)
+            artifact = indexed.contribution_detail
+            return InspectorContribution(
+                **_feed_contribution(indexed).model_dump(),
+                files=artifact.files,
+                lean=artifact.lean,
+            )
 
     def _observe_node(self) -> NodeObservation:
         node = self._node_source.observe()
@@ -286,7 +292,7 @@ def _feed_transaction(
         height=position[0],
         transaction_index=position[1],
         contributions=tuple(
-            _contribution_view(indexed)
+            _feed_contribution(indexed)
             for indexed in artifacts
             if isinstance(indexed.artifact, Contribution)
         ),
@@ -299,12 +305,11 @@ def _feed_transaction(
 
 
 def _contribution_summary(indexed: IndexedArtifact) -> InspectorContributionSummary:
-    artifact = indexed.artifact
-    if not isinstance(artifact, Contribution):
-        raise TypeError("indexed artifact must be a Contribution")
+    artifact = indexed.contribution_detail
     return InspectorContributionSummary(
         artifact_ref=indexed.artifact_ref,
         kind=artifact.kind,
+        lean_role=artifact.lean.role if artifact.lean is not None else None,
         title=artifact.title,
         created_at=artifact.created_at,
         height=indexed.ledger_entry.height,
@@ -329,11 +334,9 @@ def _relation_summary(indexed: IndexedArtifact) -> InspectorRelationSummary:
     )
 
 
-def _contribution_view(indexed: IndexedArtifact) -> InspectorContribution:
-    artifact = indexed.artifact
-    if not isinstance(artifact, Contribution):
-        raise TypeError("indexed artifact must be a Contribution")
-    return InspectorContribution(
+def _feed_contribution(indexed: IndexedArtifact) -> InspectorFeedContribution:
+    artifact = indexed.contribution_detail
+    return InspectorFeedContribution(
         artifact_ref=indexed.artifact_ref,
         kind=artifact.kind,
         title=artifact.title,
