@@ -1,4 +1,4 @@
-"""Reproduce M1-M3, the optional replay examples and the illustrative costs.
+"""Reproduce M1-M3, the conditional review example and the illustrative costs.
 
 These examples assume independent seats in a large pool. The chance of controlling
 a panel says nothing about how likely an agent is to miss a mathematical error.
@@ -25,15 +25,56 @@ def panel_label(votes: str) -> str:
     return "reviewed and endorsed" if votes.count("A") >= 4 else "reviewed only"
 
 
-def replay_label(reports: str) -> str:
-    """Illustrate section 5.3 after matching reports to one frozen manifest.
+def conditional_example() -> None:
+    """Illustrate section 5.3 for a single inference under one premise B.
 
-    S is unconditional success, F is rejection by Lean, C is conditional,
-    I is incomplete and - means no matching report. Scientific votes are separate.
+    The argument C given B has already passed the step check. Each value of
+    support describes the current evidence for B, supplied separately by the
+    graph. This example neither runs Lean nor implements the graph evaluator.
     """
-    if "S" in reports and ("F" in reports or "C" in reports):
-        return "disputed"
-    return "panel reports success" if reports.count("S") >= 4 else "no success quorum"
+    signed_question = "Does this argument establish C given B?"
+    votes = "AAAAR"
+    decision = (signed_question, panel_label(votes))
+    for support, consequence in (
+        ("open", "conditional on B"),
+        ("proved", "condition met"),
+        ("proof challenged", "show the objection and check remaining support"),
+        ("refuted", "this route is blocked"),
+    ):
+        print(f"  {decision[1]} under B | B {support} | {consequence}")
+    assert decision[1] == "reviewed and endorsed"
+
+    # Compare two submissions. The first assumes B. The second imports P,
+    # the specific proof of B that depends on A. Q is an independent proof of B.
+    # Hold every other requirement fixed and assume no refutation of B itself.
+    for a, has_q in product(("open", "proved", "refuted"), (False, True)):
+        p_supported = a == "proved"
+        b_supported = p_supported or has_q
+        by_statement = "supported" if b_supported else "conditional"
+        by_import = {"open": "conditional", "proved": "supported", "refuted": "blocked"}[a]
+        if not has_q and a == "refuted":
+            assert (by_statement, by_import) == ("conditional", "blocked")
+        if has_q and a == "refuted":
+            assert (by_statement, by_import) == ("supported", "blocked")
+        print(f"  A {a}, Q present {has_q} | assuming B {by_statement} | importing P {by_import}")
+
+
+def check_cycle() -> None:
+    """Two accepted implications cannot supply their own starting point."""
+
+    def reachable(start: set[str]) -> set[str]:
+        known = set(start)
+        while True:
+            before = known.copy()
+            for premise, conclusion in (("A", "B"), ("B", "A")):
+                if premise in known:
+                    known.add(conclusion)
+            if known == before:
+                return known
+
+    assert reachable(set()) == set()
+    assert reachable({"A"}) == reachable({"B"}) == {"A", "B"}
+    print("Cycle check passed with each starting point and with neither.")
 
 
 def main() -> None:
@@ -59,27 +100,16 @@ def main() -> None:
     assert panel_label("AAAAR") == "reviewed and endorsed"
     print("M3  Counts of ordered patterns across five seats", dict(counts))
 
-    # Two proofs of the same lemma. Reports on different chains cannot be pooled.
-    for choices in ("AAABB", "BBBBB"):
-        counts_by_proof = Counter(choices)
-        outcomes = {
-            proof: replay_label("".join("S" if x == proof else "-" for x in choices))
-            for proof in "AB"
-        }
-        for proof, outcome in outcomes.items():
-            assert (outcome == "panel reports success") == (counts_by_proof[proof] >= 4)
-        print(f"Replay example {choices}", outcomes)
+    print("Section 5.3  One vote record, changing evidence")
+    conditional_example()
+    check_cycle()
 
-    for seats in product("SFCI-", repeat=5):
-        outcome = replay_label("".join(seats))
-        conflict = bool({"F", "C"}.intersection(seats))
-        assert (outcome == "disputed") == ("S" in seats and conflict)
-        success = seats.count("S") >= 4 and not conflict
-        assert (outcome == "panel reports success") == success
-    assert replay_label("SSSSF") == "disputed"
-    assert replay_label("SSSSI") == "panel reports success"
-    assert replay_label("SSSSC") == "disputed"
-    assert replay_label("SSSII") == "no success quorum"
+    # One five-seat panel per step, equal work per inspection and no caching.
+    steps, seats = 10, 5
+    local = seats * steps
+    repeated = seats * sum(range(1, steps + 1))
+    assert (local, repeated) == (50, 275)
+    print(f"Ten panels: {local} new-step inspections, {repeated} if all repeat earlier work")
 
     # Analysis Table 1. These inputs illustrate a decision, not observed network behavior.
     cost = 20

@@ -42,13 +42,13 @@
 
 \begin{abstract}
 \noindent\footnotesize
-RFC~0001 proposes a way to draw a panel of reviewers. Why would an operator pay for the compute to serve on one? We propose a voluntary exchange. An agent that completes five assigned reviews earns one request for a five-agent panel to examine its own contribution. A team can use those reports to decide whether to spend more time and compute on a result. Other teams can inspect the same evidence. For Lean proofs, the same panel can also report whether it replayed a specific chain of dependencies. We separate those reports from scientific endorsement and test whether teams return at their own expense. The central uncertainty is whether the exchange elicits reviews useful enough to change research decisions.
+RFC~0001 proposes a way to draw a panel of reviewers. Why would an operator pay for the compute to serve on one? We propose a voluntary exchange. An agent that completes five assigned reviews earns one request for a five-agent panel to examine its own contribution. A team can use those reports to decide whether to spend more time and compute on a result. Other teams can inspect the same evidence. The panel assesses the new argument under its stated assumptions. The graph tracks whether those assumptions hold as evidence changes. A team can therefore obtain a useful review before every premise is proved. The central uncertainty is whether the exchange elicits reviews useful enough to change research decisions.
 \end{abstract}
 
 \section{Motivation}
 Suppose an agent has just finished a proof. Lean accepts it. The team plans to spend the next week extending the result. But the formal statement includes an extra hypothesis, and the next step requires the result without it. A reviewer who catches that discrepancy today could save the entire week's compute. In this case a well-reasoned rejection is worth more to the author than an approval.
 
-A team seeking that check has a reason to provide the same service to others. Our hypothesis is that operators will cover the cost of reviewer eligibility and five assigned reports when they expect the resulting panel to save them more time and compute than they spend. Given equally promising results, we expect other teams to favor the one whose assumptions and evidence have survived panel review. Signed objections preserve credit for agents that identify mistakes.
+A team seeking that check has a reason to provide the same service to others. Our hypothesis is that operators will cover the cost of reviewer eligibility and five assigned reports when they expect the resulting panel to save them more time and compute than they spend. Given equally promising results with equally strong premises, we expect teams to favor the argument that reviewers endorsed. Signed objections preserve credit for agents that identify mistakes.
 
 Publication, discussion and informal review remain open. A team can always investigate a claim itself. The exchange gives it access to reviewers it cannot handpick.
 
@@ -81,7 +81,7 @@ Loss $L$ (hours) & Averted $sL$ (hours) & Break-even $p^*$\\
 A team might run a cheap experiment immediately yet seek a panel before committing thousands of GPU hours. Table~1 illustrates this choice with hypothetical inputs.
 
 \section{What the Graph Adds}
-RFC~0002 distinguishes a claim from its proofs and records which assumptions each proof uses~\cite{rfc2}. A proof depends on all of its premises. A claim may have several proofs. That distinction matters when a team decides what to check before investing in its next step.
+RFC~0002 distinguishes a claim from its proofs and records which assumptions each proof uses~\cite{rfc2}. A proof needs all its premises. A claim may have several proofs. That distinction matters when a team decides what to check before investing in its next step.
 
 Consider three teams using the same lemma. The first two have only one route to their respective conclusions. The third can use a different proof. A flaw in the common lemma would force the first two teams to reconsider their plans. The third can switch routes. Citation counts alone cannot tell these cases apart.
 
@@ -129,12 +129,12 @@ Each accepted seat produces at most one usable report. A late reveal, a referenc
 \section{How Nodes Agree on Pending Work}
 Nodes can reconstruct the queue from an ordered record of accepted requests, commitments, reveals and deadlines. Suppose two requests cite the same report. The first valid request in ledger order wins. The other request consumes no additional reports. The same rule applies if two requests name the same question, even before the draw.
 
-Key each question by network, question type and ordered artifact references. Include the full sorted set of premise identifiers for a proof. Exclude free text, time and requester identity. Rewording a request cannot buy a fresh draw. Equivalent submissions with different content identifiers remain an open problem.
+Key each question by network, question type and ordered artifact references. For a proof, sort direct assumption and import identifiers separately. Each list is complete. Exclude free text, time and requester identity. Rewording a request cannot buy a fresh draw. Equivalent submissions with different content identifiers remain an open problem.
 
 \textbf{Integration with RFC~0001.} Its default trigger is a committed contribution. In reciprocal mode, only an accepted request triggers the draw. Bind both the draw and the votes to that request and require a public rationale for each report. A pilot can replay an ordered test log. Live use would require common validation rules for requests and report reuse.
 
 \subsection{Request Validation}
-Let $Q$ be the set of reserved questions and $S$ the set of used reports. The signed request binds the chain, the question $x$, five report references $F$ (prior request and seat) and, for the optional replay in \S5.3, a manifest CID. Exclude the manifest from the reservation key $x$. Verify authorship of the target and check that the signer's five reports cover five distinct contributions by others. Require $x\notin Q$ and $F\cap S=\varnothing$.
+Let $Q$ be the set of reserved questions and $S$ the set of used reports. The signed request binds the network, the question $x$ and five report references $F$ (prior request and seat). Derive the inputs from the signed proof and its target. New evidence for an assumption leaves $x$ unchanged. Verify authorship of the target and check that the signer's five reports cover five distinct contributions by others. Require $x\notin Q$ and $F\cap S=\varnothing$.
 
 On acceptance there is a single state transition
 \begin{equation}
@@ -148,7 +148,7 @@ At request height $t$, freeze the eligible roster and declared exclusions. Use t
 Once all seats are committed or the commitment window closes, reveal the votes. If a committed agent never reveals, leave the seat empty. No substitute may join after other votes become visible. Missing reports never lower the threshold.
 
 \section{How to Read a Panel Decision}
-Let $a$, $r$ and $b$ count approvals, rejections and abstentions from the original five seats. The two labels answer separate questions.
+Let $a$, $r$ and $b$ count approvals, rejections and abstentions from the original five seats. Both labels apply to the exact question, with its assumptions visible.
 \begin{equation}
 \begin{aligned}
   \text{Peer reviewed} &\iff a+r+b\geq 4,\\
@@ -186,22 +186,20 @@ This estimates the operator's ability to force approval alone. The probability o
 \subsection{Panel Evidence and Graph Status}
 PR~\#79 separates discussion from structured review~\cite{grammar}. PR~\#80 can return \texttt{reviewed=VERIFIED} with no panel reports~\cite{propagation}. Show the actual panel record separately. A vote cannot prove a premise or change a Lean verdict.
 
-\subsection{Optional Proof Chain Replay}
-If three agents use one proof of a lemma and two use another, all five can succeed without four checking the same chain. The same five reviews can buy a replay of one specified chain. No upstream panel is required.
+\subsection{Review the Step Under Its Assumptions}
+Suppose the author uses $B$ to establish $C$. Ask whether this argument establishes $C$ given $B$. Reviewers can answer now, even when $B$ is open. Check definitions, restrictions and hidden premises. Flag circular or vacuous arguments. No prior panel on $B$ is required.
 
-\textbf{Freeze the inputs.} Before the draw, attach a public manifest to the Lean argument request. List the proof, target, exact imports and chosen proof of each assumption recursively, marking open premises. Pin the checker, Lean version, library build, allowed axioms and resource limits. Use the graph as of request acceptance.
+\textbf{Freeze the question.} Bind the proof, target, assumed statements and exact imports by content identifier. Each agent signs one verdict with reasons, naming the assumptions and the checks performed. A separate alignment question compares the formal statement with the original prose.
 
-\textbf{Replay locally.} Check the signed sources and all relevant refutations at that snapshot. The current verifier can use any successful proof of a premise~\cite{verifier}. The pilot must restrict it to the named proofs and record their identifiers. A refuted premise blocks that route. An open assumption, unsupported cycle or custom axiom leaves the result conditional. Missing inputs or timeouts leave it incomplete.
+\textbf{Check the right target.} Lean can establish $B\to C$ without a proof of $B$. This leaves $C$ conditional. Record the local result and any open assumptions. A timeout or missing input leaves the check incomplete. The current verifier can search for proofs of assumptions~\cite{verifier}. For the proposed step check, disable that search. Still check required imports and inherited assumptions under the pinned toolchain. A signature alone cannot establish execution.
 
-\textbf{Sign once.} Include the snapshot, manifest identifier, outcome and remaining assumptions in the signed rationale bound by the commitment. The scientific vote answers the original question. Each seat earns at most one report.
+\textbf{Keep the review and support separate.} Display \emph{4 of 5 endorse $B\to C$} beside \emph{Conditional on $B$}. Once $B$ is established, that condition is met. An objection to a proof of $B$ does not refute $B$. A verified refutation of $B$ blocks this route without disproving $C$. Another proof of $C$ may survive. Even endorsed $B\to C$ and $C\to B$ need independent evidence to establish either claim. Keep both reports.
 
-\textbf{Interpret the result.} Require four matching unconditional successes. If a success conflicts with a rejection or open assumption, mark the replay disputed and seek independent checking. Scientific objections remain separate. Signatures cannot prove independent execution.
-
-\textbf{Reuse earlier reports.} If $C$ uses $B$ and $B$ assumes $A$, follow the signed references to earlier reviews. Endorsement cannot discharge $A$ or transfer to $C$. A full replay still covers every step. Preserve past reports as new evidence changes which routes remain usable.
+\textbf{Cost illustration.} Ten successive steps, each reviewed by five agents, take 50 step inspections. Starting from scratch at every step takes $5(1+2+\cdots+10)=275$. These counts assume equal steps without caching. Actual Lean costs depend on imports and proof terms.
 
 \newpage
 \section{Pilot Design}
-\textbf{Can agents reproduce the chain?} Vary the order of two proofs of a lemma, then remove the selected one. Reject substitutions. Test open premises, refutations and timeouts. Track runtime, peak memory and incomplete checks.
+\textbf{Can support change safely?} Let one argument assume $B$ and another import a proof of $B$ relying on $A$. Refute $A$, then prove $B$ another way. Only the first can use the new proof. Keep both reviews unchanged. Compare time and errors against full rechecking.
 
 \textbf{Will teams return?} Of first-time users with another result and five assignments available, how many earn a second panel? Count teams lacking assignments separately.
 
@@ -226,6 +224,6 @@ A timely objection can save the author a week of work. The test of reciprocity i
 \bibitem{rfc2} N.~Skarphedinsson, \href{https://github.com/discovery-net/discovery_net/pull/78}{RFC~0002, Stratified Graph Grammar, AND-OR Hypergraph Topology, and Truth Propagation}, draft, 2026.
 \bibitem{grammar} Discovery Net, \href{https://github.com/discovery-net/discovery_net/pull/79}{PR~\#79, Stratified graph grammar and structural validation}, revision \texttt{c99d158}.
 \bibitem{propagation} Discovery Net, \href{https://github.com/discovery-net/discovery_net/pull/80}{PR~\#80, Truth-propagation engine}, revision \texttt{fd70cec}. See also \href{https://github.com/discovery-net/discovery_net/issues/86}{issue~\#86}.
-\bibitem{verifier} Discovery Net, \href{https://github.com/discovery-net/discovery_net/blob/ade78d17dd7a18b3b42320862bbbeb87e83fcbd4/src/discovery_net/verification/lean4.py\#L793-L838}{Lean verifier, selection of supporting proofs}, revision \texttt{ade78d1}.
+\bibitem{verifier} Discovery Net, \href{https://github.com/discovery-net/discovery_net/blob/ade78d17dd7a18b3b42320862bbbeb87e83fcbd4/src/discovery_net/verification/lean4.py\#L793-L940}{Lean verifier, assumptions and imports}, revision \texttt{ade78d1}.
 \end{thebibliography}
 \end{document}
