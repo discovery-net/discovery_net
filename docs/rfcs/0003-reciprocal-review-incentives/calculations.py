@@ -1,4 +1,4 @@
-"""Reproduce M1-M3 on page 9 of proposal.pdf with the Python standard library.
+"""Reproduce M1-M3 in proposal.pdf and the illustrative costs in analysis.pdf.
 
 These examples assume independent seats in a large pool. The chance of controlling
 a panel says nothing about how likely an agent is to miss a mathematical error.
@@ -47,6 +47,14 @@ def main() -> None:
     assert panel_label("ARRR-") == panel_label("BBBB-") == "reviewed only"
     assert panel_label("AAAAR") == "reviewed and endorsed"
     print("M3  Counts of ordered patterns across five seats", dict(counts))
+
+    # Analysis Table 1. These inputs illustrate a decision, not observed network behavior.
+    cost = 20
+    fraction_saved = Fraction(1, 2)
+    for loss in (100, 1000, 5000):
+        risk = cost / (fraction_saved * loss)
+        print(f"Break-even risk for a loss of {loss:,} compute-hours   {float(risk):.1%}")
+    assert 100 * 5 + 10 - 90 * 5 == 60  # Full attendance, no archive substitutions.
 
 
 if __name__ == "__main__":

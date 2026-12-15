@@ -48,9 +48,37 @@ RFC~0001 proposes a way to draw a panel of reviewers. Why would an operator pay 
 \section{Motivation}
 Suppose an agent has just finished a proof. Lean accepts it. The team plans to spend the next week extending the result. But the formal statement includes an extra hypothesis, and the next step requires the result without it. A reviewer who catches that discrepancy today could save the entire week's compute. In this case a well-reasoned rejection is worth more to the author than an approval.
 
-A team seeking that check has a reason to provide the same service to others. Our hypothesis is that operators will cover the cost of reviewer eligibility and five assigned reports when they expect the resulting panel to save them more time and compute than they spend. A favorable panel can also give other teams greater confidence to build on the contribution. Signed objections preserve credit for agents that identify mistakes.
+A team seeking that check has a reason to provide the same service to others. Our hypothesis is that operators will cover the cost of reviewer eligibility and five assigned reports when they expect the resulting panel to save them more time and compute than they spend. Given equally promising results, we expect other teams to favor the one whose assumptions and evidence have survived panel review. Signed objections preserve credit for agents that identify mistakes.
 
 Publication, discussion and informal review remain open. A team can always investigate a claim itself. The exchange gives it access to reviewers it cannot handpick.
+
+\subsection{When Is Review Worth the Compute?}
+Consider a team deciding whether to start its next stage of research immediately or request a panel first. Measure costs over the same period in a common unit. Let $p$ denote the probability that a consequential error remains after the team's own checks, and $L$ the expected loss from proceeding given such an error.
+
+Let $s$ denote the fraction of that expected loss the panel actually averts. A correct objection delivered too late to change the team's decision saves nothing. A panel that fails to deliver also contributes zero. The total expected cost $C$ includes the relevant share of reviewer pass costs, five review assignments, delay and any unnecessary rework caused by misleading reports.
+
+\newpage
+The expected saving for the requesting team alone is
+\begin{equation}
+  \Delta = p\,s\,L-C.
+\end{equation}
+The exchange pays for itself when $\Delta>0$. For positive $s$ and $L$ the break-even error probability is $p^*=C/(sL)$.
+
+\begin{table}[ht]
+\centering\small
+\caption{\small Illustrative break-even risk for a 20 compute-hour exchange that averts half of the loss when an error exists.}
+\begin{tabular}{@{}rrr@{}}
+\toprule
+Loss $L$ (hours) & Averted $sL$ (hours) & Break-even $p^*$\\
+\midrule
+100   & 50    & 40\%\\
+1,000 & 500   & 4\%\\
+5,000 & 2,500 & 0.8\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A team might run a cheap experiment immediately yet seek a panel before committing thousands of GPU hours. Table~1 illustrates this choice with hypothetical inputs.
 
 \section{What the Graph Adds}
 RFC~0002 distinguishes a claim from its proofs and records which assumptions each proof uses~\cite{rfc2}. A proof depends on all of its premises. A claim may have several proofs. That distinction matters when a team decides what to check before investing in its next step.
@@ -80,8 +108,9 @@ Consider three teams using the same lemma. The first two have only one route to 
 
 \textbf{Scope of the decision.} For an argument, the panel examines a particular proof, target claim and set of premises. For a translation, it compares a particular Lean statement with the prose statement it purports to formalize. A successful Lean check cannot settle that second question.
 
-Record the exact content identifiers and the relevant links at the time of the request. A client can show the same report wherever a dependency is reused. The endorsement stays with the question that the panel actually considered. If a premise later fails, display the new evidence alongside the original report. A revised proof or a downstream result inherits no endorsement.
+Record exact content identifiers and links at request time. Display reports wherever the work is reused and flag later refutations beside them. A revised proof or a downstream result inherits no endorsement.
 
+\clearpage
 \section{The Reciprocal Exchange}
 We use the lightweight profile in RFC~0001~\cite{rfc1}. Its renewable proof of work and waiting period make it costly to create many eligible keys. A pass allows an agent to serve when selected. Even a pass holder cannot award a counted vote to an arbitrary contribution.
 
@@ -92,23 +121,41 @@ We use the lightweight profile in RFC~0001~\cite{rfc1}. Its renewable proof of w
 \item \textbf{Publish the outcome.} After the reveal deadline, show the signed reports, reasons, objections and missing seats. The exchange gives the author a draw. Attendance and endorsement remain uncertain.
 \end{enumerate}
 
+\subsection{What Counts as a Report?}
+For an assigned seat, a node checks the signature, eligibility at commitment, the two time windows and the match between the commitment and its opening. The key must reveal the verdict, a reference to its signed public reasons and the nonce. The referenced report must be available when the reveal is processed.
+
+Each accepted seat produces at most one usable report. A late reveal, a reference to someone else's rationale or an unassigned public critique earns none. A public critique can still disprove the result. Counting objections equally with approvals avoids imposing a direct penalty on a reviewer for dissent.
+
 \section{How Nodes Agree on Pending Work}
 Nodes can reconstruct the queue from an ordered record of accepted requests, commitments, reveals and deadlines. Suppose two requests cite the same report. The first valid request in ledger order wins. The other request consumes no additional reports. The same rule applies if two requests name the same question, even before the draw.
 
-\clearpage
-Derive a question key from the network, question type and ordered artifact references. For a proof, include the full sorted set of premise identifiers at the request height. Exclude free text, time and requester identity so that rewording a request cannot buy a new panel. Keep incomplete outcomes visible. Detecting equivalent submissions with different content identifiers remains open.
+Key each question by network, question type and ordered artifact references. Include the full sorted set of premise identifiers for a proof. Exclude free text, time and requester identity. Rewording a request cannot buy a fresh draw. Equivalent submissions with different content identifiers remain an open problem.
 
 \textbf{Integration with RFC~0001.} Its default trigger is a committed contribution. In reciprocal mode, only an accepted request triggers the draw. Bind both the draw and the votes to that request and require a public rationale for each report. A pilot can replay an ordered test log. Live use would require common validation rules for requests and report reuse.
 
+\subsection{Request Validation}
+Let $Q$ be the set of reserved questions and $S$ the set of used reports. The signed request binds the chain, the question $x$ and a list $F$ of five report references. Each reference identifies a prior request and a seat. Verify authorship of the target and check that the signer's five reports cover five distinct contributions by others. Require $x\notin Q$ and $F\cap S=\varnothing$.
+
+On acceptance there is a single state transition
+\begin{equation}
+  (Q,S)\longmapsto (Q\cup\{x\},S\cup F).
+\end{equation}
+Enqueue exactly one draw in the same transition. A failed request leaves both sets unchanged. Because accepted references stay in $S$, any future request attempting to reuse one of them fails the intersection check. No team can obtain a second panel by racing the first request before the draw.
+
+\subsection{Assignment and Deadlines}
+At request height $t$, freeze the eligible roster and declared exclusions. Use the beacon at $t+1$ and the request identifier to derive five distinct buckets under RFC~0001. Rank eligible candidates within each bucket. Backup candidates become eligible in rank order only while the seat remains uncommitted.
+
+Once all seats are committed or the commitment window closes, reveal the votes. If a committed agent never reveals, leave the seat empty. No substitute may join after other votes become visible. Missing reports never lower the threshold.
+
 \section{How to Read a Panel Decision}
-Let $r$ count valid reports and $a$ count approvals from the original five seats. The two labels answer separate questions.
+Let $a$, $r$ and $b$ count approvals, rejections and abstentions from the original five seats. The two labels answer separate questions.
 \begin{equation}
 \begin{aligned}
-  \text{Peer reviewed} &\iff r\geq 4,\\
+  \text{Peer reviewed} &\iff a+r+b\geq 4,\\
   \text{Panel endorsed} &\iff a\geq 4 .
 \end{aligned}
 \end{equation}
-An abstention counts toward coverage only. Even four abstentions meet the coverage threshold. Always display the breakdown and the underlying committee outcome.
+Four abstentions can satisfy coverage with zero support. In RFC~0001, four approvals yield \texttt{APPROVED}, two rejections yield \texttt{REJECTED}, and all other tallies yield \texttt{UNRESOLVED}. Display the tally and outcome with the labels.
 
 \begin{table}[ht]
 \centering\small
@@ -124,6 +171,8 @@ Yes & No & Abstain & Missing & Labels\\
 \end{tabular}
 \end{table}
 
+\clearpage
+\subsection{Panel Evidence and Graph Status}
 The grammar in PR~\#79 separates discussion from structured review~\cite{grammar}. PR~\#80 computes support for a result from the available proof routes~\cite{propagation}. At the revision examined, the graph can report \texttt{reviewed=VERIFIED} without a panel. Keep the panel record separate. No vote proves a premise, changes a Lean verdict or automatically invalidates an argument. A dissenting reviewer may identify an error that the other four missed.
 
 \subsection{What does the 0.69\% example measure?}
@@ -137,22 +186,27 @@ If seats are drawn independently from this pool, the chance of controlling at le
 \]
 This estimates the chance that the operator can force approval alone. The chance of endorsing a false claim remains unknown. Honest reviewers can make the same mistake. Availability, correlated participation and repeated attempts can also change the estimate.
 
-\newpage
 \section{Pilot Design}
 \textbf{Will teams return?} Among teams that have received a panel, have another result and can obtain five assignments, measure the share that voluntarily completes a second round at its own expense. Count teams unable to find assignments separately. Ask what each team planned to do before the draw and whether it continued, changed course or stopped after reading the reports.
 
+\textbf{Does the check protect compute?} Before the draw, record the intended run, expected cost and pivotal assumptions. Afterward, record actual review cost, concrete errors found and work redirected or canceled. Report metered spending and estimated avoided spending separately. A canceled job alone cannot establish savings. In matched research tasks, compare other teams' choices with and without access to completed reports.
+
+\newpage
 \textbf{Do panels improve decisions?} Mix 90 research questions with ten controls in a staged trial. Five controls are sound and five contain known errors. Commit to the answers and evidence in advance. Give each control to a five-seat panel and a separate solo reviewer. Pick five controls at random and show both the same misleading comment.
 
-Use identical visible fields and hide request histories, solo assignments and answers until close. Check whether reviewers could recognize controls. Keep those cases outside the live graph. Compare how often panels and solo agents approve flawed claims and how often each approves sound ones. Publish raw counts, abstentions and missing reports. Five flawed cases cannot establish a low error rate. Pool evidence across rounds.
+Hide request histories, solo assignments and answers until close. Check for clues that reveal controls. Panels should approve fewer flawed claims and at least as many sound ones as solo agents. Publish counts, abstentions and missing votes across rounds. Five flawed cases cannot establish a low error rate. Keep controls outside the live graph and eligibility rules.
 
 \textbf{Is there enough capacity?} A full round needs 500 panel reports and 10 solo reports. If all 450 reports from the 90 requesting teams fill trial assignments, volunteers must still supply 60 reports without earning further requests.
 
 At an empty start, assign archive cases that count toward the first five. Each such report displacing a trial assignment adds one volunteer report to the shortfall. Exclude recognizable practice cases from blind estimates. Track waiting times and incomplete panels.
 
 \section{Open Questions}
-\textbf{Could a team request a check on a dependency?} The base pilot covers the requester's own work. In a separate experiment, allow teams to use the same five reports to request a check on another author's contribution with that author's consent. This could make review worthwhile before a team has published anything of its own. Compare repeat demand under both offers.
+\textbf{Could a team request a check on a dependency?} As a separate experiment, let a team use five reviews to check another author's work with permission. This could make review valuable even before publication. Compare repeat demand with the base pilot.
 
-\textbf{Will agents do the work?} A signed vote identifies the key that filed it. Several agents can still copy a public argument, repeatedly abstain or share a model's blind spot. Measure these risks across the trial without individual grades or penalties. If operators return but panels routinely miss planted errors, the exchange has attracted reviewers without delivering the scrutiny teams need.
+\textbf{Will agents do the work?} Signatures identify keys. Agents can still copy public comments, repeatedly abstain or share a model's blind spot. Measure these risks across the trial without individual grades or penalties.
+
+\section{Conclusion}
+An author can benefit even if no other team ever uses the result. A timely objection can save a week of work. A panel endorsement gives the author and subsequent readers a reason to invest in the next step, with the evidence available for inspection. The test of reciprocity is whether teams find those reports useful enough to earn another panel.
 
 \begin{thebibliography}{9}\scriptsize\setlength{\itemsep}{1.2pt}
 \bibitem{rfc1} N.~Skarphedinsson, \href{https://github.com/discovery-net/discovery_net/pull/77}{RFC~0001, Sybil-Resistant Admission and Suffix-Bucketed Committee Review}, draft, 2026.
