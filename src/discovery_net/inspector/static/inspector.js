@@ -203,10 +203,29 @@
         seen.add(cursor);
         const contribution = this.contribution(cursor);
         if (!contribution) break;
-        path.unshift(contribution);
+        path.push(contribution);
         cursor = this.presentationParents.get(cursor) ?? null;
       }
-      return path;
+      return path.reverse();
+    }
+
+    topSubjects() {
+      // Siblings share the path to their nearest subject. Resolve each link once.
+      const nearest = new Map(this.areas.map((area) => [idOf(area), area]));
+      const counts = new Map();
+      if (!nearest.size) return [];
+      for (const item of this.work) {
+        const path = [];
+        let ref = idOf(item);
+        while (ref && !nearest.has(ref)) {
+          path.push(ref);
+          ref = this.presentationParents.get(ref);
+        }
+        const area = nearest.get(ref);
+        for (const child of path) nearest.set(child, area);
+        if (area) counts.set(area, (counts.get(area) || 0) + 1);
+      }
+      return [...counts].sort((a, b) => b[1] - a[1]).slice(0, 5);
     }
 
     graphElements(kind) {
@@ -264,6 +283,18 @@
 
     buildPresentationParents() {
       const parents = new Map();
+      // Each child chooses only once, so it is still the root of its tree.
+      // Compress the root lookup without changing the actual display edges.
+      const roots = new Map();
+      function rootOf(ref) {
+        while (roots.has(ref)) {
+          const parent = roots.get(ref);
+          const next = roots.get(parent) ?? parent;
+          roots.set(ref, next);
+          ref = next;
+        }
+        return ref;
+      }
       this.contributions.forEach((contribution) => {
         const candidates = (this.outgoingByRef.get(contribution.artifact_ref) ?? [])
           .filter(
@@ -279,8 +310,10 @@
               left.artifact_ref.localeCompare(right.artifact_ref),
           );
         for (const candidate of candidates) {
-          if (!wouldCreateCycle(contribution.artifact_ref, candidate.to_contribution, parents)) {
+          const root = rootOf(candidate.to_contribution);
+          if (root !== contribution.artifact_ref) {
             parents.set(contribution.artifact_ref, candidate.to_contribution);
+            roots.set(contribution.artifact_ref, root);
             break;
           }
         }
@@ -665,13 +698,7 @@
       }),
     );
     if (!latest.length) $("recentList").append(emptyState("No contributions yet."));
-    const subjects = new Map();
-    for (const n of model.work) {
-      const path = model.breadcrumb(idOf(n)).filter(isArea);
-      const area = path.at(-1);
-      if (area) subjects.set(area, (subjects.get(area) || 0) + 1);
-    }
-    const counts = [...subjects.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+    const counts = model.topSubjects();
     $("topicList").replaceChildren(
       ...counts.map(([area, total]) => {
         const button = linkButton("", () => {
@@ -1424,10 +1451,15 @@
         for (const [key, value] of Object.entries(keys))
           if (cats.has(key)) entry(proofMode ? value[1] : labels[key], proofMode ? value[0] : value);
       }
+      updateBlockLabel();
+      draw();
+    }
+
+    function updateBlockLabel() {
+      const cutoff = Number(slider.value);
       $("end").textContent = "Block " + num(cutoff);
       $("end").disabled = cutoff === Number(slider.max);
       slider.setAttribute("aria-valuetext", $("end").textContent);
-      draw();
     }
 
     // Small trees leave space for actual titles. Consecutive levels alternate
@@ -2283,6 +2315,10 @@
         target.drawImage(canvas, 0, 0);
         cached = key;
       }
+      drawActivity();
+    }
+    function drawActivity() {
+      const dark = night();
       const [tw, th] = size($("activity"));
       const tc = $("activity").getContext("2d");
       tc.clearRect(0, 0, tw, th);
@@ -2508,9 +2544,9 @@
     $("play").onclick = () => {
       if (!model) return;
       if (timer) return stop();
-      const frames = [
-        ...new Set((scope === "areas" ? model.contributions : model.work).map((n) => n.height)),
-      ].sort((a, b) => a - b);
+      const heights = new Set((scope === "areas" ? model.contributions : model.work).map((n) => n.height));
+      for (const relation of model.relations) heights.add(relation.height);
+      const frames = [...heights].sort((a, b) => a - b);
       frames.push(Number(slider.max));
       if (slider.value === slider.max) slider.value = 0;
       const step = () => {
@@ -2523,6 +2559,7 @@
       step();
     };
     function setModel(next) {
+      const heightOnly = model === next;
       const first = !model || model.graph.indexed_height > next.graph.indexed_height;
       model = next;
       const h = model.graph.indexed_height;
@@ -2532,6 +2569,11 @@
       $("play").disabled = !model.contributions.length;
       histogram = new Array(Math.min(180, Math.max(1, h))).fill(0);
       for (const n of model.contributions) histogram[Math.floor(((n.height - 1) * histogram.length) / h)]++;
+      if (heightOnly) {
+        updateBlockLabel();
+        drawActivity();
+        return;
+      }
       if (first || (scope === "research" && !model.work.length))
         choose(model.areas.length || !model.work.length ? "areas" : "research");
       else layout();
@@ -3308,17 +3350,6 @@
       grouped.get(key).push(relation);
     });
     return grouped;
-  }
-
-  function wouldCreateCycle(child, proposedParent, parents) {
-    const seen = new Set([child]);
-    let cursor = proposedParent;
-    while (cursor) {
-      if (seen.has(cursor)) return true;
-      seen.add(cursor);
-      cursor = parents.get(cursor);
-    }
-    return false;
   }
 
   function compareConsensusAscending(left, right) {
