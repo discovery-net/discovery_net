@@ -27,6 +27,9 @@
     details: new Map(),
     feedByRef: new Map(),
     exploreRef: null,
+    exploreThread: null,
+    exploreKind: "",
+    exploreNewest: false,
     feedNextBefore: null,
     feedTransactions: [],
     live: true,
@@ -42,8 +45,6 @@
 
   const elements = {
     errorMessage: document.getElementById("errorMessage"),
-    exploreBreadcrumbs: document.getElementById("exploreBreadcrumbs"),
-    exploreCatalog: document.getElementById("exploreCatalog"),
     feedList: document.getElementById("feedList"),
     kindFilter: document.getElementById("kindFilter"),
     knowledgeGraph: document.getElementById("knowledgeGraph"),
@@ -113,6 +114,11 @@
       container.querySelectorAll("a").forEach((link) => {
         link.rel = "noreferrer noopener";
       });
+      this.typeset(container);
+      return container;
+    }
+
+    typeset(container) {
       window.renderMathInElement(container, {
         delimiters: [
           { left: "$$", right: "$$", display: true },
@@ -127,7 +133,6 @@
         throwOnError: false,
         trust: false,
       });
-      return container;
     }
   }
 
@@ -170,30 +175,6 @@
           return true;
         })
         .sort((left, right) => compareConsensusAscending(left.contribution, right.contribution));
-    }
-
-    rootAreas() {
-      const areas = this.contributions.filter((contribution) => contribution.kind === "mathematical_area");
-      const roots = areas.filter((area) => {
-        const parent = this.presentationParents.get(area.artifact_ref);
-        return !parent || this.contribution(parent)?.kind !== "mathematical_area";
-      });
-      return roots.length > 0 ? roots : areas;
-    }
-
-    catalogChildren(ref) {
-      const relations = this.incomingByRef.get(ref) ?? [];
-      const seen = new Set();
-      return relations
-        .filter((relation) => ["subarea_of", "about"].includes(relation.kind))
-        .map((relation) => this.contribution(relation.from_contribution))
-        .filter((contribution) => contribution !== null)
-        .filter((contribution) => {
-          if (seen.has(contribution.artifact_ref)) return false;
-          seen.add(contribution.artifact_ref);
-          return true;
-        })
-        .sort(compareCatalogEntries);
     }
 
     breadcrumb(ref) {
@@ -533,7 +514,8 @@
         $("reader").close();
         $("searchDialog").close();
         state.viewModel = null;
-        state.exploreRef = state.selectedRef = null;
+        chooseArea(null);
+        state.selectedRef = null;
         state.details.clear();
         state.feedByRef.clear();
         state.feedTransactions = [];
@@ -704,7 +686,7 @@
     $("topicList").replaceChildren(
       ...counts.map(([area, total]) => {
         const button = linkButton("", () => {
-          state.exploreRef = idOf(area);
+          chooseArea(idOf(area));
           location.hash = "explore";
         });
         button.append(el("span", null, cleanTitle(area)), el("strong", null, num(total)));
@@ -2777,6 +2759,16 @@
       (edges.length > 40 ? "Showing 40 of " + num(edges.length) + " relations. " : "") +
       "The Mathematics root groups this view. Arrows show committed relations.";
   };
+  async function readContribution(ref) {
+    const chain = state.nodeSnapshot.node.chain_id;
+    const detail = await api.contribution(ref);
+    if (chain !== state.nodeSnapshot.node.chain_id) return;
+    if (detail.artifact_ref !== ref) throw new Error("Mismatched contribution");
+    // Only detail responses carry full source. Bound the cache as files may be large.
+    if (state.details.size >= 64) state.details.delete(state.details.keys().next().value);
+    state.details.set(ref, detail);
+  }
+
   async function selectContribution(ref, back = false) {
     const model = state.viewModel;
     if (!model?.contribution(ref)) return;
@@ -2793,14 +2785,9 @@
     $("reader").querySelector(".reader-content").scrollTop = 0;
     $("details").replaceChildren(emptyState("Loading contribution…"));
     if (!state.details.has(ref)) {
-      const chain = state.nodeSnapshot.node.chain_id;
       try {
-        const detail = await api.contribution(ref);
-        if (chain !== state.nodeSnapshot.node.chain_id) return;
-        if (detail.artifact_ref !== ref) throw new Error("Mismatched contribution");
-        // Only detail responses carry full source. Bound the cache as files may be large.
-        if (state.details.size >= 64) state.details.delete(state.details.keys().next().value);
-        state.details.set(ref, detail);
+        await readContribution(ref);
+        if (!state.details.has(ref)) return;
       } catch {
         if (state.selectedRef === ref)
           $("details").replaceChildren(
@@ -2815,7 +2802,7 @@
     const header = detailHeading(n.title, humanize(n.kind) + " · Block " + num(n.height), "");
     if (isArea(n)) {
       const branch = linkButton("Browse area", () => {
-        state.exploreRef = ref;
+        chooseArea(ref);
         $("reader").close();
         if (location.hash === "#explore") renderExplore();
         else location.hash = "explore";
@@ -2892,7 +2879,8 @@
     renderKindFilter();
     researchMap.setModel(state.viewModel);
     renderSummary();
-    renderActiveKnowledgeView();
+    // Both Feed and Explore need the feed window for their body previews.
+    if (state.currentView !== "explore" && state.currentView !== "feed") renderActiveKnowledgeView();
   }
 
   function applyFeedPage(page, append) {
@@ -2917,6 +2905,7 @@
     if (append || newWindow) state.feedNextBefore = page.next_before;
     elements.loadOlder.hidden = state.feedNextBefore === null;
     if (state.currentView === "feed") renderFeed();
+    if (state.currentView === "explore") renderExplore();
   }
 
   function renderKindFilter() {
@@ -3022,89 +3011,384 @@
     return container;
   }
 
-  function renderExplore() {
-    const viewModel = state.viewModel;
-    if (!viewModel) return;
-    const current = state.exploreRef ? viewModel.contribution(state.exploreRef) : null;
-    if (state.exploreRef && !current) state.exploreRef = null;
-    const path = state.exploreRef ? viewModel.breadcrumb(state.exploreRef) : [];
-    elements.exploreBreadcrumbs.replaceChildren(
-      linkButton("Mathematics", () => {
-        state.exploreRef = null;
-        renderExplore();
-      }),
-      ...path.flatMap((contribution) => [
-        separator(),
-        linkButton(contribution.title, () => {
-          state.exploreRef = contribution.artifact_ref;
-          renderExplore();
-        }),
-      ]),
-    );
-    if (current)
-      elements.exploreBreadcrumbs.append(linkButton("Read contribution", () => selectContribution(idOf(current))));
-    const children = state.exploreRef ? viewModel.catalogChildren(state.exploreRef) : viewModel.rootAreas();
-    const sections = state.exploreRef
-      ? [
-          ["Subareas", children.filter((value) => value.kind === "mathematical_area")],
-          ["Problems", children.filter((value) => PROBLEM_KINDS.has(value.kind))],
-          [
-            "Work and discussion",
-            children.filter((value) => value.kind !== "mathematical_area" && !PROBLEM_KINDS.has(value.kind)),
-          ],
-        ]
-      : [
-          ["Areas of mathematics", children],
-          ["Research", viewModel.work.slice().reverse()],
-        ];
-    const rendered = sections
-      .filter(([_title, contributions]) => contributions.length > 0)
-      .map(([title, contributions]) => catalogSection(title, contributions));
-    elements.exploreCatalog.replaceChildren(
-      ...(rendered.length > 0 ? rendered : [emptyState("Nothing has been cataloged here yet.")]),
-    );
+  function chooseArea(ref) {
+    state.exploreRef = ref;
+    state.exploreThread = null;
+    state.exploreKind = "";
   }
 
-  function catalogSection(title, contributions) {
-    const section = document.createElement("section");
-    section.className = "catalog-section";
-    const heading = document.createElement("h2");
-    heading.textContent = title;
-    const list = document.createElement("div");
-    list.className = "catalog-list";
-    let offset = 0;
-    const more = linkButton("Show more", append);
-    function append() {
-      more.remove();
-      contributions.slice(offset, offset + 90).forEach((contribution) => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "catalog-item";
-        button.addEventListener("click", () => {
-          if (isArea(contribution) && state.viewModel.catalogChildren(contribution.artifact_ref).length) {
-            state.exploreRef = contribution.artifact_ref;
-            renderExplore();
-          } else selectContribution(contribution.artifact_ref);
-        });
-        const label = document.createElement("span");
-        label.className = "catalog-title";
-        label.textContent = contribution.title;
-        const meta = document.createElement("span");
-        meta.className = "catalog-meta";
-        meta.textContent = humanize(contribution.kind);
-        const arrow = document.createElement("span");
-        arrow.className = "catalog-arrow";
-        arrow.setAttribute("aria-hidden", "true");
-        arrow.textContent = "→";
-        button.append(label, meta, arrow);
-        list.append(button);
-      });
-      offset += 90;
-      if (offset < contributions.length) list.append(more);
+  function exploreKind(kind) {
+    return kind === "problem_statement" ? "Problem" : humanize(kind);
+  }
+
+  // Visit the placement tree once. Counts include work in subareas. Thread
+  // membership is a browsing aid, never evidence of verification or agreement.
+  function exploreIndex(model, area) {
+    const branches = new Map();
+    const inScope = new Set();
+    for (const n of model.contributions) {
+      const parent = model.presentationParents.get(idOf(n));
+      if (!branches.has(parent)) branches.set(parent, []);
+      branches.get(parent).push(n);
     }
-    append();
-    section.append(heading, list);
-    return section;
+    const counts = new Map();
+    const areas = [];
+    const threads = new Map();
+    const roots = new Map();
+    const order = [];
+    const stack = [...(branches.get(undefined) ?? [])].reverse();
+    while (stack.length) {
+      const n = stack.pop();
+      const ref = idOf(n);
+      order.push(ref);
+      if (area && (n === area || inScope.has(model.presentationParents.get(ref)))) inScope.add(ref);
+      if (isArea(n)) areas.push(n);
+      else {
+        const root = roots.get(model.presentationParents.get(ref)) ?? n;
+        roots.set(ref, root);
+        if (!area || inScope.has(ref)) {
+          if (!threads.has(root)) threads.set(root, []);
+          threads.get(root).push(n);
+        }
+      }
+      const children = branches.get(ref) ?? [];
+      for (let i = children.length - 1; i >= 0; --i) stack.push(children[i]);
+    }
+    for (const ref of order.reverse()) {
+      const count = (counts.get(ref) ?? 0) + Number(roots.has(ref));
+      counts.set(ref, count);
+      const parent = model.presentationParents.get(ref);
+      counts.set(parent, (counts.get(parent) ?? 0) + count);
+    }
+    return { areas, branches, counts, threads, inScope };
+  }
+
+  function exploreMenu(cls, label, onChange) {
+    const select = el("select", cls);
+    select.setAttribute("aria-label", label);
+    select.onchange = () => onChange(select.value);
+    return select;
+  }
+
+  function exploreGuide(model, index, area, work) {
+    const guide = el("aside", "guide");
+    const areaRows = el("div", "areaRows");
+    const pickArea = (ref) => {
+      chooseArea(ref || null);
+      renderExplore();
+    };
+    const areaPicker = el("select", "area-picker");
+    areaPicker.setAttribute("aria-label", "Research area");
+    const search = el("input", "area-search");
+    search.type = "search";
+    search.placeholder = "Find an area";
+    search.setAttribute("aria-label", "Find a research area");
+    guide.append(el("h2", null, "Research areas"));
+    if (index.areas.length > 25) guide.append(search);
+    guide.append(areaRows, areaPicker);
+    if (area && work.length) {
+      const read = el("button", "area-info", "Read area description");
+      read.onclick = () => selectContribution(idOf(area));
+      guide.append(read);
+    }
+
+    // A seeded taxonomy can contain thousands of subjects. Expand active
+    // branches, drill down on selection, and search across the entire taxonomy.
+    function showAreas() {
+      const query = search.value.trim().toLowerCase();
+      const path = area ? model.breadcrumb(idOf(area)).filter(isArea) : [];
+      const choices = query
+        ? index.areas.filter((n) => n.title.toLowerCase().includes(query))
+        : area
+          ? [...path, ...(index.branches.get(idOf(area)) ?? []).filter(isArea)]
+          : index.areas
+              .filter((n) => index.counts.get(idOf(n)) || !model.presentationParents.has(idOf(n)))
+              .sort((a, b) => Number(!index.counts.get(idOf(a))) - Number(!index.counts.get(idOf(b))));
+      areaRows.replaceChildren();
+      areaPicker.replaceChildren();
+      function add(n) {
+        const ref = n ? idOf(n) : "";
+        const name = n ? cleanTitle(n) : "All areas";
+        const count = num(n ? index.counts.get(ref) : model.work.length);
+        const button = el("button");
+        button.title = n?.title ?? name;
+        button.onclick = () => pickArea(ref);
+        button.setAttribute("aria-pressed", String(n === area));
+        if (n && model.presentationParents.has(ref)) {
+          button.className = "sub";
+          const branch = el("i", null, "└");
+          branch.setAttribute("aria-hidden", "true");
+          button.append(branch);
+        } else button.append(icon(n ? "down" : "layers"));
+        button.append(el("strong", null, name), el("span", null, count));
+        areaRows.append(button);
+        areaPicker.add(option(ref, name + " (" + count + ")"));
+      }
+      add(null);
+      if (query) {
+        areaPicker.options[0].textContent = choices.length ? "Choose area (" + num(choices.length) + ")" : "No matching areas";
+        areaPicker.options[0].disabled = true;
+      }
+      let offset = 0;
+      const more = el("button", "show-more", "Show more areas");
+      function append() {
+        more.remove();
+        areaPicker.querySelector('[value="more"]')?.remove();
+        for (const n of choices.slice(offset, offset + 60)) add(n);
+        offset += 60;
+        if (offset < choices.length) {
+          areaRows.append(more);
+          areaPicker.add(option("more", "Show more areas"));
+        }
+        areaPicker.value = query ? "" : state.exploreRef ?? "";
+      }
+      more.onclick = append;
+      areaPicker.onchange = () => areaPicker.value === "more" ? append() : pickArea(areaPicker.value);
+      append();
+      search.onkeydown = (event) => {
+        if (event.key === "Enter" && query && choices.length) pickArea(idOf(choices[0]));
+      };
+      if (query && !choices.length) areaRows.append(emptyState("No matching areas."));
+    }
+    search.oninput = showAreas;
+    showAreas();
+
+    if (work.length) {
+      const kinds = new Map();
+      for (const n of work) kinds.set(n.kind, (kinds.get(n.kind) || 0) + 1);
+      const pickKind = (kind) => {
+        state.exploreKind = kind;
+        renderExplore();
+      };
+      const rows = el("div", "kindRows");
+      rows.append(el("h2", null, "Contribution type"));
+      const picker = exploreMenu("kind-picker", "Contribution type", pickKind);
+      picker.add(option("", "All types"));
+      for (const [kind, count] of kinds) {
+        const button = el("button");
+        button.dataset.kind = kind;
+        button.setAttribute("aria-pressed", String(state.exploreKind === kind));
+        button.append(el("i"), exploreKind(kind), el("span", null, num(count)));
+        button.onclick = () => pickKind(state.exploreKind === kind ? "" : kind);
+        rows.append(button);
+        picker.add(option(kind, exploreKind(kind) + " (" + num(count) + ")"));
+      }
+      picker.value = state.exploreKind;
+      guide.append(rows, picker);
+    }
+    return guide;
+  }
+
+  // Show a connected sample of up to six items and only their recorded links.
+  function threadPlot(model, nodes) {
+    function svg(tag, attrs) {
+      const item = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [attr, value] of Object.entries(attrs)) item.setAttribute(attr, value);
+      return item;
+    }
+    const plot = el("div", "plot");
+    const graph = svg("svg", {
+      viewBox: "0 0 450 190",
+      role: "group",
+      "aria-label": "Links among " + nodes.length + " contributions in this thread",
+    });
+    const positions = new Map();
+    nodes.forEach((n, i) => {
+      const x = 58 + (334 * i) / (nodes.length - 1);
+      positions.set(idOf(n), [x, i === 0 ? 88 : i % 2 ? 49 : 137]);
+    });
+    for (const n of nodes) {
+      const [x, y] = positions.get(idOf(n));
+      for (const edge of model.outgoingByRef.get(idOf(n)) ?? []) {
+        const other = positions.get(edge.to_contribution);
+        if (!other || edge.to_contribution === idOf(n)) continue;
+        const [tx, ty] = other;
+        const mid = (x + tx) / 2;
+        const bend = y === ty ? 96 : y;
+        const d = `M${x} ${y} C${mid} ${bend} ${mid} ${y === ty ? bend : ty} ${tx} ${ty}`;
+        const path = svg("path", { d, fill: "none" });
+        if (edge.kind === "depends_on") path.setAttribute("stroke-dasharray", "3 4");
+        graph.append(path);
+      }
+    }
+    nodes.forEach((n, i) => {
+      const [x, y] = positions.get(idOf(n));
+      const group = svg("g", {
+        transform: "translate(" + x + " " + y + ")",
+        role: "button",
+        tabindex: "0",
+        "aria-label": "Read " + n.title,
+        "data-kind": n.kind,
+      });
+      const title = svg("title", {});
+      title.textContent = n.title;
+      const label = svg("text", { y: i % 2 ? -18 : 29, "text-anchor": "middle" });
+      const repeat = nodes.some((other) => other !== n && other.kind === n.kind);
+      const caption = repeat && n.kind === "proof_attempt" ? "Attempt" : exploreKind(n.kind);
+      label.textContent = repeat && caption.length <= 8 && n.height < 10000 ? caption + " · " + n.height : caption;
+      if (i === 0) group.append(svg("circle", { class: "halo", r: 17 }));
+      const hit = svg("rect", { x: -26, y: -27, width: 52, height: 54, fill: "transparent", stroke: "none" });
+      group.append(title, hit, svg("circle", { r: i ? 8 : 10 }), label);
+      group.onclick = () => selectContribution(idOf(n));
+      group.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          selectContribution(idOf(n));
+        }
+      };
+      graph.append(group);
+    });
+    plot.append(graph);
+    return plot;
+  }
+
+  function previewText(n, limit) {
+    const ref = idOf(n);
+    const record = state.details.get(ref) ?? state.feedByRef.get(ref);
+    const body = record?.body?.trim().split(/\n\s*\n/, 1)[0] ?? "";
+    if (body && body.length <= limit) return body;
+    if (body) {
+      const excerpt = body.slice(0, limit);
+      const cut = excerpt.lastIndexOf(" ");
+      const text = cut > 0 ? excerpt.slice(0, cut) : excerpt;
+      if (!/\\[([]|\$/.test(text)) return text + "…";
+    }
+    if (n.lean_role) return "Lean 4 " + n.lean_role + " · Signed source";
+    const outgoing = state.viewModel.outgoingByRef.get(ref) ?? [];
+    const edge = outgoing.find((r) => r.kind !== "about") ?? outgoing[0];
+    if (!edge) return "";
+    const target = state.viewModel.contribution(edge.to_contribution);
+    return target ? humanize(edge.kind) + " “" + cleanTitle(target) + "”" : "";
+  }
+
+  function threadStatement(model, head, thread) {
+    const band = el("section", "statement");
+    const intro = el("div", "intro");
+    const path = el("nav", "trail");
+    path.setAttribute("aria-label", "Research areas");
+    for (const n of model.breadcrumb(idOf(head)).filter(isArea).slice(-3)) {
+      const link = el("button", null, cleanTitle(n));
+      link.title = n.title;
+      link.onclick = () => selectContribution(idOf(n));
+      if (path.childElementCount) path.append(separator());
+      path.append(link);
+    }
+    if (path.childElementCount) intro.append(path);
+    const ref = idOf(head);
+    const action = isArea(head) ? "Read area description" : PROBLEM_KINDS.has(head.kind) ? "Read statement" : "Read contribution";
+    const read = el("button", null, action);
+    read.append(icon("right"));
+    read.onclick = () => selectContribution(ref);
+    const summary = el("p");
+    function fill() {
+      summary.textContent = previewText(head, 320);
+      markdownRenderer.typeset(summary);
+    }
+    fill();
+    intro.append(el("h2", null, cleanTitle(head)), summary, read);
+    band.append(intro);
+    if (thread.length > 1) band.append(threadPlot(model, thread.slice(0, 6)));
+    // Only the selected statement may need an extra read outside the feed window.
+    if (!state.feedByRef.has(ref) && !state.details.has(ref)) {
+      readContribution(ref).then(() => {
+        if (summary.isConnected && state.details.has(ref)) fill();
+      }).catch(() => {}); // The statement can still be opened to retry.
+    }
+    return band;
+  }
+
+  function threadRow(n) {
+    const button = el("button", "step");
+    button.dataset.kind = n.kind;
+    button.onclick = () => selectContribution(idOf(n));
+    const marker = el("span", "marker");
+    marker.append(el("i"), exploreKind(n.kind));
+    const words = el("span", "words");
+    words.append(el("strong", null, n.title));
+    const text = previewText(n, 125);
+    if (text) {
+      const preview = el("p", null, text);
+      markdownRenderer.typeset(preview);
+      words.append(preview);
+    }
+    button.append(marker, words, el("span", "block", "Block " + num(n.height)), icon("right"));
+    return button;
+  }
+
+  function threadList(focus, title, rows) {
+    const header = el("div", "rowhead");
+    const heading = el("h2", null, title);
+    heading.append(el("span", null, num(rows.length)));
+    header.append(heading);
+    const list = el("div", "progression");
+    const more = el("button", "secondary load", "Show more");
+    const sort = el("button");
+    let offset = 0;
+    function append() {
+      const items = rows.slice(offset, offset + 40);
+      for (const n of items) list.append(threadRow(n));
+      offset += items.length;
+      more.hidden = offset >= rows.length;
+    }
+    function order() {
+      sort.replaceChildren(icon("down"), state.exploreNewest ? "Newest first" : "Oldest first");
+      list.replaceChildren();
+      offset = 0;
+      append();
+    }
+    if (rows.length > 1) header.append(sort);
+    if (state.exploreNewest) rows.reverse();
+    sort.onclick = () => {
+      state.exploreNewest = !state.exploreNewest;
+      rows.reverse();
+      order();
+    };
+    more.onclick = append;
+    order();
+    focus.append(header, list, more);
+  }
+
+  function renderExplore() {
+    const model = state.viewModel;
+    const panel = document.querySelector(".catalog");
+    if (!model.contributions.length) {
+      panel.replaceChildren(emptyState("No contributions yet."));
+      return;
+    }
+    const area = model.contribution(state.exploreRef);
+    const index = exploreIndex(model, area);
+    const work = area ? model.work.filter((n) => index.inScope.has(idOf(n))) : model.work;
+    const guide = exploreGuide(model, index, area, work);
+    const focus = el("article", "focus");
+    const threads = [...index.threads]
+      .filter(([root, items]) => items.length > 1 || PROBLEM_KINDS.has(root.kind))
+      .sort((a, b) => b[1].length - a[1].length);
+    const selected = state.exploreThread ?? threads[0]?.[0].artifact_ref;
+    const current = !state.exploreKind && threads.find(([root]) => idOf(root) === selected);
+    if (threads.length && (threads.length > 1 || threads[0][1].length < work.length)) {
+      const picker = exploreMenu("problem-picker", "Research thread", (value) => {
+        state.exploreKind = "";
+        state.exploreThread = value;
+        renderExplore();
+      });
+      picker.add(option("", "All research (" + num(work.length) + ")"));
+      for (const [root, items] of threads)
+        picker.add(option(idOf(root), root.title + " (" + num(items.length) + ")"));
+      picker.value = current ? idOf(current[0]) : "";
+      focus.append(picker);
+    }
+    if (current) focus.append(threadStatement(model, ...current));
+    const rows = current
+      ? current[1].slice(1).sort(compareConsensusAscending)
+      : work.filter((n) => !state.exploreKind || n.kind === state.exploreKind);
+    if (rows.length) threadList(focus, current ? "Research thread" : "Research", rows);
+    else if (!current) {
+      const children = (index.branches.get(state.exploreRef ?? undefined) ?? []).filter(isArea);
+      if (area) focus.append(threadStatement(model, area, []));
+      if (children.length) threadList(focus, "Research areas", children);
+      else focus.append(emptyState("No research linked to this area yet."));
+    }
+    panel.replaceChildren(guide, focus);
   }
 
   function renderPeerGraph() {
@@ -3428,21 +3712,6 @@
       artifactIndex(left, 0) - artifactIndex(right, 0) ||
       left.artifact_ref.localeCompare(right.artifact_ref)
     );
-  }
-
-  function compareCatalogEntries(left, right) {
-    return (
-      catalogRank(left.kind) - catalogRank(right.kind) ||
-      left.title.localeCompare(right.title) ||
-      left.artifact_ref.localeCompare(right.artifact_ref)
-    );
-  }
-
-  function catalogRank(kind) {
-    if (kind === "mathematical_area") return 0;
-    if (PROBLEM_KINDS.has(kind)) return 1;
-    if (WORK_KINDS.has(kind)) return 2;
-    return 3;
   }
 
   function artifactIndex(artifact, fallback) {

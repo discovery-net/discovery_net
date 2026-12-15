@@ -799,7 +799,6 @@ body[data-view="graph"] .sidebar {
   border-top: 1px solid var(--line);
 }
 .result:hover .row-title,
-.catalog-item:hover .catalog-title,
 #topicList button:hover {
   color: var(--accent);
 }
@@ -1246,9 +1245,6 @@ html[data-theme="dark"] :is(#leanView, .lv-detail, .lv-badge) {
   gap: 16px;
 }
 .feed-card header,
-.breadcrumbs,
-.catalog-item,
-.catalog-list,
 .network-layout,
 #peerList {
   display: flex;
@@ -1281,8 +1277,7 @@ html[data-theme="dark"] :is(#leanView, .lv-detail, .lv-badge) {
 .signer-line,
 .atomic-relations,
 .detail-heading p,
-.provenance,
-.catalog-meta {
+.provenance {
   font-size: 13px;
   color: var(--muted);
 }
@@ -1332,44 +1327,453 @@ details summary:hover,
 .secondary:hover {
   background: var(--soft);
 }
-.catalog-list {
+/* Explore uses the same contribution colors in the filters, graph and thread. */
+.catalog {
+  --statement: #eef3ff;
+  --statement-line: #cbd7f4;
+  --statement-ink: #111f41;
+  --statement-copy: #344665;
+  --trail: #3b5488;
+  --branch: #849fee;
+  --selected: #e3e9ff;
+  --key: var(--muted);
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
-  gap: 0 30px;
+  grid-template-columns: minmax(222px, 20%) minmax(0, 1fr);
+  gap: clamp(22px, 3vw, 54px);
+  padding: 0;
+  border: none;
+  background: none;
 }
-.breadcrumbs {
-  flex-wrap: wrap;
+html[data-theme="dark"] .catalog {
+  --statement: #13233d;
+  --statement-line: #30486b;
+  --statement-ink: var(--ink);
+  --statement-copy: #c3d2e9;
+  --trail: #aac4f7;
+  --branch: #6a94e5;
+  --selected: #203655;
+}
+.catalog :is([data-kind="problem_statement"], [data-kind="conjecture"], [data-kind="question"]),
+.catalog :is([data-kind="proof_attempt"], [data-kind="formalization"]) {
+  --key: var(--accent);
+}
+.catalog :is([data-kind="lemma"], [data-kind="corollary"], [data-kind="finding"]) {
+  --key: var(--green);
+}
+.catalog [data-kind="theorem"] {
+  --key: var(--gold);
+}
+.catalog :is([data-kind="objection"], [data-kind="counterexample"], [data-kind="retraction"], [data-kind="erratum"]) {
+  --key: var(--red);
+}
+.catalog :is([data-kind="review"], [data-kind="review_assignment"], [data-kind="reproduction"]) {
+  --key: var(--violet);
+}
+.catalog > .empty-state {
+  grid-column: 1 / -1;
+}
+.guide {
+  min-width: 0;
   font-size: 14px;
-  color: var(--muted);
-  margin-bottom: 25px;
+  padding: 12px 24px 24px 0;
+  border-right: 1px solid var(--line);
 }
-.breadcrumbs button:last-child {
-  margin-left: auto;
+.guide h2 {
+  font-size: 16px;
+  margin-bottom: 12px;
 }
-.catalog-section + .catalog-section {
-  margin-top: 28px;
+.guide button,
+.rowhead,
+.rowhead button,
+.marker,
+.intro > button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
-.catalog-section h2 {
-  padding-bottom: 14px;
-}
-.catalog-item {
-  border-top: 1px solid var(--line);
-  font-size: 14px;
-  justify-content: space-between;
-  align-self: stretch;
-  padding: 16px 0;
-  line-height: 1.45;
-}
-.catalog-title {
+.guide button {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius);
   font-weight: 500;
 }
-.catalog-meta {
-  margin-left: auto;
-  white-space: nowrap;
+.guide button span {
   font-size: 12px;
-}
-.catalog-arrow {
   color: var(--muted);
+  margin-left: auto;
+  flex: none;
+}
+.guide button:hover {
+  background: var(--soft);
+}
+.guide [aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--selected);
+  font-weight: 600;
+}
+.areaRows {
+  max-height: max(190px, 48vh);
+  overflow-y: auto;
+}
+.areaRows strong,
+.statement h2,
+.words strong,
+.words p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.areaRows strong {
+  -webkit-line-clamp: 2;
+  font-weight: inherit;
+}
+.guide :is(.show-more, .area-info) {
+  color: var(--accent);
+  font-size: 13px;
+}
+.guide .show-more {
+  justify-content: center;
+}
+.areaRows button:focus-visible,
+.step:focus-visible {
+  outline-offset: -3px;
+}
+.areaRows i {
+  color: var(--trail);
+  font-style: normal;
+}
+.kindRows {
+  border-top: 1px solid var(--line);
+  margin-top: 24px;
+  padding-top: 26px;
+}
+.kindRows i,
+.marker i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--key);
+  flex: none;
+}
+.catalog select,
+.area-search {
+  min-width: 0;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--control);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-size: 14px;
+  text-overflow: ellipsis;
+}
+.area-search {
+  margin-bottom: 10px;
+}
+.guide > select {
+  display: none;
+}
+.problem-picker {
+  margin-bottom: 14px;
+}
+.statement {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 47%;
+  align-items: center;
+  gap: 10px;
+  padding: clamp(20px, 2.1vw, 34px) clamp(20px, 2.45vw, 37px);
+  border: 1px solid var(--statement-line);
+  border-radius: 8px;
+  background: var(--statement);
+  color: var(--statement-ink);
+}
+.intro:only-child {
+  grid-column: 1 / -1;
+}
+.trail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 11px;
+  color: var(--trail);
+  font-size: 13px;
+  font-weight: 500;
+}
+.trail span {
+  color: var(--branch);
+}
+.trail button {
+  color: inherit;
+  font: inherit;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.trail button:hover {
+  text-decoration: underline;
+}
+.statement h2 {
+  -webkit-line-clamp: 4;
+  margin: 14px 0 10px;
+  font-size: clamp(30px, 3vw, 43px);
+  line-height: 1.12;
+  letter-spacing: -0.042em;
+}
+.statement p {
+  max-width: 38ch;
+  font-size: 16px;
+  color: var(--statement-copy);
+  text-wrap: pretty;
+}
+.intro:only-child p {
+  max-width: 70ch;
+}
+.intro > button {
+  gap: 13px;
+  margin-top: 22px;
+  padding: 9px 15px;
+  background: #254dea;
+  color: white;
+  border-radius: var(--radius);
+  font-weight: 550;
+  font-size: 14px;
+}
+.intro > button:hover {
+  background: #173ac2;
+}
+.plot {
+  position: relative;
+  isolation: isolate;
+}
+.plot::before {
+  content: "";
+  position: absolute;
+  inset: -4%;
+  z-index: -1;
+  background: radial-gradient(circle, var(--statement-line) 1px, transparent 1px) 0 0 / 16px 16px;
+  mask-image: linear-gradient(90deg, transparent, black 28%);
+}
+.plot > svg {
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.plot g[role="button"] {
+  cursor: pointer;
+}
+.plot g[role="button"]:is(:hover, :focus-visible) circle:not(.halo) {
+  stroke: var(--statement-ink);
+  stroke-width: 3;
+}
+.plot g[role="button"]:is(:hover, :focus-visible) text {
+  text-decoration: underline;
+}
+.plot path {
+  stroke: var(--branch);
+  stroke-width: 1.6;
+}
+.plot circle {
+  fill: var(--key);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+.plot .halo {
+  fill: var(--statement);
+  stroke: var(--key);
+  stroke-width: 1;
+}
+.plot text {
+  font-size: 13px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  fill: var(--statement-ink);
+  paint-order: stroke;
+  stroke: var(--statement);
+  stroke-width: 4px;
+}
+.rowhead {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin: 30px 0 13px;
+}
+.rowhead:first-child {
+  margin-top: 0;
+}
+.rowhead h2 {
+  font-size: 20px;
+  letter-spacing: -0.035em;
+}
+.rowhead h2 span,
+.rowhead button,
+.step .block {
+  font-size: 13px;
+  color: var(--muted);
+}
+.rowhead h2 span {
+  padding: 2px 7px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--line) 60%, var(--paper));
+  font-weight: 500;
+  letter-spacing: normal;
+}
+.rowhead button:hover {
+  color: var(--accent);
+}
+.progression {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+}
+.step {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 137px minmax(0, 1fr) auto 23px;
+  gap: 15px;
+  width: 100%;
+  text-align: left;
+  padding: 16px 20px;
+  position: relative;
+}
+.step + .step {
+  border-top: 1px solid var(--line);
+}
+.step:hover {
+  background: var(--soft);
+}
+.step::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 24px;
+  width: 1px;
+  background: var(--control);
+}
+.step:first-child::before {
+  top: 50%;
+}
+.step:last-child::before {
+  bottom: 50%;
+}
+.marker {
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--key);
+}
+.marker i {
+  outline: 4px solid var(--surface);
+  z-index: 1;
+}
+.step > svg {
+  color: var(--muted);
+}
+.words strong {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.018em;
+}
+.words p {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 14px;
+}
+@media (max-width: 1150px) {
+  .catalog {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .guide {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    border: 0;
+    padding: 0;
+  }
+  .guide > :is(select, .area-search) {
+    display: block;
+    flex: 1;
+    margin: 0;
+    min-height: 40px;
+  }
+  .guide .area-info {
+    width: auto;
+  }
+  .guide > :is(h2, .areaRows, .kindRows) {
+    display: none;
+  }
+  .statement h2 {
+    font-size: 34px;
+  }
+  .step {
+    grid-template-columns: 118px minmax(0, 1fr) auto 18px;
+  }
+}
+@media (max-width: 850px) {
+  .plot text {
+    font-size: 15px;
+  }
+}
+@media (max-width: 710px) {
+  .guide > :is(.area-search, .area-info) {
+    flex-basis: 100%;
+  }
+  .guide .area-info {
+    padding: 6px 0;
+  }
+  .statement {
+    display: block;
+    padding: 20px;
+  }
+  .statement h2 {
+    font-size: 30px;
+    margin: 11px 0 6px;
+  }
+  .statement p {
+    font-size: 15px;
+  }
+  .trail {
+    gap: 4px 7px;
+    font-size: 12px;
+  }
+  .intro > button {
+    margin-top: 15px;
+  }
+  .plot {
+    margin: 15px auto 0;
+    max-width: 450px;
+  }
+  .plot::before {
+    mask-image: none;
+  }
+  .rowhead {
+    margin-top: 22px;
+  }
+  .rowhead h2 {
+    font-size: 17px;
+  }
+  .step {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 5px;
+    padding: 15px 14px;
+  }
+  .step::before,
+  .step > svg {
+    display: none;
+  }
+  .marker {
+    gap: 8px;
+    font-size: 12px;
+  }
+  .step .block {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .words {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
 }
 .network-layout {
   align-items: stretch;
@@ -1898,9 +2302,6 @@ code {
   }
   .network-layout {
     margin-top: 10px;
-  }
-  .catalog-meta {
-    display: none;
   }
   .glyph {
     width: 31px;
