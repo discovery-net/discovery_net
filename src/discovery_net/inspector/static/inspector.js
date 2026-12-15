@@ -11,13 +11,13 @@
     "formalizes",
     "refines",
   ]);
-  const PROBLEM_KINDS = new Set(["problem_statement", "conjecture", "question"]);
+  const PROBLEM_KINDS = new Set(["claim", "question"]);
   const WORK_KINDS = new Set([
-    "finding",
-    "lemma",
-    "proof_attempt",
+    "definition",
+    "axiom",
+    "proof",
     "counterexample",
-    "formalization",
+    "reproduction",
   ]);
   const PRESENTATION_PRIORITY = new Map([
     ["subarea_of", 0],

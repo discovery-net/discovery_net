@@ -144,7 +144,7 @@ def test_contribution_requires_sorted_unique_files() -> None:
 
     with pytest.raises(ValueError, match="strictly sorted"):
         Contribution(
-            kind=ContributionKind.FORMALIZATION,
+            kind=ContributionKind.PROOF,
             title="Unsorted files",
             body="",
             created_at=NOW,
@@ -152,7 +152,7 @@ def test_contribution_requires_sorted_unique_files() -> None:
         )
     with pytest.raises(ValueError, match="duplicate paths"):
         Contribution(
-            kind=ContributionKind.FORMALIZATION,
+            kind=ContributionKind.PROOF,
             title="Duplicate files",
             body="",
             created_at=NOW,
@@ -187,7 +187,7 @@ def test_lean_contribution_rejects_reserved_or_invalid_lean_module_paths_on_all_
 
     with pytest.raises(ValueError):
         Contribution(
-            kind=ContributionKind.THEOREM,
+            kind=ContributionKind.PROOF,
             title="Reserved path attack",
             body="",
             created_at=NOW,
@@ -211,7 +211,7 @@ def test_lean_contribution_requires_entrypoint_in_files_and_case_unique_lean_pat
 
     with pytest.raises(ValueError, match="entrypoint must match"):
         Contribution(
-            kind=ContributionKind.THEOREM,
+            kind=ContributionKind.PROOF,
             title="Missing entrypoint",
             body="",
             created_at=NOW,
@@ -221,7 +221,7 @@ def test_lean_contribution_requires_entrypoint_in_files_and_case_unique_lean_pat
 
     with pytest.raises(ValueError, match="case-insensitively"):
         Contribution(
-            kind=ContributionKind.THEOREM,
+            kind=ContributionKind.PROOF,
             title="Case collision",
             body="",
             created_at=NOW,
@@ -230,6 +230,35 @@ def test_lean_contribution_requires_entrypoint_in_files_and_case_unique_lean_pat
                 SourceFile(path="Topic/main.lean", content=""),
             ),
             lean=spec,
+        )
+
+
+def test_contribution_enforces_lean_role_and_plane_coherence() -> None:
+    proof_spec = LeanSpec(
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.PROOF,
+        entrypoint="Topic/Main.lean",
+        declaration="t",
+    )
+    files = (SourceFile(path="Topic/Main.lean", content="theorem t : True := trivial\n"),)
+
+    with pytest.raises(ValueError, match="cannot carry a LeanSpec"):
+        Contribution(
+            kind=ContributionKind.DISCUSSION,
+            title="Chat with Lean",
+            body="",
+            created_at=NOW,
+            files=files,
+            lean=proof_spec,
+        )
+    with pytest.raises(ValueError, match="requires LeanRole 'statement'"):
+        Contribution(
+            kind=ContributionKind.CLAIM,
+            title="Claim with proof role",
+            body="",
+            created_at=NOW,
+            files=files,
+            lean=proof_spec,
         )
 
 

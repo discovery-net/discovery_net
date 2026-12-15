@@ -73,7 +73,7 @@ def test_cli_builds_and_submits_a_contribution_to_the_local_node(
                 "--private-key",
                 str(key_path),
                 "--kind",
-                ContributionKind.PROOF_ATTEMPT,
+                ContributionKind.PROOF,
                 "--title",
                 "A spectral approach",
                 "--body",
@@ -101,7 +101,7 @@ def test_cli_builds_and_submits_a_contribution_to_the_local_node(
     assert isinstance(loaded_key, Ed25519PrivateKey)
     contribution = submitter.submit_contribution.call_args.args[0]
     assert isinstance(contribution, Contribution)
-    assert contribution.kind is ContributionKind.PROOF_ATTEMPT
+    assert contribution.kind is ContributionKind.PROOF
     assert contribution.title == "A spectral approach"
     assert contribution.body == "Consider the associated operator."
     assert contribution.created_at.utcoffset() is not None
@@ -200,7 +200,7 @@ def test_cli_reports_an_invalid_private_key(
             "--private-key",
             str(key_path),
             "--kind",
-            ContributionKind.FINDING,
+            ContributionKind.CLAIM,
             "--title",
             "A finding",
             "--body",
@@ -231,7 +231,7 @@ def test_cli_returns_a_committed_artifact_with_its_provenance(
     assert artifact["artifact_ref"] == references["problem"]
     assert artifact["payload_type"] == "contribution"
     assert artifact["artifact"] == {
-        "kind": "problem_statement",
+        "kind": "claim",
         "title": "A problem",
         "body": "Body for A problem",
         "created_at": "2026-08-26T16:00:00Z",
@@ -257,7 +257,7 @@ def test_cli_maps_explicit_query_commands_to_the_knowledge_graph(
         references["problem"],
         references["finding"],
     )
-    assert _output_refs(_run_query(ledger_path, capsys, "contributions", "--kind", "finding")) == (
+    assert _output_refs(_run_query(ledger_path, capsys, "contributions", "--kind", "review")) == (
         references["finding"],
     )
     assert _output_refs(_run_query(ledger_path, capsys, "relations")) == (references["relation"],)
@@ -349,7 +349,7 @@ def test_cli_executes_graphql_with_variables_against_the_local_ledger(
             "--ledger-path",
             str(ledger_path),
             "--variables",
-            json.dumps({"kind": "FINDING"}),
+            json.dumps({"kind": "REVIEW"}),
             """
             query Findings($kind: ContributionKind!) {
               indexedHeight
@@ -436,7 +436,7 @@ def test_cli_submits_contribution_with_files_and_lean_spec(
                 "--private-key",
                 str(key_path),
                 "--kind",
-                ContributionKind.THEOREM,
+                ContributionKind.PROOF,
                 "--title",
                 "CLI Lean proof",
                 "--file",
@@ -488,7 +488,7 @@ def test_cli_verify_checks_a_committed_lean_proof_against_local_ledger(
 
     proof_entry = _ledger_entry(
         Contribution(
-            kind=ContributionKind.THEOREM,
+            kind=ContributionKind.PROOF,
             title="CLI verified theorem",
             body="Proves 2 + 2 = 4.",
             created_at=datetime(2026, 8, 26, 16, tzinfo=UTC),
@@ -532,9 +532,10 @@ def test_mathlib_statement_and_proof_on_existing_ledger_format(
         index: int, name: str, role: LeanRole, source: str, target: ArtifactRef | None = None
     ) -> ArtifactLedgerEntry:
         path = f"Primes/{name}.lean"
+        kind = ContributionKind.CLAIM if role is LeanRole.STATEMENT else ContributionKind.PROOF
         return _ledger_entry(
             Contribution(
-                kind=ContributionKind.FORMALIZATION,
+                kind=kind,
                 title=name,
                 body="",
                 created_at=datetime(2026, 12, 13, tzinfo=UTC),
@@ -598,7 +599,7 @@ def test_cli_verify_handles_readonly_ledger_and_well_formed_exit_codes(
 
     ctx_entry = _ledger_entry(
         Contribution(
-            kind=ContributionKind.FORMALIZATION,
+            kind=ContributionKind.DEFINITION,
             title="CLI context",
             body="",
             created_at=datetime(2026, 8, 26, 16, tzinfo=UTC),
@@ -651,7 +652,7 @@ def test_cli_submit_rejects_empty_lean_toolchain_flag_instead_of_dropping_lean(
             "--private-key",
             str(key_path),
             "--kind",
-            ContributionKind.CONJECTURE,
+            ContributionKind.CLAIM,
             "--title",
             "Bad empty toolchain",
             "--body",
@@ -686,7 +687,7 @@ def _write_ledger(directory: Path) -> tuple[Path, dict[str, ArtifactRef]]:
             created_at=datetime(2026, 8, 26, 16, tzinfo=UTC),
         ),
         Contribution(
-            kind=ContributionKind.PROBLEM_STATEMENT,
+            kind=ContributionKind.CLAIM,
             title="A problem",
             body="Body for A problem",
             created_at=datetime(2026, 8, 26, 16, tzinfo=UTC),
@@ -698,7 +699,7 @@ def _write_ledger(directory: Path) -> tuple[Path, dict[str, ArtifactRef]]:
     area_ref, problem_ref = (artifact_ref(entry.transaction.envelopes[0]) for entry in entries)
     finding_entry = _ledger_entry(
         Contribution(
-            kind=ContributionKind.FINDING,
+            kind=ContributionKind.REVIEW,
             title="A finding",
             body="Body for A finding",
             created_at=datetime(2026, 8, 26, 16, tzinfo=UTC),

@@ -31,7 +31,7 @@ def test_empty_index_has_no_artifacts() -> None:
 
 def test_refresh_preserves_canonical_provenance_without_copying_it() -> None:
     # The indexed view decodes the payload but keeps position and envelope on one ledger entry.
-    contribution = _contribution(ContributionKind.FINDING, "A finding")
+    contribution = _contribution(ContributionKind.CLAIM, "A finding")
     entry = _entry(contribution, height=3)
     reference = _ref(entry)
     index = KnowledgeGraphIndex()
@@ -50,11 +50,11 @@ def test_queries_filter_artifacts_by_kind_in_ledger_order() -> None:
     # Kind sentinels provide direct lookup while preserving consensus order.
     area = _entry(_contribution(ContributionKind.MATHEMATICAL_AREA, "Number theory"))
     problem = _entry(
-        _contribution(ContributionKind.PROBLEM_STATEMENT, "A problem"),
+        _contribution(ContributionKind.CLAIM, "A problem"),
         transaction_index=1,
     )
     proof = _entry(
-        _contribution(ContributionKind.PROOF_ATTEMPT, "A proof"),
+        _contribution(ContributionKind.PROOF, "A proof"),
         transaction_index=2,
     )
     relation = _entry(
@@ -75,13 +75,13 @@ def test_queries_filter_artifacts_by_kind_in_ledger_order() -> None:
         _ref(problem),
         _ref(proof),
     )
-    assert _refs(index.contributions(ContributionKind.PROOF_ATTEMPT)) == (_ref(proof),)
+    assert _refs(index.contributions(ContributionKind.PROOF)) == (_ref(proof),)
     assert _refs(index.relations(RelationKind.ABOUT)) == (_ref(relation),)
 
 
 def test_directed_queries_share_one_incident_adjacency_map() -> None:
     # One stored edge supports forward and reverse navigation without an inverse edge.
-    problem = _entry(_contribution(ContributionKind.PROBLEM_STATEMENT, "A problem"))
+    problem = _entry(_contribution(ContributionKind.CLAIM, "A problem"))
     problem_ref = _ref(problem)
     reply = _entry(
         _contribution(ContributionKind.DISCUSSION, "A reply"),
@@ -98,7 +98,7 @@ def test_directed_queries_share_one_incident_adjacency_map() -> None:
         transaction_index=2,
     )
     proof = _entry(
-        _contribution(ContributionKind.PROOF_ATTEMPT, "A proof"),
+        _contribution(ContributionKind.PROOF, "A proof"),
         transaction_index=3,
     )
     proof_ref = _ref(proof)
@@ -126,8 +126,8 @@ def test_directed_queries_share_one_incident_adjacency_map() -> None:
 
 def test_refresh_replaces_the_projection_with_the_latest_snapshot() -> None:
     # Rebuilding is deterministic and removes data absent from the supplied committed snapshot.
-    first = _entry(_contribution(ContributionKind.FINDING, "First"))
-    second = _entry(_contribution(ContributionKind.FINDING, "Second"), height=2)
+    first = _entry(_contribution(ContributionKind.CLAIM, "First"))
+    second = _entry(_contribution(ContributionKind.CLAIM, "Second"), height=2)
     index = KnowledgeGraphIndex()
     index.refresh(_snapshot(1, first))
 
@@ -142,7 +142,7 @@ def test_refresh_expands_every_artifact_in_one_atomic_transaction() -> None:
     # The ledger stores one transaction while the graph exposes each signed artifact normally.
     contribution_envelope = sign_artifact(
         chain_id=CHAIN_ID,
-        artifact=_contribution(ContributionKind.FINDING, "A finding"),
+        artifact=_contribution(ContributionKind.CLAIM, "A finding"),
         private_key=PRIVATE_KEY,
     )
     target = _entry(_contribution(ContributionKind.QUESTION, "A question"))
@@ -179,8 +179,8 @@ def test_refresh_expands_every_artifact_in_one_atomic_transaction() -> None:
 
 def test_append_extends_the_index_without_rebuilding_committed_history() -> None:
     # Incremental updates preserve existing objects while adding later ledger entries.
-    first = _entry(_contribution(ContributionKind.FINDING, "First"))
-    second = _entry(_contribution(ContributionKind.FINDING, "Second"), height=2)
+    first = _entry(_contribution(ContributionKind.CLAIM, "First"))
+    second = _entry(_contribution(ContributionKind.CLAIM, "Second"), height=2)
     index = KnowledgeGraphIndex()
     index.append(entries=(first,), height=1)
     indexed_first = index.get(_ref(first))
@@ -195,7 +195,7 @@ def test_append_extends_the_index_without_rebuilding_committed_history() -> None
 
 def test_failed_append_leaves_the_previous_projection_intact() -> None:
     # Duplicate or non-forward changes fail before replacing the visible graph state.
-    first = _entry(_contribution(ContributionKind.FINDING, "First"))
+    first = _entry(_contribution(ContributionKind.CLAIM, "First"))
     duplicate = ArtifactLedgerEntry(
         transaction=first.transaction,
         height=2,
@@ -213,7 +213,7 @@ def test_failed_append_leaves_the_previous_projection_intact() -> None:
 
 def test_failed_refresh_leaves_the_previous_projection_intact() -> None:
     # A complete state is swapped in only after every snapshot entry has been decoded and indexed.
-    first = _entry(_contribution(ContributionKind.FINDING, "First"))
+    first = _entry(_contribution(ContributionKind.CLAIM, "First"))
     index = KnowledgeGraphIndex()
     index.refresh(_snapshot(1, first))
 
@@ -231,9 +231,9 @@ def test_query_kind_arguments_are_typed() -> None:
     with pytest.raises(TypeError, match="ContributionKind"):
         index.contributions(RelationKind.ABOUT)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="RelationKind"):
-        index.relations(ContributionKind.FINDING)  # type: ignore[arg-type]
+        index.relations(ContributionKind.CLAIM)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="RelationKind"):
-        index.incoming_relations(ArtifactRef("missing"), ContributionKind.FINDING)  # type: ignore[arg-type]
+        index.incoming_relations(ArtifactRef("missing"), ContributionKind.CLAIM)  # type: ignore[arg-type]
 
 
 def _contribution(

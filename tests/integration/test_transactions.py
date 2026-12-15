@@ -58,7 +58,7 @@ def test_cli_reaches_committed_state_through_live_cometbft(
             directory=tmp_path,
             private_key=private_key(),
         ).submit(
-            kind=ContributionKind.PROBLEM_STATEMENT,
+            kind=ContributionKind.CLAIM,
             title="Submitted from the CLI",
             body="This contribution traverses the complete local node boundary.",
         )[0]
@@ -91,16 +91,16 @@ def test_initial_and_post_hoc_relations_converge_across_two_nodes(
         )[0]
         network.wait_for_convergence(minimum_entries=1)
 
-        problem_ref, about_ref, generalizes_ref = cli.submit(
-            kind=ContributionKind.PROBLEM_STATEMENT,
+        problem_ref, about_ref, cites_ref = cli.submit(
+            kind=ContributionKind.CLAIM,
             title="Riemann hypothesis",
             body="All nontrivial zeros have real part one half.",
             outgoing=((RelationKind.ABOUT, area_ref),),
-            incoming=((RelationKind.GENERALIZES, area_ref),),
+            incoming=((RelationKind.CITES, area_ref),),
         )
         network.wait_for_convergence(minimum_entries=2)
-        cites_ref = cli.submit_relation(
-            kind=RelationKind.CITES,
+        application_ref = cli.submit_relation(
+            kind=RelationKind.HAS_APPLICATION_IN,
             from_contribution=problem_ref,
             to_contribution=area_ref,
         )
@@ -111,10 +111,10 @@ def test_initial_and_post_hoc_relations_converge_across_two_nodes(
             index.refresh(snapshot)
             assert tuple(
                 relation.artifact_ref for relation in index.outgoing_relations(problem_ref)
-            ) == (about_ref, cites_ref)
+            ) == (about_ref, application_ref)
             assert tuple(
                 relation.artifact_ref for relation in index.incoming_relations(problem_ref)
-            ) == (generalizes_ref,)
+            ) == (cites_ref,)
             assert len(snapshot.entries[1].transaction.envelopes) == 3
 
 

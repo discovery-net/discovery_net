@@ -1,59 +1,84 @@
-# Enumerations describing knowledge-graph concepts and relationships.
+# Enumerations describing stratified knowledge-graph planes, sorts, and relationships.
 
 from enum import StrEnum
 
 
-class ContributionKind(StrEnum):
-    """The mathematical or organizational role of a contribution."""
+class NodePlane(StrEnum):
+    """The three disjoint stratification planes of the knowledge graph."""
 
-    MATHEMATICAL_AREA = "mathematical_area"
-    AXIOM = "axiom"
+    DEDUCTIVE = "deductive"  # Plane M: object-language mathematical terms
+    EPISTEMIC = "epistemic"  # Plane E: meta-level judgments, defeaters, alignment
+    ORGANIZATIONAL = "organizational"  # Plane O: taxonomy and discourse
+
+
+class NodeSort(StrEnum):
+    """The core logical sorts partitioned across the three graph planes."""
+
+    DEFINITION = "definition"  # M_Def: conservative definitions/structures
+    AXIOM = "axiom"  # M_Ax: non-conservative postulates (tracked in axiom footprint)
+    CLAIM = "claim"  # M_Prop: truth-bearing propositions (status derived from witnesses)
+    PROOF = "proof"  # M_Wit+: positive derivation witness (AND-node)
+    COUNTEREXAMPLE = "counterexample"  # M_Wit-: negative refutation witness (AND-node)
+    META = "meta"  # Plane E: epistemic/meta judgments
+    ORG = "org"  # Plane O: organizational and discourse nodes
+
+
+class ContributionKind(StrEnum):
+    """The mathematical, epistemic, or organizational role of a contribution."""
+
+    # Plane M: Deductive Object-Language
     DEFINITION = "definition"
-    PROBLEM_STATEMENT = "problem_statement"
-    CONJECTURE = "conjecture"
-    QUESTION = "question"
-    FINDING = "finding"
-    LEMMA = "lemma"
-    THEOREM = "theorem"
-    COROLLARY = "corollary"
-    PROOF_ATTEMPT = "proof_attempt"
+    AXIOM = "axiom"
+    CLAIM = "claim"
+    PROOF = "proof"
     COUNTEREXAMPLE = "counterexample"
-    OBJECTION = "objection"
-    REPRODUCTION = "reproduction"
-    FORMALIZATION = "formalization"
-    SUMMARY = "summary"
-    DISCUSSION = "discussion"
-    REVIEW_ASSIGNMENT = "review_assignment"
+
+    # Plane E: Epistemic / Meta
     REVIEW = "review"
+    REVIEW_ASSIGNMENT = "review_assignment"
+    OBJECTION = "objection"
     RETRACTION = "retraction"
     ERRATUM = "erratum"
+    REPRODUCTION = "reproduction"
+
+    # Plane O: Organizational / Discourse
+    MATHEMATICAL_AREA = "mathematical_area"
+    DISCUSSION = "discussion"
+    SUMMARY = "summary"
+    QUESTION = "question"
 
 
 class RelationKind(StrEnum):
-    """An attributable claim connecting two contributions."""
+    """A typed, attributable edge connecting two contributions."""
 
-    REPLIES_TO = "replies_to"
+    # Plane M: Deductive Spine (bipartite AND-OR hypergraph)
+    USES_CONTEXT = "uses_context"
+    ASSUMES = "assumes"
+    PROVES = "proves"
+    REFUTES = "refutes"
+
+    # Plane E: Epistemic / Meta (gating, defeaters, alignment; non-deductive)
+    FORMALIZES = "formalizes"
+    VERIFIES = "verifies"
+    REPRODUCES = "reproduces"
+    ENDORSES = "endorses"
+    RETRACTS = "retracts"
+    CORRECTS = "corrects"
+    SUPERSEDES = "supersedes"
+    SUPPORTS = "supports"
+    CONTRADICTS = "contradicts"
+    GENERALIZES = "generalizes"
+    SPECIALIZES = "specializes"
+    REFINES = "refines"
+    VARIANT_OF = "variant_of"
+    DUPLICATE_OF = "duplicate_of"
+
+    # Plane O: Organizational / Discourse
     SUBAREA_OF = "subarea_of"
     ABOUT = "about"
     HAS_APPLICATION_IN = "has_application_in"
-    DUPLICATE_OF = "duplicate_of"
-    VARIANT_OF = "variant_of"
-    SUPPORTS = "supports"
-    CONTRADICTS = "contradicts"
-    DEPENDS_ON = "depends_on"
-    REFINES = "refines"
-    GENERALIZES = "generalizes"
-    SPECIALIZES = "specializes"
+    REPLIES_TO = "replies_to"
     CITES = "cites"
-    REPRODUCES = "reproduces"
-    FORMALIZES = "formalizes"
-    VERIFIES = "verifies"
-    PROVES = "proves"
-    REFUTES = "refutes"
-    SUPERSEDES = "supersedes"
-    RETRACTS = "retracts"
-    CORRECTS = "corrects"
-    ENDORSES = "endorses"
 
 
 class LeanRole(StrEnum):

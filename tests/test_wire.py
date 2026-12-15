@@ -45,7 +45,7 @@ CREATED_AT = datetime(2026, 8, 24, 12, 30, tzinfo=UTC)
 
 def sample_contribution() -> Contribution:
     return Contribution(
-        kind=ContributionKind.PROBLEM_STATEMENT,
+        kind=ContributionKind.CLAIM,
         title="Riemann hypothesis",
         body="All nontrivial zeros have real part one half.",
         created_at=CREATED_AT,
@@ -84,7 +84,7 @@ def test_contribution_payload_has_fixed_canonical_encoding() -> None:
     assert payload_type is PayloadType.CONTRIBUTION
     assert payload == (
         b'{"body":"All nontrivial zeros have real part one half.",'
-        b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
+        b'"created_at":"2026-08-24T12:30:00Z","kind":"claim",'
         b'"title":"Riemann hypothesis"}'
     )
     assert decode_payload(payload_type, payload) == sample_contribution()
@@ -115,13 +115,13 @@ def test_signed_envelope_has_fixed_signing_bytes_and_round_trips() -> None:
     assert signing_payload == (
         b'{"chain_id":"discovery-net-devnet","payload":'
         b'{"body":"All nontrivial zeros have real part one half.",'
-        b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
+        b'"created_at":"2026-08-24T12:30:00Z","kind":"claim",'
         b'"title":"Riemann hypothesis"},"payload_type":"contribution",'
         b'"signer_public_key":"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"}'
     )
     assert envelope.signature.hex() == (
-        "9584f4f0a4a5ffbd3e82a8315b15013efeddbfcc12200e99542ede8f427a29a6"
-        "0869b1a5dc3aa7a217930ac28e6e06cf13094bb31a77ec49f30272f54854200a"
+        "14f5ecc31662002b3732f959e315bde69c2a999df077a66424965b22cabf7d59"
+        "67cc56d81a220a151c5f7b4299402fd13657d6bcf5d1155f77a839f072524e0f"
     )
     assert decode_envelope(encoded) == envelope
     assert verify_envelope(envelope)
@@ -133,7 +133,7 @@ def test_artifact_reference_is_canonical_cid_for_the_signed_envelope() -> None:
     reference = artifact_ref(envelope)
     cid = CID.decode(reference)
 
-    assert reference == "bafkreib4yjvxpcf3guleuc5d65bubag3x57etiz3ximbazly7qmj23ypdy"
+    assert reference == "bafkreigkz2z3jl4jrdvvbvacjueivruzvozxerb7ojr6dy4tgnhwbrnuay"
     assert parse_artifact_ref(reference) == reference
     assert cid.version == 1
     assert cid.base.name == "base32"
@@ -252,14 +252,14 @@ def test_decoder_rejects_noncanonical_duplicate_or_unknown_envelope_fields(
     [
         (
             b'{"body":1,"created_at":"2026-08-24T12:30:00Z",'
-            b'"kind":"problem_statement","title":"Riemann hypothesis"}'
+            b'"kind":"claim","title":"Riemann hypothesis"}'
         ),
         (
             b'{"body":"x","created_at":"2026-08-24T12:30:00",'
-            b'"kind":"problem_statement","title":"Riemann hypothesis"}'
+            b'"kind":"claim","title":"Riemann hypothesis"}'
         ),
-        b'{"body":"x","created_at":"2026-08-24T12:30:00Z","kind":"problem_statement","title":"x","unknown":true}',
-        b'{"body":"x","created_at":"2026-08-24T12:30:00Z","kind":"problem_statement"}',
+        b'{"body":"x","created_at":"2026-08-24T12:30:00Z","kind":"claim","title":"x","unknown":true}',
+        b'{"body":"x","created_at":"2026-08-24T12:30:00Z","kind":"claim"}',
     ],
 )
 def test_pydantic_rejects_wrong_types_naive_times_extra_and_missing_fields(
@@ -304,7 +304,7 @@ def test_structured_lean_contribution_round_trips_canonically() -> None:
     dep_ref = artifact_ref(signed(area_contribution()))
     target_ref = artifact_ref(signed(sample_contribution()))
     contribution = Contribution(
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Trivial Lean theorem",
         body="Proves True.",
         created_at=CREATED_AT,
@@ -340,17 +340,17 @@ def test_structured_lean_contribution_round_trips_canonically() -> None:
     [
         (
             b'{"body":"All nontrivial zeros have real part one half.",'
-            b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
+            b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"claim",'
             b'"title":"Riemann hypothesis"}'
         ),
         (
             b'{"body":"All nontrivial zeros have real part one half.",'
-            b'"created_at":"2026-08-24T12:30:00Z","kind":"problem_statement",'
+            b'"created_at":"2026-08-24T12:30:00Z","kind":"claim",'
             b'"lean":null,"title":"Riemann hypothesis"}'
         ),
         (
             b'{"body":"All nontrivial zeros have real part one half.",'
-            b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"problem_statement",'
+            b'"created_at":"2026-08-24T12:30:00Z","files":[],"kind":"claim",'
             b'"lean":null,"title":"Riemann hypothesis"}'
         ),
     ],
@@ -381,7 +381,7 @@ def test_wire_codec_omits_lean_when_only_files_are_present() -> None:
 
 def test_lean_spec_encoding_rejects_non_cid_references() -> None:
     contribution = Contribution(
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Bad CID",
         body="",
         created_at=CREATED_AT,

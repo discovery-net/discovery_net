@@ -2,6 +2,24 @@
 
 All notable changes to Discovery Net are documented in this file.
 
+## [Unreleased]
+
+### Breaking Changes
+
+- **Stratified graph grammar & clean-room enum refactor (RFC 0002):** Ledgers and signed envelopes using retired `v0.1.0`/`v0.2.0` `ContributionKind` or `RelationKind` string literals are incompatible with this version.
+  - Refactored `ContributionKind` from 21 values to 15 orthogonal kinds partitioned across three planes (`NodePlane`: `deductive`, `epistemic`, `organizational`) and seven sorts (`NodeSort`):
+    - **Deductive plane:** `definition`, `axiom`, `claim` (replaces `conjecture`, `lemma`, `theorem`, `corollary`, `problem_statement`, `finding`), `proof` (replaces `proof_attempt`), `counterexample` (removes `formalization` as a node kind; formality is represented by `Contribution.lean`).
+    - **Epistemic plane:** `review`, `review_assignment`, `objection`, `retraction`, `erratum`, `reproduction`.
+    - **Organizational plane:** `mathematical_area`, `discussion`, `summary`, `question`.
+  - Replaced overloaded `RelationKind.DEPENDS_ON` with two distinct deductive relations: `uses_context` (deductive node → `definition`, globally acyclic) and `assumes` (`proof | counterexample` → `claim | axiom`, permitting legitimate equivalence cycles).
+- **Strict `ContributionKind` ↔ `LeanRole` coherence:** `Contribution` now rejects any `LeanSpec` on epistemic or organizational contributions and enforces exact role pairing (`definition ↔ context`, `axiom | claim ↔ statement`, `proof ↔ proof`, `counterexample ↔ refutation`).
+- **On-consensus typed relation grammar and global DAG acyclicity:** `TransactionValidator` rejects any `ContributionRelation` violating the stratified endpoint typing rules (including `formalizes` requiring a Lean source and non-Lean target of the same deductive kind) and enforces global acyclicity across committed and same-transaction edges for `subarea_of` and `uses_context`.
+
+### Added
+
+- **`discovery_net.knowledge_graph.grammar`:** Single source of truth for `NodePlane`, `NodeSort`, `ACYCLIC_RELATION_KINDS`, `sort_of`, `plane_of`, `relation_plane`, `is_acyclic_relation`, `validate_contribution_lean_coherence`, and `validate_relation_endpoints`.
+- **Incremental acyclic relation index on `LocalArtifactLedger`:** Exposes `acyclic_relation_targets(source, kind)` for fast global cycle checks across `subarea_of` and `uses_context` during transaction validation.
+
 ## [0.2.0] - 2026-12-12
 
 ### Compatibility Notes

@@ -4,10 +4,13 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from discovery_net.knowledge_graph import (
+    ACYCLIC_RELATION_KINDS,
     ArtifactRef,
     Contribution,
     ContributionRelation,
     LeanRole,
+    RelationKind,
+    validate_relation_endpoints,
 )
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerLookup
 from discovery_net.wire import (
@@ -99,16 +102,30 @@ class TransactionValidator:
         }
         # Cache decoded ledger lookups per transaction so repeated references stay O(tx).
         resolved_cache: dict[ArtifactRef, Contribution | None] = dict(included_contributions)
+        new_acyclic_edges: dict[RelationKind, list[tuple[ArtifactRef, ArtifactRef]]] = {}
 
         for reference, artifact in zip(references, decoded_artifacts, strict=True):
             if isinstance(artifact, ContributionRelation):
-                if (
-                    _resolve_contribution(artifact.from_contribution, artifacts, resolved_cache)
-                    is None
-                    or _resolve_contribution(artifact.to_contribution, artifacts, resolved_cache)
-                    is None
-                ):
+                from_contrib = _resolve_contribution(
+                    artifact.from_contribution,
+                    artifacts,
+                    resolved_cache,
+                )
+                to_contrib = _resolve_contribution(
+                    artifact.to_contribution,
+                    artifacts,
+                    resolved_cache,
+                )
+                if from_contrib is None or to_contrib is None:
                     return TransactionResult(code=TransactionCode.MISSING_REFERENCE)
+                try:
+                    validate_relation_endpoints(artifact.kind, from_contrib, to_contrib)
+                except ValueError:
+                    return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
+                if artifact.kind in ACYCLIC_RELATION_KINDS:
+                    new_acyclic_edges.setdefault(artifact.kind, []).append(
+                        (artifact.from_contribution, artifact.to_contribution)
+                    )
                 continue
 
             lean_code = _validate_lean_references(
@@ -122,6 +139,10 @@ class TransactionValidator:
 
         if _has_same_tx_lean_cycle(included_contributions):
             return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
+
+        for relation_kind, edges in new_acyclic_edges.items():
+            if _creates_acyclic_relation_cycle(relation_kind, edges, artifacts):
+                return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
 
         return TransactionResult(code=TransactionCode.ACCEPTED)
 
@@ -218,3 +239,33 @@ def _has_same_tx_lean_cycle(included_contributions: dict[ArtifactRef, Contributi
         return False
 
     return any(state.get(node, 0) == 0 and dfs(node) for node in adjacency)
+
+
+def _creates_acyclic_relation_cycle(
+    kind: RelationKind,
+    new_edges: list[tuple[ArtifactRef, ArtifactRef]],
+    artifacts: ArtifactLedgerLookup,
+) -> bool:
+    """Return True if adding new_edges to committed edges of `kind` introduces a cycle."""
+    new_adj: dict[ArtifactRef, set[ArtifactRef]] = {}
+    for source, target in new_edges:
+        new_adj.setdefault(source, set()).add(target)
+
+    for source, target in new_edges:
+        visited: set[ArtifactRef] = set()
+        stack: list[ArtifactRef] = [target]
+        while stack:
+            current = stack.pop()
+            if current == source:
+                return True
+            if current in visited:
+                continue
+            visited.add(current)
+            for neighbor in artifacts.acyclic_relation_targets(current, kind):
+                if neighbor not in visited:
+                    stack.append(neighbor)
+            for neighbor in new_adj.get(current, ()):
+                if neighbor not in visited:
+                    stack.append(neighbor)
+
+    return False

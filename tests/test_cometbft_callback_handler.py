@@ -65,7 +65,7 @@ def signed_transaction(
             sign_artifact(
                 chain_id=chain_id,
                 artifact=Contribution(
-                    kind=ContributionKind.PROBLEM_STATEMENT,
+                    kind=ContributionKind.CLAIM,
                     title=title,
                     body=f"Body for {title}",
                     created_at=datetime(2026, 8, 25, 12, tzinfo=UTC),

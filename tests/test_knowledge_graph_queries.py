@@ -58,14 +58,14 @@ def test_contribution_queries_expose_selection_explicitly() -> None:
         graph.discussion,
         graph.other_finding,
     )
-    assert _refs(graph.queries.contributions_by_kind(ContributionKind.FINDING)) == (
+    assert _refs(graph.queries.contributions_by_kind(ContributionKind.REVIEW)) == (
         graph.finding,
         graph.other_finding,
     )
     assert _refs(
         graph.queries.contributions_containing_title(
             "FINDING",
-            kind=ContributionKind.FINDING,
+            kind=ContributionKind.REVIEW,
         )
     ) == (graph.finding, graph.other_finding)
 
@@ -120,7 +120,7 @@ def test_contribution_traversal_resolves_directed_relation_endpoints() -> None:
         graph.queries.incoming_contributions_by_ref(
             graph.problem,
             via=RelationKind.ABOUT,
-            kind=ContributionKind.PROOF_ATTEMPT,
+            kind=ContributionKind.PROOF,
         )
         == ()
     )
@@ -137,7 +137,7 @@ def test_query_kinds_preserve_index_validation() -> None:
     with pytest.raises(TypeError, match="RelationKind"):
         graph.queries.incoming_relations_by_ref(
             graph.problem,
-            kind=ContributionKind.FINDING,  # type: ignore[arg-type]
+            kind=ContributionKind.CLAIM,  # type: ignore[arg-type]
         )
     with pytest.raises(TypeError, match="ContributionKind"):
         graph.queries.outgoing_contributions_by_ref(
@@ -157,10 +157,10 @@ def _graph_fixture() -> _GraphFixture:
     entries: list[ArtifactLedgerEntry] = []
 
     area = _append(entries, _contribution(ContributionKind.MATHEMATICAL_AREA, "Number theory"))
-    problem = _append(entries, _contribution(ContributionKind.PROBLEM_STATEMENT, "A problem"))
+    problem = _append(entries, _contribution(ContributionKind.CLAIM, "A problem"))
     finding = _append(
         entries,
-        _contribution(ContributionKind.FINDING, "A finding"),
+        _contribution(ContributionKind.REVIEW, "A finding"),
     )
     discussion = _append(
         entries,
@@ -168,7 +168,7 @@ def _graph_fixture() -> _GraphFixture:
     )
     other_finding = _append(
         entries,
-        _contribution(ContributionKind.FINDING, "Another finding"),
+        _contribution(ContributionKind.REVIEW, "Another finding"),
     )
     supports = _append(
         entries,
