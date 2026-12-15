@@ -1,0 +1,71 @@
+name: Enhancement, refactor, or RFC intake
+description: Propose a new feature, architectural cleanup, or protocol design change.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for enhancements, internal refactors, or initial RFC scoping. Substantial protocol or wire changes should graduate to a document in `docs/rfcs/`. See `CONTRIBUTING.md`.
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Proposal kind
+      options:
+        - Enhancement (new user-facing or protocol capability)
+        - Refactor (internal cleanup with no external feature change)
+        - RFC / Protocol Design (competing designs or changes to signed data semantics)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What limitation, gap, or engineering cost are you addressing?
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Describe the concrete change or design goal.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: boundary
+    attributes:
+      label: Boundary
+      description: Does this change consensus rules, signed wire payloads, replay, or app_hash?
+      options:
+        - off-consensus
+        - consensus
+        - cross-boundary
+        - unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and rollout notes (optional)
+      description: Note any breaking wire, enum, CLI, or operator-upgrade impact.
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance checks
+      description: Concrete tests or observable criteria that tell us this work is done.
+    validations:
+      required: true
+
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope / alternatives (optional)
+      description: Briefly note what this intentionally defers or alternatives considered.
+    validations:
+      required: false
