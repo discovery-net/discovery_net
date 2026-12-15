@@ -25,6 +25,7 @@
   const state = {
     currentView: "feed",
     details: new Map(),
+    feedByRef: new Map(),
     exploreRef: null,
     feedNextBefore: null,
     feedTransactions: [],
@@ -534,6 +535,7 @@
         state.viewModel = null;
         state.exploreRef = state.selectedRef = null;
         state.details.clear();
+        state.feedByRef.clear();
         state.feedTransactions = [];
         state.feedNextBefore = null;
         saved.clear();
@@ -724,7 +726,7 @@
     target.replaceChildren(head);
     const summary = leanView.summary();
     if (!summary?.total) {
-      target.append(paragraph("Open Lean to inspect contributions and load a verifier report."));
+      target.append(paragraph("Open Lean to inspect source files or import a verifier report."));
       return;
     }
     const totals = el("div", "totals"),
@@ -790,6 +792,7 @@
       live,
       imported,
       request,
+      hasRoles = false,
       missing = false;
     let notice = "Looking for local results…",
       issue = "",
@@ -923,7 +926,10 @@
           issue = "The graph changed. Import results again for this height.";
         }
         if (!missing) notice = "Looking for local results…";
-        if (changed) byRef = new Map(next.nodes.map((node) => [node.artifact_ref, node]));
+        if (changed) {
+          byRef = new Map(next.nodes.map((node) => [node.artifact_ref, node]));
+          hasRoles = next.nodes.length > 0 && next.nodes.every((node) => "lean_role" in node);
+        }
       }
       graph = { ...next };
       if (!missing && !request) void refresh();
@@ -1003,25 +1009,85 @@
       return button;
     }
 
-    function detail(ref) {
-      const item = get(ref);
-      if (!item) return null;
-      const section = el("section", "detail");
-      const heading = el("h3", "heading", "Lean 4" + (item.role ? " " + item.role : ""));
-      heading.append(badge(ref));
-      section.append(heading, el("p", "note", provenance()));
+    function fieldList() {
       const fields = el("dl", "fields");
       function entry(key, value) {
         const description = el("dd");
         description.append(value);
         fields.append(el("dt", "", key), description);
       }
-      if (item.declaration) entry("Declaration", el("code", "", item.declaration));
-      if (item.entrypoint) entry("Entrypoint", el("code", "", item.entrypoint));
-      if (item.toolchain) entry("Toolchain", el("code", "", item.toolchain));
-      if (item.target) entry("Target", link(item.target));
-      for (const id of item.dependencies || []) entry("Dependency", link(id));
-      const assumptions = new Map((item.assumptions || []).map((id) => [id, "Declared"]));
+      return { fields, entry };
+    }
+
+    function specFields(spec, entry) {
+      if (spec.declaration) entry("Declaration", el("code", "", spec.declaration));
+      if (spec.entrypoint) entry("Entrypoint", el("code", "", spec.entrypoint));
+      if (spec.toolchain) entry("Toolchain", el("code", "", spec.toolchain));
+      if (spec.target) entry("Target", link(spec.target));
+      for (const id of spec.dependencies || []) entry("Dependency", link(id));
+    }
+
+    // Render signed files as inert text. Highlight only the file the reader selected.
+    function showSource(code, file) {
+      code.replaceChildren();
+      if (!file.path.endsWith(".lean") || file.content.length > 32000) {
+        code.textContent = file.content;
+        return;
+      }
+      const tokens = /--[^\n]*|"(?:[^"\\\n]|\\.)*"|\b(?:import|open|namespace|section|end|variable|def|axiom|theorem|lemma|example|by|let|have|show|exact|simp|rw|apply|induction|constructor|fun|where|with|match|deriving|structure|inductive|instance|class|private|noncomputable)\b/gu;
+      let offset = 0;
+      for (const match of file.content.matchAll(tokens)) {
+        const word = match[0];
+        const kind = word.startsWith("--") ? "comment" : word.startsWith('"') ? "string" : "keyword";
+        code.append(file.content.slice(offset, match.index), el("span", kind, word));
+        offset = match.index + word.length;
+      }
+      code.append(file.content.slice(offset));
+    }
+
+    function signedSource({ files, lean }) {
+      const section = el("section", "detail");
+      const heading = el("h3", "heading", lean ? "Lean 4 " + lean.role : "Source files");
+      heading.append(el("span", "signed", "Signed source"));
+      section.append(heading);
+      const picker = el("select", "picker");
+      picker.setAttribute("aria-label", "Source file");
+      for (const file of files) picker.add(new Option(file.path, file.path));
+      if (lean) picker.value = lean.entrypoint;
+      const code = el("code");
+      const pre = el("pre", "source");
+      pre.tabIndex = 0;
+      pre.append(code);
+      const select = () => {
+        const file = files[picker.selectedIndex];
+        pre.setAttribute("aria-label", file.path);
+        showSource(code, file);
+        pre.scrollTo(0, 0);
+      };
+      picker.addEventListener("change", select);
+      select();
+      section.append(files.length > 1 ? picker : el("code", "filename", files[0].path), pre);
+      if (lean) {
+        const { fields, entry } = fieldList();
+        specFields(lean, entry);
+        for (const id of lean.assumptions) entry("Assumption", link(id));
+        section.append(fields);
+      }
+      return section;
+    }
+
+    function detail(ref) {
+      const item = get(ref);
+      const signed = state.details.get(ref)?.lean;
+      if (!item) return signed ? el("p", "note", "No verifier report for this contribution.") : null;
+      const section = el("section", "detail");
+      const heading = el("h3", "heading", "Verifier report");
+      heading.append(badge(ref));
+      section.append(heading, el("p", "note", provenance()));
+      const { fields, entry } = fieldList();
+      // A report can describe a contract on legacy servers. Never replace signed fields with it.
+      if (!signed) specFields(item, entry);
+      const assumptions = new Map((signed ? [] : item.assumptions || []).map((id) => [id, "Declared"]));
       if (source().enabled && item.status) {
         if (item.reason) entry("Reason", item.reason);
         if (item.axioms.length) entry("Axioms", el("code", "", item.axioms.join(", ")));
@@ -1029,7 +1095,7 @@
           for (const id of item[key]) if (id !== ref) assumptions.set(id, outcome);
         }
       }
-      section.append(fields);
+      if (fields.childElementCount) section.append(fields);
       if (assumptions.size) {
         const list = el("ul", "assumptions");
         for (const [id, result] of assumptions) {
@@ -1123,7 +1189,7 @@
       const li = el("li", "row");
       const main = el("div", "main");
       main.append(link(ref), el("code", "", item?.declaration || item?.entrypoint || ref));
-      li.append(main, el("span", "role", label(item ? item.role || "unknown" : node.kind)));
+      li.append(main, el("span", "role", label(item ? item.role || "unknown" : node.lean_role || node.kind)));
       if (item) li.append(badge(ref));
       else {
         const command = el("details", "local");
@@ -1144,9 +1210,9 @@
         const node = byRef.get(ref),
           item = get(ref);
         return (
-          (!filter || filter === (item ? status(item) : node.kind)) &&
+          (!filter || filter === (item ? status(item) : node.lean_role || node.kind)) &&
           (!q ||
-            [node.title, ref, node.kind, item?.role, item?.declaration, item?.entrypoint, item?.target]
+            [node.title, ref, node.kind, node.lean_role, item?.role, item?.declaration, item?.entrypoint, item?.target]
               .join(" ")
               .toLowerCase()
               .includes(q))
@@ -1156,12 +1222,12 @@
         matches.length && matches.length === ui.refs.length && ui.breakdown
           ? ui.breakdown
           : matches.length
-            ? matches.length + " of " + ui.refs.length + (source() ? " Lean records" : " candidate contributions")
+            ? matches.length + " of " + ui.refs.length + (source() ? " Lean records" : hasRoles ? " signed Lean contributions" : " candidate contributions")
             : ui.refs.length
               ? "No matches. Try a different search or filter."
               : source()
                 ? "No Lean records at this height."
-                : "No candidate contributions at this height.";
+                : hasRoles ? "No signed Lean contributions at this height." : "No candidate contributions at this height.";
       ui.rows.replaceChildren(...matches.slice(0, limit).map(row));
       ui.more.hidden = matches.length <= limit;
     }
@@ -1177,8 +1243,9 @@
       const data = source();
       ui.load.hidden = false;
       ui.clear.hidden = !imported;
-      ui.origin.textContent =
-        provenance() + (data ? "" : " These candidates are selected by kind. Their Lean status is unknown.");
+      ui.origin.textContent = data ? provenance() : hasRoles
+        ? "Open a contribution to read its signed source. Import a verifier report to see results."
+        : provenance() + " These candidates are selected by kind. Their Lean status is unknown.";
       ui.error.textContent = issue;
       ui.error.hidden = !issue;
       if (ui.graph === byRef && ui.data === data) return;
@@ -1188,16 +1255,17 @@
         ? "Imported results"
         : data
           ? "Verification records"
-          : "Check contributions locally";
+          : hasRoles ? "Signed Lean contributions" : "Check contributions locally";
+      ui.search.placeholder = data ? "Search titles, declarations or IDs" : "Search titles or IDs";
       ui.refs = data
         ? [...data.records.keys()]
         : [...byRef.values()]
-            .filter((n) => candidates.has(n.kind))
+            .filter((n) => hasRoles ? n.lean_role : candidates.has(n.kind))
             .sort((a, b) => b.height - a.height)
             .map((n) => n.artifact_ref);
       const counts = new Map();
       for (const ref of ui.refs) {
-        const key = data ? status(get(ref)) : byRef.get(ref).kind;
+        const key = data ? status(get(ref)) : byRef.get(ref).lean_role || byRef.get(ref).kind;
         counts.set(key, (counts.get(key) || 0) + 1);
       }
       if (data && counts.size) {
@@ -1206,8 +1274,8 @@
         ui.breakdown = totals.join(" · ");
       } else ui.breakdown = "";
       const previous = ui.filter.value;
-      const all = data ? "All statuses" : "All kinds";
-      ui.filter.setAttribute("aria-label", data ? "Filter by check status" : "Filter by kind");
+      const all = data ? "All statuses" : hasRoles ? "All roles" : "All kinds";
+      ui.filter.setAttribute("aria-label", data ? "Filter by check status" : hasRoles ? "Filter by Lean role" : "Filter by kind");
       ui.filter.replaceChildren(new Option(all, ""));
       for (const [key, count] of counts) {
         ui.filter.add(new Option((statuses.get(key) || label(key)) + " (" + count + ")", key));
@@ -1220,7 +1288,7 @@
       const item = get(ref);
       return item ? status(item) : null;
     }
-    return { update, render, badge, detail, summary, verdict };
+    return { update, render, badge, detail, signedSource, summary, verdict };
   })();
 
   // Atlas uses a single parent for spacing only. Draw the ledger's
@@ -2730,6 +2798,8 @@
         const detail = await api.contribution(ref);
         if (chain !== state.nodeSnapshot.node.chain_id) return;
         if (detail.artifact_ref !== ref) throw new Error("Mismatched contribution");
+        // Only detail responses carry full source. Bound the cache as files may be large.
+        if (state.details.size >= 64) state.details.delete(state.details.keys().next().value);
         state.details.set(ref, detail);
       } catch {
         if (state.selectedRef === ref)
@@ -2770,7 +2840,8 @@
     evidence.id = "inlineEvidence";
     $("details").replaceChildren(
       header,
-      markdownRenderer.render(n.body),
+      ...(n.body ? [markdownRenderer.render(n.body)] : []),
+      ...(n.files?.length ? [leanView.signedSource(n)] : []),
       evidence,
       signature,
       relatedArtifacts(model.incidentRelations(ref), ref, model),
@@ -2825,11 +2896,6 @@
   }
 
   function applyFeedPage(page, append) {
-    page.transactions.forEach((transaction) => {
-      transaction.contributions.forEach((contribution) => {
-        state.details.set(contribution.artifact_ref, contribution);
-      });
-    });
     const oldest = page.transactions.at(-1);
     const newWindow =
       !append &&
@@ -2845,6 +2911,9 @@
           : [...page.transactions, ...state.feedTransactions],
       (transaction) => `${transaction.height}:${transaction.transaction_index}`,
     ).sort((left, right) => right.height - left.height || right.transaction_index - left.transaction_index);
+    if (newWindow) state.feedByRef.clear();
+    for (const tx of page.transactions)
+      for (const item of tx.contributions) state.feedByRef.set(item.artifact_ref, item);
     if (append || newWindow) state.feedNextBefore = page.next_before;
     elements.loadOlder.hidden = state.feedNextBefore === null;
     if (state.currentView === "feed") renderFeed();
@@ -3185,7 +3254,7 @@
       children.className = "thread-children";
       appendThreadChildren(children, contribution.artifact_ref, viewModel, seen, depth + 1);
       branch.append(relationLabel, title);
-      const detail = state.details.get(contribution.artifact_ref);
+      const detail = state.details.get(contribution.artifact_ref) ?? state.feedByRef.get(contribution.artifact_ref);
       if (detail) {
         const body = markdownRenderer.render(detail.body);
         body.classList.add("thread-body");

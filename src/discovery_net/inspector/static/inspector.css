@@ -1138,6 +1138,58 @@ html[data-theme="dark"] :is(#leanView, .lv-detail, .lv-badge) {
 .lv-heading {
   justify-content: space-between;
 }
+.lv-signed {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.lv-picker,
+.lv-filename {
+  display: block;
+  width: 100%;
+  margin: 14px 0 0;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius) var(--radius) 0 0;
+  color: var(--ink);
+  padding: 9px 12px;
+  font: 13px/1.5 var(--mono);
+}
+.lv-picker {
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.lv-source {
+  margin: 0;
+  padding: 16px 12px;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 var(--radius) var(--radius);
+  max-height: 42vh;
+  overflow: auto;
+  background: var(--paper);
+  tab-size: 2;
+}
+.lv-source code {
+  font: 13px/1.65 var(--mono);
+  white-space: pre-wrap;
+}
+.lv-keyword {
+  color: var(--accent);
+  font-weight: 600;
+}
+.lv-comment {
+  color: var(--muted);
+}
+.lv-string {
+  color: var(--lv-green);
+}
+.lv-detail:has(.lv-source),
+.lv-detail:has(.lv-source) + #inlineEvidence .lv-detail {
+  margin-bottom: 0;
+  border-bottom: 0;
+  padding-bottom: 0;
+}
 .lv-fields {
   display: grid;
   grid-template-columns: 7.5rem minmax(0, 1fr);
