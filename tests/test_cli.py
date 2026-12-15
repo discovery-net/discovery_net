@@ -132,7 +132,7 @@ def test_cli_returns_failure_when_check_tx_rejects_the_contribution(
                 "--private-key",
                 str(key_path),
                 "--kind",
-                ContributionKind.OBJECTION,
+                ContributionKind.REVIEW,
                 "--title",
                 "A rejected objection",
                 "--body",
@@ -261,7 +261,7 @@ def test_cli_maps_explicit_query_commands_to_the_knowledge_graph(
         references["finding"],
     )
     assert _output_refs(_run_query(ledger_path, capsys, "relations")) == (references["relation"],)
-    assert _output_refs(_run_query(ledger_path, capsys, "relations", "--kind", "supports")) == (
+    assert _output_refs(_run_query(ledger_path, capsys, "relations", "--kind", "attests")) == (
         references["relation"],
     )
     assert _output_refs(
@@ -277,7 +277,7 @@ def test_cli_maps_explicit_query_commands_to_the_knowledge_graph(
             "outgoing-contributions",
             references["finding"],
             "--via",
-            "supports",
+            "attests",
         )
     ) == (references["problem"],)
     assert _output_refs(
@@ -287,7 +287,7 @@ def test_cli_maps_explicit_query_commands_to_the_knowledge_graph(
             "incoming-contributions",
             references["problem"],
             "--via",
-            "supports",
+            "attests",
         )
     ) == (references["finding"],)
     assert (
@@ -298,9 +298,9 @@ def test_cli_maps_explicit_query_commands_to_the_knowledge_graph(
                 "outgoing-contributions",
                 references["finding"],
                 "--via",
-                "supports",
+                "attests",
                 "--kind",
-                "question",
+                "discussion",
             )
         )
         == ()
@@ -356,7 +356,7 @@ def test_cli_executes_graphql_with_variables_against_the_local_ledger(
               contributions(kind: $kind) {
                 artifactRef
                 title
-                supported: outgoingContributions(via: SUPPORTS) { artifactRef title }
+                supported: outgoingContributions(via: ATTESTS) { artifactRef title }
               }
             }
             """,
@@ -711,7 +711,7 @@ def _write_ledger(directory: Path) -> tuple[Path, dict[str, ArtifactRef]]:
         ContributionRelation(
             from_contribution=finding_ref,
             to_contribution=problem_ref,
-            kind=RelationKind.SUPPORTS,
+            kind=RelationKind.ATTESTS,
             created_at=datetime(2026, 8, 26, 16, tzinfo=UTC),
         ),
         transaction_index=3,

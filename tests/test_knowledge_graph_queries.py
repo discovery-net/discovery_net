@@ -143,7 +143,7 @@ def test_query_kinds_preserve_index_validation() -> None:
         graph.queries.outgoing_contributions_by_ref(
             graph.finding,
             via=RelationKind.ABOUT,
-            kind=RelationKind.SUPPORTS,  # type: ignore[arg-type]
+            kind=RelationKind.ATTESTS,  # type: ignore[arg-type]
         )
 
 
@@ -172,7 +172,7 @@ def _graph_fixture() -> _GraphFixture:
     )
     supports = _append(
         entries,
-        _relation(finding, problem, RelationKind.SUPPORTS),
+        _relation(finding, problem, RelationKind.ATTESTS),
     )
     discusses = _append(
         entries,

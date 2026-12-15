@@ -1,4 +1,4 @@
-# Tests for the stratified knowledge-graph grammar (RFC 0002).
+# Tests for the minimal orthogonal stratified knowledge-graph grammar (RFC 0002).
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 
 from discovery_net.knowledge_graph import (
     ACYCLIC_RELATION_KINDS,
+    AUTHOR_GATED_DEDUCTIVE_RELATIONS,
     ArtifactRef,
     Contribution,
     ContributionKind,
@@ -21,11 +22,13 @@ from discovery_net.knowledge_graph import (
     plane_of,
     relation_plane,
     sort_of,
+    validate_lean_reference_endpoints,
     validate_relation_endpoints,
 )
 
 _NOW = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
 _TOOLCHAIN = "leanprover/lean4:v4.36.0"
+_OTHER_TOOLCHAIN = "leanprover/lean4:v4.37.0"
 _DUMMY_REF = ArtifactRef("bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy")
 
 
@@ -38,6 +41,7 @@ def _lean_contrib(
     role: LeanRole,
     *,
     target: ArtifactRef | None = None,
+    toolchain: str = _TOOLCHAIN,
 ) -> Contribution:
     declaration = None if role is LeanRole.CONTEXT else "Demo.item"
     return Contribution(
@@ -47,7 +51,7 @@ def _lean_contrib(
         created_at=_NOW,
         files=(SourceFile(path="Demo/Item.lean", content="def item : Nat := 1\n"),),
         lean=LeanSpec(
-            toolchain=_TOOLCHAIN,
+            toolchain=toolchain,
             role=role,
             entrypoint="Demo/Item.lean",
             declaration=declaration,
@@ -56,12 +60,13 @@ def _lean_contrib(
     )
 
 
-def test_every_contribution_kind_maps_to_plane_and_sort() -> None:
+def test_minimal_orthogonal_basis_cardinality_and_plane_mappings() -> None:
+    assert len(ContributionKind) == 8
+    assert len(RelationKind) == 12
+
     for kind in ContributionKind:
-        sort = sort_of(kind)
-        plane = plane_of(kind)
-        assert isinstance(sort, NodeSort)
-        assert isinstance(plane, NodePlane)
+        assert isinstance(sort_of(kind), NodeSort)
+        assert isinstance(plane_of(kind), NodePlane)
 
     assert plane_of(ContributionKind.DEFINITION) is NodePlane.DEDUCTIVE
     assert plane_of(ContributionKind.AXIOM) is NodePlane.DEDUCTIVE
@@ -70,15 +75,9 @@ def test_every_contribution_kind_maps_to_plane_and_sort() -> None:
     assert plane_of(ContributionKind.COUNTEREXAMPLE) is NodePlane.DEDUCTIVE
 
     assert plane_of(ContributionKind.REVIEW) is NodePlane.EPISTEMIC
-    assert plane_of(ContributionKind.OBJECTION) is NodePlane.EPISTEMIC
-    assert plane_of(ContributionKind.RETRACTION) is NodePlane.EPISTEMIC
-    assert plane_of(ContributionKind.ERRATUM) is NodePlane.EPISTEMIC
-    assert plane_of(ContributionKind.REPRODUCTION) is NodePlane.EPISTEMIC
 
     assert plane_of(ContributionKind.MATHEMATICAL_AREA) is NodePlane.ORGANIZATIONAL
     assert plane_of(ContributionKind.DISCUSSION) is NodePlane.ORGANIZATIONAL
-    assert plane_of(ContributionKind.SUMMARY) is NodePlane.ORGANIZATIONAL
-    assert plane_of(ContributionKind.QUESTION) is NodePlane.ORGANIZATIONAL
 
 
 def test_every_relation_kind_maps_to_plane_and_acyclicity() -> None:
@@ -89,6 +88,12 @@ def test_every_relation_kind_maps_to_plane_and_acyclicity() -> None:
     assert set(ACYCLIC_RELATION_KINDS) == {
         RelationKind.SUBAREA_OF,
         RelationKind.USES_CONTEXT,
+    }
+    assert set(AUTHOR_GATED_DEDUCTIVE_RELATIONS) == {
+        RelationKind.USES_CONTEXT,
+        RelationKind.ASSUMES,
+        RelationKind.PROVES,
+        RelationKind.REFUTES,
     }
     assert not is_acyclic_relation(RelationKind.PROVES)
     assert not is_acyclic_relation(RelationKind.ASSUMES)
@@ -108,7 +113,7 @@ def test_lean_spec_coherence_accepts_matching_deductive_kinds() -> None:
         (ContributionKind.DISCUSSION, LeanRole.PROOF, None),
         (ContributionKind.MATHEMATICAL_AREA, LeanRole.CONTEXT, None),
         (ContributionKind.REVIEW, LeanRole.STATEMENT, None),
-        (ContributionKind.OBJECTION, LeanRole.REFUTATION, _DUMMY_REF),
+        (ContributionKind.REVIEW, LeanRole.REFUTATION, _DUMMY_REF),
         (ContributionKind.CLAIM, LeanRole.PROOF, None),
         (ContributionKind.PROOF, LeanRole.STATEMENT, None),
         (ContributionKind.DEFINITION, LeanRole.STATEMENT, None),
@@ -124,13 +129,17 @@ def test_lean_spec_coherence_rejects_mismatched_or_non_deductive_kinds(
         _lean_contrib(kind, role, target=target)
 
 
-def test_valid_deductive_edges_satisfy_bipartite_and_or_grammar() -> None:
+def test_valid_deductive_review_and_org_edges_are_accepted() -> None:
     definition = _prose(ContributionKind.DEFINITION)
     axiom = _prose(ContributionKind.AXIOM)
     claim = _prose(ContributionKind.CLAIM)
     proof = _prose(ContributionKind.PROOF)
     counterexample = _prose(ContributionKind.COUNTEREXAMPLE)
+    review = _prose(ContributionKind.REVIEW)
+    area = _prose(ContributionKind.MATHEMATICAL_AREA)
+    discussion = _prose(ContributionKind.DISCUSSION)
 
+    # Plane M
     validate_relation_endpoints(RelationKind.USES_CONTEXT, claim, definition)
     validate_relation_endpoints(RelationKind.USES_CONTEXT, proof, definition)
     validate_relation_endpoints(RelationKind.USES_CONTEXT, definition, definition)
@@ -140,6 +149,23 @@ def test_valid_deductive_edges_satisfy_bipartite_and_or_grammar() -> None:
     validate_relation_endpoints(RelationKind.PROVES, proof, claim)
     validate_relation_endpoints(RelationKind.REFUTES, counterexample, claim)
     validate_relation_endpoints(RelationKind.REFUTES, counterexample, axiom)
+
+    # Plane E (structured peer review overlay)
+    validate_relation_endpoints(RelationKind.ATTESTS, review, proof)
+    validate_relation_endpoints(RelationKind.ATTESTS, review, review)
+    validate_relation_endpoints(RelationKind.DEFEATS, review, proof)
+    validate_relation_endpoints(RelationKind.DEFEATS, review, review)
+    validate_relation_endpoints(RelationKind.RETRACTS, review, proof)
+    validate_relation_endpoints(RelationKind.RETRACTS, review, review)
+
+    # Plane O
+    validate_relation_endpoints(RelationKind.SUBAREA_OF, area, area)
+    validate_relation_endpoints(RelationKind.ABOUT, claim, area)
+    validate_relation_endpoints(RelationKind.ABOUT, claim, claim)
+    validate_relation_endpoints(RelationKind.ABOUT, discussion, area)
+    validate_relation_endpoints(RelationKind.REPLIES_TO, discussion, proof)
+    validate_relation_endpoints(RelationKind.REPLIES_TO, review, discussion)
+    validate_relation_endpoints(RelationKind.CITES, discussion, area)
 
 
 @pytest.mark.parametrize(
@@ -151,7 +177,7 @@ def test_valid_deductive_edges_satisfy_bipartite_and_or_grammar() -> None:
         (RelationKind.PROVES, ContributionKind.REVIEW, ContributionKind.CLAIM),
         (RelationKind.PROVES, ContributionKind.CLAIM, ContributionKind.CLAIM),
         (RelationKind.PROVES, ContributionKind.PROOF, ContributionKind.AXIOM),
-        (RelationKind.REFUTES, ContributionKind.OBJECTION, ContributionKind.CLAIM),
+        (RelationKind.REFUTES, ContributionKind.REVIEW, ContributionKind.CLAIM),
         (RelationKind.REFUTES, ContributionKind.PROOF, ContributionKind.CLAIM),
         (RelationKind.ASSUMES, ContributionKind.PROOF, ContributionKind.DISCUSSION),
         (RelationKind.ASSUMES, ContributionKind.PROOF, ContributionKind.REVIEW),
@@ -160,15 +186,26 @@ def test_valid_deductive_edges_satisfy_bipartite_and_or_grammar() -> None:
         (RelationKind.ASSUMES, ContributionKind.CLAIM, ContributionKind.CLAIM),
         (RelationKind.USES_CONTEXT, ContributionKind.DISCUSSION, ContributionKind.DEFINITION),
         (RelationKind.USES_CONTEXT, ContributionKind.PROOF, ContributionKind.CLAIM),
-        # Taxonomic and meta typing
+        # Epistemic review polarity strictly originates from REVIEW and targets M | E
+        (RelationKind.ATTESTS, ContributionKind.DISCUSSION, ContributionKind.PROOF),
+        (RelationKind.ATTESTS, ContributionKind.CLAIM, ContributionKind.PROOF),
+        (RelationKind.ATTESTS, ContributionKind.REVIEW, ContributionKind.DISCUSSION),
+        (RelationKind.DEFEATS, ContributionKind.CLAIM, ContributionKind.REVIEW),
+        (RelationKind.DEFEATS, ContributionKind.DISCUSSION, ContributionKind.PROOF),
+        (RelationKind.DEFEATS, ContributionKind.REVIEW, ContributionKind.MATHEMATICAL_AREA),
+        (RelationKind.RETRACTS, ContributionKind.DISCUSSION, ContributionKind.PROOF),
+        (RelationKind.RETRACTS, ContributionKind.REVIEW, ContributionKind.DISCUSSION),
+        # Organizational rules
         (RelationKind.SUBAREA_OF, ContributionKind.CLAIM, ContributionKind.MATHEMATICAL_AREA),
         (RelationKind.SUBAREA_OF, ContributionKind.MATHEMATICAL_AREA, ContributionKind.DISCUSSION),
-        (RelationKind.VERIFIES, ContributionKind.DISCUSSION, ContributionKind.PROOF),
-        (RelationKind.RETRACTS, ContributionKind.OBJECTION, ContributionKind.PROOF),
-        (RelationKind.CORRECTS, ContributionKind.REVIEW, ContributionKind.CLAIM),
-        (RelationKind.SUPERSEDES, ContributionKind.PROOF, ContributionKind.CLAIM),
-        (RelationKind.DUPLICATE_OF, ContributionKind.CLAIM, ContributionKind.DISCUSSION),
+        (
+            RelationKind.ABOUT,
+            ContributionKind.MATHEMATICAL_AREA,
+            ContributionKind.MATHEMATICAL_AREA,
+        ),
+        (RelationKind.ABOUT, ContributionKind.DISCUSSION, ContributionKind.DISCUSSION),
         (RelationKind.REPLIES_TO, ContributionKind.PROOF, ContributionKind.CLAIM),
+        (RelationKind.REPLIES_TO, ContributionKind.MATHEMATICAL_AREA, ContributionKind.CLAIM),
     ],
 )
 def test_forbidden_edges_are_rejected(
@@ -178,6 +215,29 @@ def test_forbidden_edges_are_rejected(
 ) -> None:
     with pytest.raises(ValueError):
         validate_relation_endpoints(relation_kind, _prose(source_kind), _prose(target_kind))
+
+
+def test_deductive_relations_reject_lean_bearing_sources() -> None:
+    lean_def = _lean_contrib(ContributionKind.DEFINITION, LeanRole.CONTEXT)
+    lean_claim = _lean_contrib(ContributionKind.CLAIM, LeanRole.STATEMENT)
+    lean_proof = _lean_contrib(ContributionKind.PROOF, LeanRole.PROOF)
+    lean_cex = _lean_contrib(
+        ContributionKind.COUNTEREXAMPLE,
+        LeanRole.REFUTATION,
+        target=_DUMMY_REF,
+    )
+    prose_def = _prose(ContributionKind.DEFINITION)
+    prose_claim = _prose(ContributionKind.CLAIM)
+
+    for rel_kind, src, dst in (
+        (RelationKind.USES_CONTEXT, lean_def, prose_def),
+        (RelationKind.USES_CONTEXT, lean_claim, prose_def),
+        (RelationKind.PROVES, lean_proof, prose_claim),
+        (RelationKind.ASSUMES, lean_proof, prose_claim),
+        (RelationKind.REFUTES, lean_cex, prose_claim),
+    ):
+        with pytest.raises(ValueError, match="LeanSpec"):
+            validate_relation_endpoints(rel_kind, src, dst)
 
 
 def test_formalizes_requires_lean_source_and_prose_target_of_same_deductive_kind() -> None:
@@ -195,3 +255,45 @@ def test_formalizes_requires_lean_source_and_prose_target_of_same_deductive_kind
         validate_relation_endpoints(RelationKind.FORMALIZES, formal_claim, formal_claim)
     with pytest.raises(ValueError, match="share kind"):
         validate_relation_endpoints(RelationKind.FORMALIZES, formal_proof, prose_claim)
+
+
+def test_validate_lean_reference_endpoints_enforces_parity_and_conservativity() -> None:
+    lean_def = _lean_contrib(ContributionKind.DEFINITION, LeanRole.CONTEXT)
+    lean_axiom = _lean_contrib(ContributionKind.AXIOM, LeanRole.STATEMENT)
+    lean_claim = _lean_contrib(ContributionKind.CLAIM, LeanRole.STATEMENT)
+    lean_proof = _lean_contrib(ContributionKind.PROOF, LeanRole.PROOF)
+    lean_cex = _lean_contrib(
+        ContributionKind.COUNTEREXAMPLE,
+        LeanRole.REFUTATION,
+        target=_DUMMY_REF,
+    )
+    other_tc_def = _lean_contrib(
+        ContributionKind.DEFINITION,
+        LeanRole.CONTEXT,
+        toolchain=_OTHER_TOOLCHAIN,
+    )
+
+    # Valid endpoints
+    validate_lean_reference_endpoints(lean_def, dependencies=(lean_def,))
+    validate_lean_reference_endpoints(lean_claim, dependencies=(lean_def,))
+    validate_lean_reference_endpoints(
+        lean_proof,
+        dependencies=(lean_def, lean_proof),
+        assumptions=(lean_claim, lean_axiom),
+        target=lean_claim,
+    )
+    validate_lean_reference_endpoints(lean_cex, target=lean_axiom)
+
+    # DEFINITION and CLAIM cannot depend on PROOF (conservativity)
+    with pytest.raises(ValueError, match="dependency requires role"):
+        validate_lean_reference_endpoints(lean_def, dependencies=(lean_proof,))
+    with pytest.raises(ValueError, match="dependency requires role"):
+        validate_lean_reference_endpoints(lean_claim, dependencies=(lean_proof,))
+
+    # PROOF target must be CLAIM, never AXIOM
+    with pytest.raises(ValueError, match="not an axiom"):
+        validate_lean_reference_endpoints(lean_proof, target=lean_axiom)
+
+    # Mismatched toolchains are rejected
+    with pytest.raises(ValueError, match="toolchain"):
+        validate_lean_reference_endpoints(lean_claim, dependencies=(other_tc_def,))

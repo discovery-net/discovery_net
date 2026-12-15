@@ -6,19 +6,22 @@ All notable changes to Discovery Net are documented in this file.
 
 ### Breaking Changes
 
-- **Stratified graph grammar & clean-room enum refactor (RFC 0002):** Ledgers and signed envelopes using retired `v0.1.0`/`v0.2.0` `ContributionKind` or `RelationKind` string literals are incompatible with this version.
-  - Refactored `ContributionKind` from 21 values to 15 orthogonal kinds partitioned across three planes (`NodePlane`: `deductive`, `epistemic`, `organizational`) and seven sorts (`NodeSort`):
-    - **Deductive plane:** `definition`, `axiom`, `claim` (replaces `conjecture`, `lemma`, `theorem`, `corollary`, `problem_statement`, `finding`), `proof` (replaces `proof_attempt`), `counterexample` (removes `formalization` as a node kind; formality is represented by `Contribution.lean`).
-    - **Epistemic plane:** `review`, `review_assignment`, `objection`, `retraction`, `erratum`, `reproduction`.
-    - **Organizational plane:** `mathematical_area`, `discussion`, `summary`, `question`.
-  - Replaced overloaded `RelationKind.DEPENDS_ON` with two distinct deductive relations: `uses_context` (deductive node → `definition`, globally acyclic) and `assumes` (`proof | counterexample` → `claim | axiom`, permitting legitimate equivalence cycles).
-- **Strict `ContributionKind` ↔ `LeanRole` coherence:** `Contribution` now rejects any `LeanSpec` on epistemic or organizational contributions and enforces exact role pairing (`definition ↔ context`, `axiom | claim ↔ statement`, `proof ↔ proof`, `counterexample ↔ refutation`).
-- **On-consensus typed relation grammar and global DAG acyclicity:** `TransactionValidator` rejects any `ContributionRelation` violating the stratified endpoint typing rules (including `formalizes` requiring a Lean source and non-Lean target of the same deductive kind) and enforces global acyclicity across committed and same-transaction edges for `subarea_of` and `uses_context`.
+- **Minimal orthogonal stratified graph grammar (RFC 0002):** Ledgers and signed envelopes using retired `v0.1.0`/`v0.2.0` `ContributionKind` or `RelationKind` string literals are incompatible with this version.
+  - Reduced `ContributionKind` from 21 values to **8 orthogonal kinds** partitioned across three planes (`NodePlane`: `deductive`, `epistemic`, `organizational`) and seven sorts (`NodeSort`):
+    - **Deductive plane (5):** `definition`, `axiom`, `claim` *(replaces `conjecture`, `lemma`, `theorem`, `corollary`, `problem_statement`, `finding`)*, `proof` *(replaces `proof_attempt`)*, `counterexample` *(drops `formalization`; formality lives orthogonally on `Contribution.lean`)*.
+    - **Epistemic / structured review plane (1):** `review` *(replaces `objection`, `retraction`, `erratum`, `reproduction`; polarity lives on outgoing edges; `review_assignment` deferred to RFC 0001)*.
+    - **Organizational / discourse plane (2):** `mathematical_area`, `discussion` *(replaces `summary`, `question`)*.
+  - Reduced `RelationKind` from 22 values to **12 orthogonal kinds** (`4 + 4 + 4`):
+    - **Deductive plane (4, author-gated, unformalized sources only):** `uses_context` ($\mathcal{M} \to \text{definition}$, globally acyclic), `assumes` ($\text{witness} \to \text{claim} \mid \text{axiom}$), `proves` ($\text{proof} \to \text{claim}$), `refutes` ($\text{counterexample} \to \text{claim} \mid \text{axiom}$).
+    - **Epistemic / review plane (4):** `formalizes` ($\mathcal{M}_L \to \mathcal{M}_R$, same deductive kind), `attests` ($\text{review} \to \mathcal{M} \mid \mathcal{E}$), `defeats` ($\text{review} \to \mathcal{M} \mid \mathcal{E}$), `retracts` ($\text{review} \to \mathcal{M} \mid \mathcal{E}$, author-gated `signer == source == target`).
+    - **Organizational / discourse plane (4):** `subarea_of` ($\text{area} \to \text{area}$, globally acyclic), `about` ($(V \setminus \{\text{area}\}) \to \text{area} \mid \mathcal{M}$), `replies_to` ($(\text{review} \mid \text{discussion}) \to V$), `cites` ($V \to V$).
+- **Strict `ContributionKind` ↔ `LeanRole` coherence & `LeanSpec` endpoint parity:** `Contribution` rejects any `LeanSpec` on non-deductive planes and enforces exact role pairing (`definition ↔ context`, `axiom | claim ↔ statement`, `proof ↔ proof`, `counterexample ↔ refutation`). `TransactionValidator` enforces `validate_lean_reference_endpoints`: `context`/`statement` `dependencies` require `context` (`definition`) only, `proof` `target` requires `claim` (never `axiom`), and all referenced Lean artifacts must share `source.lean.toolchain`.
+- **On-consensus typed relation grammar, authorship gates, and unified DAG acyclicity:** `TransactionValidator` rejects forbidden relation endpoints, forbids deductive `ContributionRelation`s from Lean-bearing sources (`LeanSpec` is authoritative), enforces authorship gates on Plane-$\mathcal{M}$ relations and `retracts`, and enforces global acyclicity across committed and same-transaction edges for `subarea_of` and `uses_context` (including `definition` `LeanSpec.dependencies`).
 
 ### Added
 
-- **`discovery_net.knowledge_graph.grammar`:** Single source of truth for `NodePlane`, `NodeSort`, `ACYCLIC_RELATION_KINDS`, `sort_of`, `plane_of`, `relation_plane`, `is_acyclic_relation`, `validate_contribution_lean_coherence`, and `validate_relation_endpoints`.
-- **Incremental acyclic relation index on `LocalArtifactLedger`:** Exposes `acyclic_relation_targets(source, kind)` for fast global cycle checks across `subarea_of` and `uses_context` during transaction validation.
+- **`discovery_net.knowledge_graph.grammar`:** Single source of truth for `NodePlane`, `NodeSort`, `ACYCLIC_RELATION_KINDS`, `AUTHOR_GATED_DEDUCTIVE_RELATIONS`, `sort_of`, `plane_of`, `relation_plane`, `is_acyclic_relation`, `validate_contribution_lean_coherence`, `validate_relation_endpoints`, and `validate_lean_reference_endpoints`.
+- **Incremental acyclic relation index on `LocalArtifactLedger`:** Exposes `acyclic_relation_targets(source, kind)` covering `subarea_of`, `uses_context`, and `definition` `LeanSpec.dependencies` for global cycle checks during transaction validation.
 
 ## [0.2.0] - 2026-12-12
 

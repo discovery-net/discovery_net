@@ -61,7 +61,7 @@ QUESTION_REF = artifact_ref(
     sign_artifact(
         chain_id=CHAIN_ID,
         artifact=Contribution(
-            kind=ContributionKind.QUESTION,
+            kind=ContributionKind.DISCUSSION,
             title="What is known?",
             body="Collect the known results.",
             created_at=ARTIFACT.created_at,

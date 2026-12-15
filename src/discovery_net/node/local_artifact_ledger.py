@@ -10,12 +10,13 @@ from typing import Final, Protocol, final
 from discovery_net.knowledge_graph import (
     ACYCLIC_RELATION_KINDS,
     ArtifactRef,
+    Contribution,
+    ContributionKind,
     ContributionRelation,
     RelationKind,
 )
 from discovery_net.wire import (
     CodecError,
-    PayloadType,
     SignedEnvelope,
     SignedTransaction,
     artifact_ref,
@@ -199,19 +200,27 @@ def _record_acyclic_envelope(
     envelope: SignedEnvelope,
     acyclic_targets: dict[tuple[ArtifactRef, RelationKind], set[ArtifactRef]],
 ) -> None:
-    if envelope.payload_type is not PayloadType.CONTRIBUTION_RELATION:
-        return
     try:
         decoded = decode_payload(envelope.payload_type, envelope.payload)
     except CodecError:
         return
-    if not isinstance(decoded, ContributionRelation):
+    if isinstance(decoded, ContributionRelation):
+        if decoded.kind not in ACYCLIC_RELATION_KINDS:
+            return
+        acyclic_targets.setdefault((decoded.from_contribution, decoded.kind), set()).add(
+            decoded.to_contribution
+        )
         return
-    if decoded.kind not in ACYCLIC_RELATION_KINDS:
-        return
-    acyclic_targets.setdefault((decoded.from_contribution, decoded.kind), set()).add(
-        decoded.to_contribution
-    )
+    if (
+        isinstance(decoded, Contribution)
+        and decoded.kind is ContributionKind.DEFINITION
+        and decoded.lean is not None
+        and decoded.lean.dependencies
+    ):
+        source_ref = artifact_ref(envelope)
+        acyclic_targets.setdefault((source_ref, RelationKind.USES_CONTEXT), set()).update(
+            decoded.lean.dependencies
+        )
 
 
 def _require_integer(value: int, field_name: str) -> None:

@@ -141,14 +141,14 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
 
     objection, objection_ref = _entry(
         _contribution(
-            ContributionKind.OBJECTION,
+            ContributionKind.REVIEW,
             "Uncontrolled boundary term",
             "The proposed trace reduction does not yet bound one boundary contribution.",
             minute=5,
         ),
         signer=_SIGNERS[0],
         height=6,
-        outgoing=((RelationKind.CONTRADICTS, proof_ref),),
+        outgoing=((RelationKind.DEFEATS, proof_ref),),
     )
     entries.append(objection)
 
@@ -161,7 +161,7 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
         ),
         signer=_SIGNERS[2],
         height=7,
-        outgoing=((RelationKind.SUPPORTS, objection_ref),),
+        outgoing=((RelationKind.ATTESTS, objection_ref),),
     )
     entries.append(review)
 

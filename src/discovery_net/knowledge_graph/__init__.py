@@ -9,11 +9,13 @@ from discovery_net.knowledge_graph.enums import (
 )
 from discovery_net.knowledge_graph.grammar import (
     ACYCLIC_RELATION_KINDS,
+    AUTHOR_GATED_DEDUCTIVE_RELATIONS,
     is_acyclic_relation,
     plane_of,
     relation_plane,
     sort_of,
     validate_contribution_lean_coherence,
+    validate_lean_reference_endpoints,
     validate_relation_endpoints,
 )
 from discovery_net.knowledge_graph.identifiers import ArtifactRef
@@ -37,6 +39,7 @@ from discovery_net.knowledge_graph.models import (
 
 __all__ = [
     "ACYCLIC_RELATION_KINDS",
+    "AUTHOR_GATED_DEDUCTIVE_RELATIONS",
     "MAX_CONTRIBUTION_FILES",
     "MAX_CONTRIBUTION_FILES_TOTAL_BYTES",
     "MAX_LEAN_ASSUMPTIONS",
@@ -62,6 +65,7 @@ __all__ = [
     "sort_of",
     "validate_contribution_lean_coherence",
     "validate_lean_module_path",
+    "validate_lean_reference_endpoints",
     "validate_relation_endpoints",
     "validate_source_file_path",
 ]

@@ -54,19 +54,15 @@ def test_contribution_rejects_naive_timestamp() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "kind",
-    [ContributionKind.REVIEW_ASSIGNMENT, ContributionKind.REVIEW],
-)
-def test_review_artifacts_are_ordinary_contributions(kind: ContributionKind) -> None:
+def test_review_artifacts_are_ordinary_contributions() -> None:
     contribution = Contribution(
-        kind=kind,
-        title=kind.value.replace("_", " ").title(),
+        kind=ContributionKind.REVIEW,
+        title="Review",
         body="Review workflow details can be modeled later.",
         created_at=NOW,
     )
 
-    assert contribution.kind is kind
+    assert contribution.kind is ContributionKind.REVIEW
 
 
 def test_relation_connects_two_artifact_references() -> None:
@@ -97,7 +93,7 @@ def test_relation_cannot_link_a_contribution_to_itself() -> None:
         ContributionRelation(
             from_contribution=ROOT_REF,
             to_contribution=ROOT_REF,
-            kind=RelationKind.SUPPORTS,
+            kind=RelationKind.ATTESTS,
             created_at=NOW,
         )
 
@@ -124,7 +120,7 @@ def test_source_file_rejects_noncanonical_paths(bad_path: str) -> None:
 
 def test_contribution_supports_sorted_non_lean_source_files() -> None:
     contribution = Contribution(
-        kind=ContributionKind.REPRODUCTION,
+        kind=ContributionKind.REVIEW,
         title="Python verification script",
         body="",
         created_at=NOW,
@@ -343,7 +339,7 @@ def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
         SourceFile(path=f"f{index:02d}.txt", content="x") for index in range(MAX_CONTRIBUTION_FILES)
     )
     Contribution(
-        kind=ContributionKind.REPRODUCTION,
+        kind=ContributionKind.REVIEW,
         title="At file count limit",
         body="",
         created_at=NOW,
@@ -356,7 +352,7 @@ def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
     )
     with pytest.raises(ValueError, match="32 files"):
         Contribution(
-            kind=ContributionKind.REPRODUCTION,
+            kind=ContributionKind.REVIEW,
             title="Too many files",
             body="",
             created_at=NOW,
@@ -365,7 +361,7 @@ def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
 
     # Exact 64 KiB boundary using UTF-8 bytes
     exact_cap = Contribution(
-        kind=ContributionKind.REPRODUCTION,
+        kind=ContributionKind.REVIEW,
         title="Exact 64 KiB cap",
         body="",
         created_at=NOW,
@@ -378,7 +374,7 @@ def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
 
     with pytest.raises(ValueError, match="65536 UTF-8 bytes"):
         Contribution(
-            kind=ContributionKind.REPRODUCTION,
+            kind=ContributionKind.REVIEW,
             title="One byte over 64 KiB cap",
             body="",
             created_at=NOW,
@@ -423,7 +419,7 @@ def test_source_file_enforces_total_path_cap_and_directory_prefix_collisions() -
     # Adjacent and non-adjacent file-vs-directory prefix collisions must both be rejected.
     with pytest.raises(ValueError, match="collides with directory prefix"):
         Contribution(
-            kind=ContributionKind.REPRODUCTION,
+            kind=ContributionKind.REVIEW,
             title="Prefix collision",
             body="",
             created_at=NOW,

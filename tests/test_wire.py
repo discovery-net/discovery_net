@@ -364,7 +364,7 @@ def test_wire_codec_rejects_explicit_empty_files_or_null_lean_as_noncanonical(
 
 def test_wire_codec_omits_lean_when_only_files_are_present() -> None:
     contribution = Contribution(
-        kind=ContributionKind.REPRODUCTION,
+        kind=ContributionKind.REVIEW,
         title="Script only",
         body="Runs checks.",
         created_at=CREATED_AT,

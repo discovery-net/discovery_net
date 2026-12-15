@@ -24,59 +24,41 @@ class NodeSort(StrEnum):
 
 
 class ContributionKind(StrEnum):
-    """The mathematical, epistemic, or organizational role of a contribution."""
+    """The minimal orthogonal mathematical, epistemic, or organizational role of a contribution."""
 
-    # Plane M: Deductive Object-Language
+    # Plane M: Deductive Object-Language (5 irreducible sorts)
     DEFINITION = "definition"
     AXIOM = "axiom"
     CLAIM = "claim"
     PROOF = "proof"
     COUNTEREXAMPLE = "counterexample"
 
-    # Plane E: Epistemic / Meta
+    # Plane E: Epistemic / Structured Peer Review (1 sort; polarity lives on edges)
     REVIEW = "review"
-    REVIEW_ASSIGNMENT = "review_assignment"
-    OBJECTION = "objection"
-    RETRACTION = "retraction"
-    ERRATUM = "erratum"
-    REPRODUCTION = "reproduction"
 
-    # Plane O: Organizational / Discourse
+    # Plane O: Organizational / Discourse (2 sorts)
     MATHEMATICAL_AREA = "mathematical_area"
     DISCUSSION = "discussion"
-    SUMMARY = "summary"
-    QUESTION = "question"
 
 
 class RelationKind(StrEnum):
-    """A typed, attributable edge connecting two contributions."""
+    """A minimal orthogonal typed edge connecting two contributions."""
 
-    # Plane M: Deductive Spine (bipartite AND-OR hypergraph)
+    # Plane M: Deductive Spine (bipartite AND-OR hypergraph; author-gated, informal M_R only)
     USES_CONTEXT = "uses_context"
     ASSUMES = "assumes"
     PROVES = "proves"
     REFUTES = "refutes"
 
-    # Plane E: Epistemic / Meta (gating, defeaters, alignment; non-deductive)
+    # Plane E: Epistemic / Review Overlay (alignment and review polarity; non-deductive)
     FORMALIZES = "formalizes"
-    VERIFIES = "verifies"
-    REPRODUCES = "reproduces"
-    ENDORSES = "endorses"
+    ATTESTS = "attests"
+    DEFEATS = "defeats"
     RETRACTS = "retracts"
-    CORRECTS = "corrects"
-    SUPERSEDES = "supersedes"
-    SUPPORTS = "supports"
-    CONTRADICTS = "contradicts"
-    GENERALIZES = "generalizes"
-    SPECIALIZES = "specializes"
-    REFINES = "refines"
-    VARIANT_OF = "variant_of"
-    DUPLICATE_OF = "duplicate_of"
 
     # Plane O: Organizational / Discourse
     SUBAREA_OF = "subarea_of"
     ABOUT = "about"
-    HAS_APPLICATION_IN = "has_application_in"
     REPLIES_TO = "replies_to"
     CITES = "cites"
 

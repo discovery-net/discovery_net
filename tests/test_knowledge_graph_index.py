@@ -145,7 +145,7 @@ def test_refresh_expands_every_artifact_in_one_atomic_transaction() -> None:
         artifact=_contribution(ContributionKind.CLAIM, "A finding"),
         private_key=PRIVATE_KEY,
     )
-    target = _entry(_contribution(ContributionKind.QUESTION, "A question"))
+    target = _entry(_contribution(ContributionKind.MATHEMATICAL_AREA, "An area"))
     target_envelope = target.transaction.envelopes[0]
     relation_envelope = sign_artifact(
         chain_id=CHAIN_ID,

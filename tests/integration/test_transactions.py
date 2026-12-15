@@ -100,7 +100,7 @@ def test_initial_and_post_hoc_relations_converge_across_two_nodes(
         )
         network.wait_for_convergence(minimum_entries=2)
         application_ref = cli.submit_relation(
-            kind=RelationKind.HAS_APPLICATION_IN,
+            kind=RelationKind.CITES,
             from_contribution=problem_ref,
             to_contribution=area_ref,
         )

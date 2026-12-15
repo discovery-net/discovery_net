@@ -56,11 +56,11 @@ def test_graphql_composes_filtered_search_and_nested_graph_traversal() -> None:
             ) {
               artifactRef
               title
-              supportingContributions: incomingContributions(via: SUPPORTS) {
+              supportingContributions: incomingContributions(via: ATTESTS) {
                 kind
                 title
               }
-              contradictingContributions: incomingContributions(via: CONTRADICTS) {
+              contradictingContributions: incomingContributions(via: DEFEATS) {
                 kind
                 title
               }
@@ -99,7 +99,7 @@ def test_graphql_composes_filtered_search_and_nested_graph_traversal() -> None:
                             {"kind": "REVIEW", "title": "Promising reduction"}
                         ],
                         "contradictingContributions": [
-                            {"kind": "OBJECTION", "title": "Domain mismatch"}
+                            {"kind": "REVIEW", "title": "Domain mismatch"}
                         ],
                         "replies": [
                             {"kind": "DISCUSSION", "title": "Could the domain be restricted?"}
@@ -221,7 +221,7 @@ def _graph_fixture() -> _GraphFixture:
     )
     references["objection"] = _append(
         entries,
-        _contribution(ContributionKind.OBJECTION, "Domain mismatch"),
+        _contribution(ContributionKind.REVIEW, "Domain mismatch"),
     )
     references["reply"] = _append(
         entries,
@@ -244,11 +244,11 @@ def _graph_fixture() -> _GraphFixture:
     )
     references["supports_proof"] = _append(
         entries,
-        _relation(references["support"], references["proof"], RelationKind.SUPPORTS),
+        _relation(references["support"], references["proof"], RelationKind.ATTESTS),
     )
     references["contradicts_proof"] = _append(
         entries,
-        _relation(references["objection"], references["proof"], RelationKind.CONTRADICTS),
+        _relation(references["objection"], references["proof"], RelationKind.DEFEATS),
     )
 
     index = KnowledgeGraphIndex()
