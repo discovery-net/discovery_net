@@ -91,7 +91,6 @@
               <div class="switch" aria-label="Map scope" role="group">
                 <button id="areas" data-icon="edges" title="All areas and contributions" aria-pressed="true">Atlas</button>
                 <button id="research" data-icon="file" aria-pressed="false">Research</button>
-                <button id="proofs" data-icon="shield" aria-pressed="false" hidden>Lean</button>
               </div>
               <label class="filter"><span data-icon="filter"></span><select id="kindFilter" aria-label="Filter contribution type">
                 <option value="all">All types</option>
@@ -122,7 +121,6 @@
           </div>
         </div>
         <aside class="sidebar" aria-label="Research overview">
-          <section id="proofSummary"></section>
           <section class="recent">
             <div class="panel-title"><h2 id="recentTitle">Latest research</h2><a href="#feed" class="more">View feed<span data-icon="right"></span></a></div>
             <div id="recentList"></div>
@@ -139,7 +137,6 @@
         <button class="secondary load" id="loadOlder" hidden>Load older activity</button>
       </section>
       <section data-view-panel="explore" class="panel catalog" aria-label="Explore mathematics" hidden></section>
-      <section data-view-panel="lean" id="leanView" hidden></section>
       <section data-view-panel="saved" class="panel" id="savedView" hidden></section>
       <section data-view-panel="network" hidden>
         <p class="hint">Direct connections observed by this node. Select a peer to inspect its connection.</p>
