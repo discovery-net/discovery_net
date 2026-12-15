@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a reproducible defect or unexpected behavior in Discovery Net.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security notice:** Do not report suspected vulnerabilities, sandbox escapes, or exploits in a public issue. Contact a maintainer privately instead. See `CONTRIBUTING.md`.
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Current and expected behavior
+      description: Describe one observable defect and what should happen instead.
+      placeholder: |
+        Current: ...
+        Expected: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce and affected revision
+      description: Include the commit SHA or package version, exact commands or minimal test case, and redacted output.
+      placeholder: |
+        Revision: <commit SHA or version>
+        Steps:
+        1. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: evidence
+    attributes:
+      label: Evidence
+      description: How strongly has this been verified? Keep evidence confidence separate from severity.
+      options:
+        - reproduced (observed via failing test or live command)
+        - inspected (identified by reading code/logs, not yet executed)
+        - hypothesis (suspected issue needing verification)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: boundary
+    attributes:
+      label: Boundary
+      description: Does this touch consensus state (signed bytes, validation, replay, or app_hash)?
+      options:
+        - consensus
+        - off-consensus
+        - cross-boundary
+        - unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance check (optional)
+      description: How will we verify this bug is fixed?
+      placeholder: e.g., Regression test asserting ...
+    validations:
+      required: false

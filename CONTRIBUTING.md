@@ -1,0 +1,79 @@
+# Contributing and Triaging Issues
+
+This guide defines how humans and coding agents file, triage, prioritize, and close issues and pull requests in `discovery-net/discovery_net`.
+
+## 1. Before You Open an Issue
+
+1. **Keep vulnerabilities private.** Do **not** open a public GitHub issue for suspected security vulnerabilities, sandbox escapes, consensus exploits, or sensitive reproductions—a public `security` label does not make an issue private. Contact a maintainer privately until GitHub Private Vulnerability Reporting and `SECURITY.md` are enabled on this repository.
+2. **Check for duplicates.** Search open and closed issues, active PRs, and `docs/rfcs/`. If an existing issue shares the same acceptance check, add your reproduction or evidence there instead of opening a duplicate.
+3. **Describe one observable outcome.** Use a short title with a verb and subsystem (e.g., *"Prevent Inspector feed paging from skipping entries after a burst"*). Split work into separate issues when it has distinct owners, compatibility decisions, or acceptance checks.
+4. **Use an RFC for protocol design changes.** Competing designs or changes to what signed ledger data means belong in `docs/rfcs/` before implementation PRs land.
+5. **Close with evidence.** When closing an issue, link the PR/commit, state the tested revision and checks run, and note any remaining limits or temporary workarounds.
+
+---
+
+## 2. Priority Rubric (`priority:P0`–`priority:P3`)
+
+A priority tells maintainers **when to act**. Reporters may suggest one, and a maintainer assigns **exactly one** after triage. Keep **evidence confidence** and **fix size** separate from priority. Do not force a priority label onto exploratory `rfc` or `question` issues until the team commits to implementing them.
+
+| Label | Decision Rule | Required Response |
+|---|---|---|
+| `priority:P0` | **Critical:** Active or credibly imminent severe harm on a supported deployment with no safe workaround (e.g., consensus divergence / `app_hash` split, irreversible loss of signed history, live Lean soundness or sandbox bypass, trivial remote node halt). | Interrupt affected work. Contain or hotfix and verify recovery before resuming. |
+| `priority:P1` | **Release Blocker:** Severe correctness, soundness, security, compatibility, or scaling failure that can be isolated or held before shipping (e.g., `ProcessProposal` accepting invalid blocks, $O(N)$ full-DB re-decode per commit, broken pre-release migration). | Assign an owner now. Fix or disable the path before the next `v0.x.0` release. |
+| `priority:P2` | **Planned:** Recoverable bug with a reasonable workaround, important structural refactor, or scheduled roadmap feature. | Schedule after `P0`/`P1`; does not block a release. |
+| `priority:P3` | **Backlog:** Polish, minor UI/doc/test/packaging hygiene with little immediate operational impact. | Batch opportunistically; good candidates for `good first issue`. |
+
+### Calibration Examples
+
+- **Reader rejects supported signed history:** If caught before a planned upgrade, hold the upgrade at `priority:P1`. If a required upgrade leaves a live chain unable to recover or roll back, escalate to `priority:P0`.
+- **Off-consensus mislabeling affecting trust:** An indexer or UI presents an unverified or informal relation as kernel-verified. Hold release or disable the display path at `priority:P1`.
+- **Schema or grammar simplification:** A design proposal without a demonstrated failure or imminent compatibility commitment is an `rfc` (or `priority:P2` once accepted). File any independently reproduced correctness bug separately.
+
+Revisit priority whenever exposure, workarounds, or reproduced evidence change, and note why in a comment.
+
+---
+
+## 3. Labels
+
+Use **3 orthogonal axes**, aiming for **2–3 labels per issue**. Avoid creating duplicate label sets (such as bare `P0` alongside `priority:P0` or overlapping pillar/area tags).
+
+| Axis | Labels | Rule |
+|---|---|---|
+| **Kind** | `bug`, `enhancement`, `refactor`, `rfc`, `documentation`, `question` | Choose **one**. |
+| **Area** | `area:protocol` *(wire, schemas, grammar)*, `area:consensus` *(node, ABCI, storage, governance)*, `area:verification` *(Lean 4, Mathlib, sandbox)*, `area:graph` *(indexing, truth propagation, queries, GraphQL, CLI)*, `area:inspector` *(UI, HTTP server, demo)*, `area:packaging` *(PyPI, CI, localnet, releases)* | Choose **one** primary area when routing helps. |
+| **Priority** | `priority:P0`, `priority:P1`, `priority:P2`, `priority:P3` | Choose **one** on triaged bugs and committed work. |
+| **Modifiers** *(sparse)* | `security`, `breaking-change`, `good first issue`, `help wanted`, `duplicate`, `invalid`, `wontfix` | Apply only when true. |
+
+**Untriaged filter:** Any open bug or committed work item without a `priority:*` label needs triage (no separate `triage` label required):
+
+```text
+is:open -label:priority:P0 -label:priority:P1 -label:priority:P2 -label:priority:P3 -label:rfc -label:question
+```
+
+**Milestones:** Keep at most **one** active GitHub Milestone (e.g., `v0.3.0`) containing `priority:P0` and `priority:P1` release-blockers only. Leave everything else unmilestoned.
+
+---
+
+## 4. Required Body Fields (Humans & Coding Agents)
+
+Every bug report or technical proposal must state two fields in the issue body (provided as dropdowns in `.github/ISSUE_TEMPLATE/`):
+
+- **Evidence:** `reproduced` | `inspected` | `hypothesis` — state the exact commit SHA and observation the evidence supports. Never report a `hypothesis` as a confirmed failure.
+- **Boundary:** `consensus` | `off-consensus` | `cross-boundary` | `unknown` — state whether identical inputs could affect transaction acceptance, canonical signed bytes, replay, or `app_hash`. (`unknown` is fine if the reporter cannot determine it.)
+- **Acceptance check:** One concrete test or observable condition that proves the issue is resolved.
+
+---
+
+## 5. Pull Request Expectations
+
+Before marking a PR ready for review:
+
+- Link the motivating issue or RFC (if one exists) and summarize the behavior change.
+- Run the local checks and report exactly what was run (and any skipped integration/Docker checks):
+  ```bash
+  ruff check .
+  ruff format --check .
+  mypy src tests
+  pytest -q --ignore=tests/integration
+  ```
+- Call out any `breaking-change` wire, enum, CLI, or operator-upgrade impact and update `CHANGELOG.md` under `[Unreleased]`.
