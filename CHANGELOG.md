@@ -19,6 +19,7 @@ All notable changes to Discovery Net are documented in this file.
 
 - **`discovery_net.knowledge_graph.grammar`:** Single source of truth for `NodePlane`, `NodeSort`, `ACYCLIC_RELATION_KINDS`, `sort_of`, `plane_of`, `relation_plane`, `is_acyclic_relation`, `validate_contribution_lean_coherence`, and `validate_relation_endpoints`.
 - **Incremental acyclic relation index on `LocalArtifactLedger`:** Exposes `acyclic_relation_targets(source, kind)` for fast global cycle checks across `subarea_of` and `uses_context` during transaction validation.
+- **Off-consensus stratified bilattice ($\mathcal{L}_5^2$) & DRed truth-propagation engine (`discovery_net.indexing.truth_propagation`):** Implements `TruthValue` (`unproven`, `conditional`, `verified`, `refuted`, `contradictory`), `LeanVerdict`, `ClaimValuation`, `WitnessValuation`, `DefeaterPolicy`, and `TruthGraphEvaluator` with two-pass stratified Dowling–Gallier LFP evaluation, localized Delete-and-Rederive (DRed) updates over the affected downstream cone, Dung grounded defeater semantics on the reviewed tier, strict formal–informal soundness firewall (`formalizes` isolated in $\mathcal{E}$, $\bot_{\mathrm{L}} \Rightarrow \bot_{\mathrm{R}}$), and deterministic axiom-footprint tracking.
 
 ## [0.2.0] - 2026-12-12
 
