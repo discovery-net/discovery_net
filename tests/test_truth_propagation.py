@@ -8,6 +8,14 @@ from discovery_net.indexing import (
     TruthGraphEvaluator,
     TruthValue,
 )
+from discovery_net.indexing.truth_propagation import (
+    HyperArc,
+    SupportLevel,
+    TierDelta,
+    TierEngine,
+    combine_truth,
+    compute_grounded_defeated,
+)
 from discovery_net.inspector.seed import seed_ledger_snapshot
 from discovery_net.knowledge_graph import (
     ArtifactRef,
@@ -75,6 +83,42 @@ def _assert_matches_full_recompute(ev: TruthGraphEvaluator) -> None:
     ev.recompute_all()
     assert inc_claims == ev.all_claim_valuations()
     assert inc_witnesses == ev.all_witness_valuations()
+
+
+def test_generic_tier_engine_and_dung_grounded_extension_work_domain_agnostically() -> None:
+    """Verify the B-hypergraph ADT and pure algorithms operate over arbitrary hashable node IDs."""
+    engine: TierEngine[str] = TierEngine()
+    delta: TierDelta[str] = TierDelta()
+    delta.record_arc_change(
+        "p_ab",
+        engine.sync_arc(
+            "p_ab",
+            HyperArc(
+                arc_id="p_ab",
+                owner="p_ab",
+                asms=frozenset({"A"}),
+                positive_targets=frozenset({"B"}),
+            ),
+        ),
+    )
+    engine.apply_delta(delta)
+    assert combine_truth(engine.support("A"), engine.is_refuted("A")) is TruthValue.UNPROVEN
+    assert combine_truth(engine.support("B"), engine.is_refuted("B")) is TruthValue.CONDITIONAL
+
+    # Grounded Dung semantics: mutual attack cycle (o1 <-> o2) leaves both UNDECIDED -> target safe.
+    defeated_mutual = compute_grounded_defeated(
+        {"p": {"o1"}, "o1": {"o2"}, "o2": {"o1"}},
+        {"o1", "o2"},
+    )
+    assert "p" not in defeated_mutual
+
+    # Unattacked attacker o3 defeats o2, making o1 IN and defeating p.
+    defeated_chain = compute_grounded_defeated(
+        {"p": {"o1"}, "o1": {"o2"}, "o2": {"o3"}},
+        {"o1", "o2", "o3"},
+    )
+    assert defeated_chain == {"o2", "p"}
+    assert SupportLevel.UNPROVEN < SupportLevel.CONDITIONAL < SupportLevel.VERIFIED
 
 
 def test_rfc0002_four_stage_append_only_trajectory_and_no_denying_antecedent() -> None:
