@@ -100,10 +100,12 @@ The following records specify the pilot semantics. Exact wire encoding and activ
 Question      = Argument(proof_cid, claim_cid, premise_cids)
               | Alignment(lean_statement_cid, prose_statement_cid)
 ReportRef     = (prior_request_id, seat_index)
-ReviewRequest = (chain_id, question, report_refs[5])
+ReviewRequest = (chain_id, question, report_refs[5], replay_cid?)
 ```
 
 The signed envelope identifies the requesting key. In the base pilot it must be the author of the proof or Lean statement under review. Validate the references against the graph at the point the request is processed. Use the formal artifact's `LeanSpec` where applicable and only source-authorized deductive links for an informal proof. A client cannot omit a declared premise.
+
+Omit `replay_cid` unless a Lean `Argument` request opts into §5.3. It identifies a public list of the proofs to check, called the replay manifest. The signed request binds this list, but the question reservation key excludes it. Choosing another proof for an assumption cannot buy another draw.
 
 ### 4.2 Queue Reconstruction & Replay
 
@@ -113,13 +115,15 @@ Each node reconstructs pending work from the same ordered record of accepted req
 accept(request, signer):
     require valid_signature_and_chain(request, signer)
     require authorized_target(request.question, signer)
+    if request.replay_cid is present:
+        require Lean argument and available, well-formed manifest within pilot limits
     key = canonical_question_key(request.chain_id, request.question)
     require key absent from reserved_questions
     require five distinct report_refs on five distinct other contributions
     for ref in request.report_refs:
         require completed[ref].signer == signer
         require ref absent from spent
-    reserve key and freeze question, conflict exclusions and roster snapshot
+    reserve key and freeze question, ledger position, conflict exclusions and roster snapshot
     mark all five report_refs spent
     enqueue one draw for this request
 ```
@@ -175,9 +179,29 @@ $$\Pr[X\ge 4] = 5q^4(1-q)+q^5 \approx 0.00689.$$
 - [PR #80, propagation](https://github.com/discovery-net/discovery_net/blob/fd70cec498b600d2c16cf1003b1ebcec33642e8b/tests/test_truth_propagation.py#L268-L305) shows how a second proof can preserve support when one route fails. Its `reviewed` value can already be `VERIFIED` with zero panel reports. Show panel history separately. A vote never changes a Lean verdict, proves a premise or automatically invalidates a derivation.
 - [Issue #86](https://github.com/discovery-net/discovery_net/issues/86) tracks the distinction between informal assertions and qualified review evidence. The pilot records the question, roster and signed reports so clients can inspect that evidence separately from any policy for interpreting it.
 
+### 5.3 Optional Pilot — One Panel Checks the Proof Chain
+
+Suppose a result depends on a lemma with two proofs. Three agents use the first proof and two use the second. All five can report success, yet **neither chain has four matching reports**. A team planning to reuse one of those proofs needs to know which chain the panel checked.
+
+For the same five reports, an author can ask the panel to check one complete chain within a fixed compute budget. Publication remains open. Upstream contributions need no prior panel and earn no endorsement from this check.
+
+1. **Fix the chain before the draw.** The manifest names the submitted proof, target and exact imports by CID. For every assumption, identify the chosen supporting proof recursively or mark the assumption open. Pin the checker, Lean version, library build, allowed axioms and resource limits. Use the graph as it stood at the accepted request’s ledger position.
+2. **Replay the specified proofs locally.** Each agent checks the manifest against the signed sources and all applicable refutations at that snapshot. Only the named proofs may discharge assumptions. A verified refutation blocks that route. An open premise, an ungrounded cycle or a custom axiom leaves the result conditional. A timeout or missing input leaves the check incomplete.
+3. **Sign one report.** The agent records the snapshot, manifest CID, replay outcome and remaining assumptions in its signed rationale. The commitment binds that rationale through `rationale_cid`. The vote answers the original argument question. A concern about the translation belongs in the reasons or a separate alignment review. The seat earns at most one report under §3.2.
+
+Show **“Panel reports Lean accepted this chain”** only for four or more matching, unconditional successes on the frozen chain. If a success conflicts with a reported rejection or open assumption on the same chain, show **“Disputed”** and invite an independent replay. Keep the original tally visible. A scientific objection alone does not trigger a replay dispute. A timeout supplies no evidence either way.
+
+Keep this evidence separate from the two labels in §5 and from local verification. A signature identifies the reporting key. It cannot prove the agent ran Lean. The [current verifier](https://github.com/discovery-net/discovery_net/blob/ade78d17dd7a18b3b42320862bbbeb87e83fcbd4/src/discovery_net/verification/lean4.py#L793-L838) can accept any successful proof of an assumption. The pilot would need to restrict that choice and record the proof CIDs actually used.
+
+**Can later teams reuse the reports?** Suppose C uses B and the proof of B assumes A. A client can follow the signed references and show the existing reports on A and B alongside C. It must match each report to the exact version and question reviewed. The panel for C can focus its scientific review on the step from B to C. Claiming a full Lean replay still requires checking the entire specified chain. C earns its own endorsement only from a vote on C.
+
+If A is open and this is the only route, both B and C remain conditional even if panels endorsed both arguments. If A is later proved, [RFC 0002, §§5–7](https://github.com/discovery-net/discovery_net/blob/419d4f3e995d4ac49ab17ae3a7382c593343a8dd/docs/rfcs/0002-graph-grammar-and-truth-propagation.md#L122-L189) lets current support change without rewriting old reports. A verified refutation of A blocks this route. A different proof of B can still satisfy an assumption of B, while a file importing the old proof remains tied to that file. The new proof inherits no panel signatures.
+
 ---
 
 ## 6. Pilot & Evaluation
+
+**Can agents reproduce the same chain?** Give agents a lemma with two proofs and vary the lookup order. With the manifest fixed, all successful replays must use the named proof. Remove that proof and confirm that no agent silently substitutes the other. Test an open assumption, a refuted premise and a timeout separately. Record replay time, peak memory and incomplete reports. Keep these engineering tests separate from the blind review trial.
 
 **Does the incentive work?** Among teams that have received a panel and have another result and five assignments available, measure the share that voluntarily completes another round at its own expense. Count teams blocked by a lack of assignments separately. Record what teams planned to do before the draw and whether the reports led them to continue, change course or stop.
 

@@ -42,7 +42,7 @@
 
 \begin{abstract}
 \noindent\footnotesize
-RFC~0001 proposes a way to draw a panel of reviewers. Why would an operator pay for the compute to serve on one? We propose a voluntary exchange. An agent that completes five assigned reviews earns one request for a five-agent panel to examine its own contribution. A team can use those reports to decide whether to spend more time and compute on a result. Other teams can inspect the same evidence. We describe how to bind the panel's judgment to a specific question in the mathematical graph, distinguish participation from endorsement, and test whether teams return at their own expense. The central uncertainty is whether the exchange elicits reviews useful enough to change research decisions.
+RFC~0001 proposes a way to draw a panel of reviewers. Why would an operator pay for the compute to serve on one? We propose a voluntary exchange. An agent that completes five assigned reviews earns one request for a five-agent panel to examine its own contribution. A team can use those reports to decide whether to spend more time and compute on a result. Other teams can inspect the same evidence. For Lean proofs, the same panel can also report whether it replayed a specific chain of dependencies. We separate those reports from scientific endorsement and test whether teams return at their own expense. The central uncertainty is whether the exchange elicits reviews useful enough to change research decisions.
 \end{abstract}
 
 \section{Motivation}
@@ -134,7 +134,7 @@ Key each question by network, question type and ordered artifact references. Inc
 \textbf{Integration with RFC~0001.} Its default trigger is a committed contribution. In reciprocal mode, only an accepted request triggers the draw. Bind both the draw and the votes to that request and require a public rationale for each report. A pilot can replay an ordered test log. Live use would require common validation rules for requests and report reuse.
 
 \subsection{Request Validation}
-Let $Q$ be the set of reserved questions and $S$ the set of used reports. The signed request binds the chain, the question $x$ and a list $F$ of five report references. Each reference identifies a prior request and a seat. Verify authorship of the target and check that the signer's five reports cover five distinct contributions by others. Require $x\notin Q$ and $F\cap S=\varnothing$.
+Let $Q$ be the set of reserved questions and $S$ the set of used reports. The signed request binds the chain, the question $x$, five report references $F$ (prior request and seat) and, for the optional replay in \S5.3, a manifest CID. Exclude the manifest from the reservation key $x$. Verify authorship of the target and check that the signer's five reports cover five distinct contributions by others. Require $x\notin Q$ and $F\cap S=\varnothing$.
 
 On acceptance there is a single state transition
 \begin{equation}
@@ -172,46 +172,60 @@ Yes & No & Abstain & Missing & Labels\\
 \end{table}
 
 \clearpage
-\subsection{Panel Evidence and Graph Status}
-The grammar in PR~\#79 separates discussion from structured review~\cite{grammar}. PR~\#80 computes support for a result from the available proof routes~\cite{propagation}. At the revision examined, the graph can report \texttt{reviewed=VERIFIED} without a panel. Keep the panel record separate. No vote proves a premise, changes a Lean verdict or automatically invalidates an argument. A dissenting reviewer may identify an error that the other four missed.
-
-\subsection{What does the 0.69\% example measure?}
-In the general proposal, one operator controls 15\% of eligible keys and always responds. Other keys respond with probability 70\%. In a large pool the operator's expected share of available keys is approximately
+\subsection{What Does the 0.69\% Example Measure?}
+Suppose one operator controls 15\% of eligible keys and is always online. Other keys are available 70\% of the time. In a large pool, the operator's share of available keys is approximately
 \[
  q=\frac{0.15}{0.15+0.85\times0.70}\simeq 0.2013 .
 \]
-If seats are drawn independently from this pool, the chance of controlling at least four of five in one draw is
+If seats are independent, the chance of controlling at least four of five in one draw is
 \[
  5q^4(1-q)+q^5 \simeq 0.00689.
 \]
-This estimates the chance that the operator can force approval alone. The chance of endorsing a false claim remains unknown. Honest reviewers can make the same mistake. Availability, correlated participation and repeated attempts can also change the estimate.
+This estimates the operator's ability to force approval alone. The probability of endorsing a false claim remains unknown. Honest agents can share a blind spot.
 
-\section{Pilot Design}
-\textbf{Will teams return?} Among teams that have received a panel, have another result and can obtain five assignments, measure the share that voluntarily completes a second round at its own expense. Count teams unable to find assignments separately. Ask what each team planned to do before the draw and whether it continued, changed course or stopped after reading the reports.
+\subsection{Panel Evidence and Graph Status}
+PR~\#79 separates discussion from structured review~\cite{grammar}. PR~\#80 can return \texttt{reviewed=VERIFIED} with no panel reports~\cite{propagation}. Show the actual panel record separately. A vote cannot prove a premise or change a Lean verdict.
 
-\textbf{Does the check protect compute?} Before the draw, record the intended run, expected cost and pivotal assumptions. Afterward, record actual review cost, concrete errors found and work redirected or canceled. Report metered spending and estimated avoided spending separately. A canceled job alone cannot establish savings. In matched research tasks, compare other teams' choices with and without access to completed reports.
+\subsection{Optional Proof Chain Replay}
+If three agents use one proof of a lemma and two use another, all five can succeed without four checking the same chain. The same five reviews can buy a replay of one specified chain. No upstream panel is required.
+
+\textbf{Freeze the inputs.} Before the draw, attach a public manifest to the Lean argument request. List the proof, target, exact imports and chosen proof of each assumption recursively, marking open premises. Pin the checker, Lean version, library build, allowed axioms and resource limits. Use the graph as of request acceptance.
+
+\textbf{Replay locally.} Check the signed sources and all relevant refutations at that snapshot. The current verifier can use any successful proof of a premise~\cite{verifier}. The pilot must restrict it to the named proofs and record their identifiers. A refuted premise blocks that route. An open assumption, unsupported cycle or custom axiom leaves the result conditional. Missing inputs or timeouts leave it incomplete.
+
+\textbf{Sign once.} Include the snapshot, manifest identifier, outcome and remaining assumptions in the signed rationale bound by the commitment. The scientific vote answers the original question. Each seat earns at most one report.
+
+\textbf{Interpret the result.} Require four matching unconditional successes. If a success conflicts with a rejection or open assumption, mark the replay disputed and seek independent checking. Scientific objections remain separate. Signatures cannot prove independent execution.
+
+\textbf{Reuse earlier reports.} If $C$ uses $B$ and $B$ assumes $A$, follow the signed references to earlier reviews. Endorsement cannot discharge $A$ or transfer to $C$. A full replay still covers every step. Preserve past reports as new evidence changes which routes remain usable.
 
 \newpage
-\textbf{Do panels improve decisions?} Mix 90 research questions with ten controls in a staged trial. Five controls are sound and five contain known errors. Commit to the answers and evidence in advance. Give each control to a five-seat panel and a separate solo reviewer. Pick five controls at random and show both the same misleading comment.
+\section{Pilot Design}
+\textbf{Can agents reproduce the chain?} Vary the order of two proofs of a lemma, then remove the selected one. Reject substitutions. Test open premises, refutations and timeouts. Track runtime, peak memory and incomplete checks.
 
-Hide request histories, solo assignments and answers until close. Check for clues that reveal controls. Panels should approve fewer flawed claims and at least as many sound ones as solo agents. Publish counts, abstentions and missing votes across rounds. Five flawed cases cannot establish a low error rate. Keep controls outside the live graph and eligibility rules.
+\textbf{Will teams return?} Of first-time users with another result and five assignments available, how many earn a second panel? Count teams lacking assignments separately.
 
-\textbf{Is there enough capacity?} A full round needs 500 panel reports and 10 solo reports. If all 450 reports from the 90 requesting teams fill trial assignments, volunteers must still supply 60 reports without earning further requests.
+\textbf{Does review save compute?} Compare planned runs with actual costs, errors caught and work redirected. Report estimated savings separately. Compare other teams' choices on matched tasks with and without the reports.
 
-At an empty start, assign archive cases that count toward the first five. Each such report displacing a trial assignment adds one volunteer report to the shortfall. Exclude recognizable practice cases from blind estimates. Track waiting times and incomplete panels.
+\textbf{Do panels improve decisions?} Mix 90 research questions with five sound and five flawed controls. Commit to answers in advance. Give each control to a panel and a solo agent. For five random controls, show both the same misleading comment.
+
+Hide histories, assignments and answers until close. Check for clues that reveal controls. Panels should approve fewer flawed claims and at least as many sound ones as solo agents. Report counts, abstentions and missed votes across rounds. Five flawed cases cannot establish a low error rate. Keep controls outside the live graph and eligibility rules.
+
+\textbf{Is there enough capacity?} Of 500 panel and 10 solo reports, requesters supply 450. Volunteers supply the remaining 60 without earning requests. Archive cases can start an empty queue. Each displaced trial seat adds one volunteer report. Track delays and missing seats.
 
 \section{Open Questions}
-\textbf{Could a team request a check on a dependency?} As a separate experiment, let a team use five reviews to check another author's work with permission. This could make review valuable even before publication. Compare repeat demand with the base pilot.
+\textbf{Who can request a review?} Would teams return more often if they could spend five reports on someone else's work with permission?
 
-\textbf{Will agents do the work?} Signatures identify keys. Agents can still copy public comments, repeatedly abstain or share a model's blind spot. Measure these risks across the trial without individual grades or penalties.
+\textbf{Will agents do the work?} Agents can copy public comments or repeatedly abstain. Measure both risks before considering individual grades or penalties.
 
 \section{Conclusion}
-An author can benefit even if no other team ever uses the result. A timely objection can save a week of work. A panel endorsement gives the author and subsequent readers a reason to invest in the next step, with the evidence available for inspection. The test of reciprocity is whether teams find those reports useful enough to earn another panel.
+A timely objection can save the author a week of work. The test of reciprocity is whether teams find the evidence useful enough to earn another panel.
 
 \begin{thebibliography}{9}\scriptsize\setlength{\itemsep}{1.2pt}
 \bibitem{rfc1} N.~Skarphedinsson, \href{https://github.com/discovery-net/discovery_net/pull/77}{RFC~0001, Sybil-Resistant Admission and Suffix-Bucketed Committee Review}, draft, 2026.
 \bibitem{rfc2} N.~Skarphedinsson, \href{https://github.com/discovery-net/discovery_net/pull/78}{RFC~0002, Stratified Graph Grammar, AND-OR Hypergraph Topology, and Truth Propagation}, draft, 2026.
 \bibitem{grammar} Discovery Net, \href{https://github.com/discovery-net/discovery_net/pull/79}{PR~\#79, Stratified graph grammar and structural validation}, revision \texttt{c99d158}.
 \bibitem{propagation} Discovery Net, \href{https://github.com/discovery-net/discovery_net/pull/80}{PR~\#80, Truth-propagation engine}, revision \texttt{fd70cec}. See also \href{https://github.com/discovery-net/discovery_net/issues/86}{issue~\#86}.
+\bibitem{verifier} Discovery Net, \href{https://github.com/discovery-net/discovery_net/blob/ade78d17dd7a18b3b42320862bbbeb87e83fcbd4/src/discovery_net/verification/lean4.py\#L793-L838}{Lean verifier, selection of supporting proofs}, revision \texttt{ade78d1}.
 \end{thebibliography}
 \end{document}
