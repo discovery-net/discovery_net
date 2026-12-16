@@ -55,6 +55,7 @@ dev = [
 packages = ["src/discovery_net"]
 
 [tool.hatch.build.targets.sdist]
+skip-excluded-dirs = true
 exclude = [
   "/.agents",
   "/.claude",
