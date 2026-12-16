@@ -1,7 +1,7 @@
 # Defines the contract for persisting committed artifact-ledger state.
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerEntry
 
@@ -32,3 +32,16 @@ class ArtifactLedgerStore(Protocol):
     def load(self) -> ArtifactLedgerSnapshot | None: ...
 
     def save(self, snapshot: ArtifactLedgerSnapshot) -> None: ...
+
+
+@runtime_checkable
+class IncrementalArtifactLedgerStore(ArtifactLedgerStore, Protocol):
+    """Loads full snapshots for recovery and atomically appends committed blocks."""
+
+    def append_block(
+        self,
+        *,
+        height: int,
+        new_entries: tuple[ArtifactLedgerEntry, ...],
+        expected_committed_height: int | None = None,
+    ) -> None: ...

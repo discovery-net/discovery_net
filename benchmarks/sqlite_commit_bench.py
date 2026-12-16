@@ -477,8 +477,13 @@ def run_benchmark(args: argparse.Namespace) -> int:
                         def _commit_append(
                             h: int = next_height,
                             entries: tuple[ArtifactLedgerEntry, ...] = new_entries,
+                            expected_head: int = current_height,
                         ) -> None:
-                            store.append_block(height=h, new_entries=entries)  # type: ignore[attr-defined]
+                            store.append_block(
+                                height=h,
+                                new_entries=entries,
+                                expected_committed_height=expected_head,
+                            )
 
                         commit_fn = _commit_append
                     else:
@@ -881,6 +886,7 @@ def plot_runs(args: argparse.Namespace) -> int:
         )
 
         max_speedup = 10.0
+        lb_annotations: list[tuple[int, float, str]] = []
         for wl_idx, (workload, wl_label, ls) in enumerate(
             (
                 ("empty_commit", "Empty block", "-"),
@@ -944,20 +950,27 @@ def plot_runs(args: argparse.Namespace) -> int:
                         s=75,
                         zorder=5,
                     )
-                    y_offset = 10 if wl_idx == 0 else -15
-                    va_align = "bottom" if wl_idx == 0 else "top"
                     for lb_x, lb_y in zip(lb_xs, lb_ys, strict=True):
-                        ax_fourth.annotate(
-                            f">{lb_y:,.0f}x",
-                            (lb_x, lb_y),
-                            textcoords="offset points",
-                            xytext=(0, y_offset),
-                            ha="center",
-                            va=va_align,
-                            fontsize=8,
-                            fontweight="bold",
-                            color=color,
-                        )
+                        lb_annotations.append((lb_x, lb_y, color))
+        grouped_lb: dict[int, list[tuple[float, str]]] = {}
+        for lb_x, lb_y, color in lb_annotations:
+            grouped_lb.setdefault(lb_x, []).append((lb_y, color))
+        for lb_x, items in grouped_lb.items():
+            ordered = sorted(items, key=lambda item: item[0], reverse=True)
+            for rank, (lb_y, color) in enumerate(ordered):
+                y_offset = 10 if rank == 0 else -14 - 12 * (rank - 1)
+                va_align = "bottom" if rank == 0 else "top"
+                ax_fourth.annotate(
+                    f">{lb_y:,.0f}x",
+                    (lb_x, lb_y),
+                    textcoords="offset points",
+                    xytext=(0, y_offset),
+                    ha="center",
+                    va=va_align,
+                    fontsize=8,
+                    fontweight="bold",
+                    color=color,
+                )
         ax_fourth.set_ylim(bottom=0.6, top=max_speedup * 4.5)
         ax_fourth.legend(
             loc="lower right",
