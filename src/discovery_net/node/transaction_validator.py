@@ -4,10 +4,15 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from discovery_net.knowledge_graph import (
+    ACYCLIC_RELATION_KINDS,
+    AUTHOR_GATED_DEDUCTIVE_RELATIONS,
     ArtifactRef,
     Contribution,
+    ContributionKind,
     ContributionRelation,
-    LeanRole,
+    RelationKind,
+    validate_lean_reference_endpoints,
+    validate_relation_endpoints,
 )
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerLookup
 from discovery_net.wire import (
@@ -19,8 +24,6 @@ from discovery_net.wire import (
     decode_transaction,
     verify_transaction,
 )
-
-_ALLOWED_DEPENDENCY_ROLES = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
 
 
 class TransactionCode(IntEnum):
@@ -41,6 +44,12 @@ class TransactionResult:
     """The deterministic application result for one transaction."""
 
     code: TransactionCode
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedContribution:
+    contribution: Contribution
+    signer_public_key: bytes
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -98,17 +107,62 @@ class TransactionValidator:
             if isinstance(artifact, Contribution)
         }
         # Cache decoded ledger lookups per transaction so repeated references stay O(tx).
-        resolved_cache: dict[ArtifactRef, Contribution | None] = dict(included_contributions)
+        resolved_cache: dict[ArtifactRef, _ResolvedContribution | None] = {
+            reference: _ResolvedContribution(
+                contribution=artifact,
+                signer_public_key=envelope.signer_public_key,
+            )
+            for reference, envelope, artifact in zip(
+                references,
+                signed_transaction.envelopes,
+                decoded_artifacts,
+                strict=True,
+            )
+            if isinstance(artifact, Contribution)
+        }
+        new_acyclic_edges: dict[RelationKind, list[tuple[ArtifactRef, ArtifactRef]]] = {}
 
-        for reference, artifact in zip(references, decoded_artifacts, strict=True):
+        for reference, envelope, artifact in zip(
+            references,
+            signed_transaction.envelopes,
+            decoded_artifacts,
+            strict=True,
+        ):
             if isinstance(artifact, ContributionRelation):
-                if (
-                    _resolve_contribution(artifact.from_contribution, artifacts, resolved_cache)
-                    is None
-                    or _resolve_contribution(artifact.to_contribution, artifacts, resolved_cache)
-                    is None
-                ):
+                from_resolved = _resolve_contribution(
+                    artifact.from_contribution,
+                    artifacts,
+                    resolved_cache,
+                )
+                to_resolved = _resolve_contribution(
+                    artifact.to_contribution,
+                    artifacts,
+                    resolved_cache,
+                )
+                if from_resolved is None or to_resolved is None:
                     return TransactionResult(code=TransactionCode.MISSING_REFERENCE)
+                try:
+                    validate_relation_endpoints(
+                        artifact.kind,
+                        from_resolved.contribution,
+                        to_resolved.contribution,
+                    )
+                except ValueError:
+                    return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
+                if (
+                    artifact.kind in AUTHOR_GATED_DEDUCTIVE_RELATIONS
+                    and envelope.signer_public_key != from_resolved.signer_public_key
+                ):
+                    return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
+                if artifact.kind is RelationKind.RETRACTS and (
+                    envelope.signer_public_key != from_resolved.signer_public_key
+                    or envelope.signer_public_key != to_resolved.signer_public_key
+                ):
+                    return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
+                if artifact.kind in ACYCLIC_RELATION_KINDS:
+                    new_acyclic_edges.setdefault(artifact.kind, []).append(
+                        (artifact.from_contribution, artifact.to_contribution)
+                    )
                 continue
 
             lean_code = _validate_lean_references(
@@ -119,9 +173,21 @@ class TransactionValidator:
             )
             if lean_code is not None:
                 return TransactionResult(code=lean_code)
+            if (
+                artifact.kind is ContributionKind.DEFINITION
+                and artifact.lean is not None
+                and artifact.lean.dependencies
+            ):
+                new_acyclic_edges.setdefault(RelationKind.USES_CONTEXT, []).extend(
+                    (reference, dep_ref) for dep_ref in artifact.lean.dependencies
+                )
 
         if _has_same_tx_lean_cycle(included_contributions):
             return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
+
+        for relation_kind, edges in new_acyclic_edges.items():
+            if _creates_acyclic_relation_cycle(relation_kind, edges, artifacts):
+                return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
 
         return TransactionResult(code=TransactionCode.ACCEPTED)
 
@@ -129,8 +195,8 @@ class TransactionValidator:
 def _resolve_contribution(
     reference: ArtifactRef,
     artifacts: ArtifactLedgerLookup,
-    resolved_cache: dict[ArtifactRef, Contribution | None],
-) -> Contribution | None:
+    resolved_cache: dict[ArtifactRef, _ResolvedContribution | None],
+) -> _ResolvedContribution | None:
     if reference in resolved_cache:
         return resolved_cache[reference]
     envelope = artifacts.envelope_by_ref(reference)
@@ -138,7 +204,14 @@ def _resolve_contribution(
         resolved_cache[reference] = None
         return None
     decoded = decode_payload(envelope.payload_type, envelope.payload)
-    result = decoded if isinstance(decoded, Contribution) else None
+    result = (
+        _ResolvedContribution(
+            contribution=decoded,
+            signer_public_key=envelope.signer_public_key,
+        )
+        if isinstance(decoded, Contribution)
+        else None
+    )
     resolved_cache[reference] = result
     return result
 
@@ -147,7 +220,7 @@ def _validate_lean_references(
     reference: ArtifactRef,
     contribution: Contribution,
     artifacts: ArtifactLedgerLookup,
-    resolved_cache: dict[ArtifactRef, Contribution | None],
+    resolved_cache: dict[ArtifactRef, _ResolvedContribution | None],
 ) -> TransactionCode | None:
     spec = contribution.lean
     if spec is None:
@@ -161,26 +234,36 @@ def _validate_lean_references(
     if reference in all_refs:
         return TransactionCode.INVALID_TRANSACTION
 
+    resolved_deps: list[Contribution] = []
     for dep_ref in spec.dependencies:
-        target_contrib = _resolve_contribution(dep_ref, artifacts, resolved_cache)
-        if target_contrib is None:
+        resolved = _resolve_contribution(dep_ref, artifacts, resolved_cache)
+        if resolved is None:
             return TransactionCode.MISSING_REFERENCE
-        if target_contrib.lean is None or target_contrib.lean.role not in _ALLOWED_DEPENDENCY_ROLES:
-            return TransactionCode.INVALID_TRANSACTION
+        resolved_deps.append(resolved.contribution)
 
+    resolved_assumptions: list[Contribution] = []
     for assumption_ref in spec.assumptions:
-        target_contrib = _resolve_contribution(assumption_ref, artifacts, resolved_cache)
-        if target_contrib is None:
+        resolved = _resolve_contribution(assumption_ref, artifacts, resolved_cache)
+        if resolved is None:
             return TransactionCode.MISSING_REFERENCE
-        if target_contrib.lean is None or target_contrib.lean.role is not LeanRole.STATEMENT:
-            return TransactionCode.INVALID_TRANSACTION
+        resolved_assumptions.append(resolved.contribution)
 
+    resolved_target: Contribution | None = None
     if spec.target is not None:
-        target_contrib = _resolve_contribution(spec.target, artifacts, resolved_cache)
-        if target_contrib is None:
+        resolved = _resolve_contribution(spec.target, artifacts, resolved_cache)
+        if resolved is None:
             return TransactionCode.MISSING_REFERENCE
-        if target_contrib.lean is None or target_contrib.lean.role is not LeanRole.STATEMENT:
-            return TransactionCode.INVALID_TRANSACTION
+        resolved_target = resolved.contribution
+
+    try:
+        validate_lean_reference_endpoints(
+            contribution,
+            dependencies=resolved_deps,
+            assumptions=resolved_assumptions,
+            target=resolved_target,
+        )
+    except ValueError:
+        return TransactionCode.INVALID_TRANSACTION
 
     return None
 
@@ -218,3 +301,40 @@ def _has_same_tx_lean_cycle(included_contributions: dict[ArtifactRef, Contributi
         return False
 
     return any(state.get(node, 0) == 0 and dfs(node) for node in adjacency)
+
+
+def _creates_acyclic_relation_cycle(
+    kind: RelationKind,
+    new_edges: list[tuple[ArtifactRef, ArtifactRef]],
+    artifacts: ArtifactLedgerLookup,
+) -> bool:
+    """Return True if adding new_edges to committed edges of `kind` introduces a cycle."""
+    deduped_edges: list[tuple[ArtifactRef, ArtifactRef]] = []
+    new_adj: dict[ArtifactRef, set[ArtifactRef]] = {}
+    for source, target in new_edges:
+        targets = new_adj.setdefault(source, set())
+        if target not in targets:
+            targets.add(target)
+            deduped_edges.append((source, target))
+
+    for source, target in deduped_edges:
+        visited: set[ArtifactRef] = {target}
+        stack: list[ArtifactRef] = [target]
+        while stack:
+            current = stack.pop()
+            if current == source:
+                return True
+            for neighbor in artifacts.acyclic_relation_targets(current, kind):
+                if neighbor == source:
+                    return True
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    stack.append(neighbor)
+            for neighbor in new_adj.get(current, ()):
+                if neighbor == source:
+                    return True
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    stack.append(neighbor)
+
+    return False

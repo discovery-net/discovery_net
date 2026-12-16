@@ -40,7 +40,7 @@ CHAIN_ID = "discovery-net-devnet"
 PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 RPC_URL = "http://127.0.0.1:26657"
 ARTIFACT = Contribution(
-    kind=ContributionKind.PROBLEM_STATEMENT,
+    kind=ContributionKind.CLAIM,
     title="Riemann hypothesis",
     body="All nontrivial zeros have real part one half.",
     created_at=datetime(2026, 8, 25, 12, tzinfo=UTC),
@@ -61,7 +61,7 @@ QUESTION_REF = artifact_ref(
     sign_artifact(
         chain_id=CHAIN_ID,
         artifact=Contribution(
-            kind=ContributionKind.QUESTION,
+            kind=ContributionKind.DISCUSSION,
             title="What is known?",
             body="Collect the known results.",
             created_at=ARTIFACT.created_at,
@@ -404,7 +404,7 @@ def test_rpc_client_rejects_malformed_responses(payload: bytes) -> None:
 
 def test_submitter_signs_and_broadcasts_a_lean_contribution() -> None:
     lean_artifact = Contribution(
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Formal Lean proof",
         body="Proves 1 + 1 = 2.",
         created_at=ARTIFACT.created_at,

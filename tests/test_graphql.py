@@ -37,7 +37,7 @@ def test_graphql_composes_filtered_search_and_nested_graph_traversal() -> None:
         query Research($title: String!) {
           indexedHeight
           problems: contributions(
-            kind: PROBLEM_STATEMENT
+            kind: CLAIM
             titleContains: $title
           ) {
             artifactRef
@@ -52,15 +52,15 @@ def test_graphql_composes_filtered_search_and_nested_graph_traversal() -> None:
             }
             proofs: incomingContributions(
               via: ABOUT
-              kind: PROOF_ATTEMPT
+              kind: PROOF
             ) {
               artifactRef
               title
-              supportingContributions: incomingContributions(via: SUPPORTS) {
+              supportingContributions: incomingContributions(via: ATTESTS) {
                 kind
                 title
               }
-              contradictingContributions: incomingContributions(via: CONTRADICTS) {
+              contradictingContributions: incomingContributions(via: DEFEATS) {
                 kind
                 title
               }
@@ -96,10 +96,10 @@ def test_graphql_composes_filtered_search_and_nested_graph_traversal() -> None:
                         "artifactRef": graph.references["proof"],
                         "title": "A spectral proof attempt",
                         "supportingContributions": [
-                            {"kind": "DISCUSSION", "title": "Promising reduction"}
+                            {"kind": "REVIEW", "title": "Promising reduction"}
                         ],
                         "contradictingContributions": [
-                            {"kind": "OBJECTION", "title": "Domain mismatch"}
+                            {"kind": "REVIEW", "title": "Domain mismatch"}
                         ],
                         "replies": [
                             {"kind": "DISCUSSION", "title": "Could the domain be restricted?"}
@@ -205,7 +205,7 @@ def _graph_fixture() -> _GraphFixture:
     references["problem"] = _append(
         entries,
         Contribution(
-            kind=ContributionKind.PROBLEM_STATEMENT,
+            kind=ContributionKind.CLAIM,
             title="The Riemann Hypothesis",
             body="All non-trivial zeros have real part one half.",
             created_at=NOW,
@@ -213,15 +213,15 @@ def _graph_fixture() -> _GraphFixture:
     )
     references["proof"] = _append(
         entries,
-        _contribution(ContributionKind.PROOF_ATTEMPT, "A spectral proof attempt"),
+        _contribution(ContributionKind.PROOF, "A spectral proof attempt"),
     )
     references["support"] = _append(
         entries,
-        _contribution(ContributionKind.DISCUSSION, "Promising reduction"),
+        _contribution(ContributionKind.REVIEW, "Promising reduction"),
     )
     references["objection"] = _append(
         entries,
-        _contribution(ContributionKind.OBJECTION, "Domain mismatch"),
+        _contribution(ContributionKind.REVIEW, "Domain mismatch"),
     )
     references["reply"] = _append(
         entries,
@@ -244,11 +244,11 @@ def _graph_fixture() -> _GraphFixture:
     )
     references["supports_proof"] = _append(
         entries,
-        _relation(references["support"], references["proof"], RelationKind.SUPPORTS),
+        _relation(references["support"], references["proof"], RelationKind.ATTESTS),
     )
     references["contradicts_proof"] = _append(
         entries,
-        _relation(references["objection"], references["proof"], RelationKind.CONTRADICTS),
+        _relation(references["objection"], references["proof"], RelationKind.DEFEATS),
     )
 
     index = KnowledgeGraphIndex()

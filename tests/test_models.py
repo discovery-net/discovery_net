@@ -54,19 +54,15 @@ def test_contribution_rejects_naive_timestamp() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "kind",
-    [ContributionKind.REVIEW_ASSIGNMENT, ContributionKind.REVIEW],
-)
-def test_review_artifacts_are_ordinary_contributions(kind: ContributionKind) -> None:
+def test_review_artifacts_are_ordinary_contributions() -> None:
     contribution = Contribution(
-        kind=kind,
-        title=kind.value.replace("_", " ").title(),
+        kind=ContributionKind.REVIEW,
+        title="Review",
         body="Review workflow details can be modeled later.",
         created_at=NOW,
     )
 
-    assert contribution.kind is kind
+    assert contribution.kind is ContributionKind.REVIEW
 
 
 def test_relation_connects_two_artifact_references() -> None:
@@ -97,7 +93,7 @@ def test_relation_cannot_link_a_contribution_to_itself() -> None:
         ContributionRelation(
             from_contribution=ROOT_REF,
             to_contribution=ROOT_REF,
-            kind=RelationKind.SUPPORTS,
+            kind=RelationKind.ATTESTS,
             created_at=NOW,
         )
 
@@ -124,7 +120,7 @@ def test_source_file_rejects_noncanonical_paths(bad_path: str) -> None:
 
 def test_contribution_supports_sorted_non_lean_source_files() -> None:
     contribution = Contribution(
-        kind=ContributionKind.REPRODUCTION,
+        kind=ContributionKind.REVIEW,
         title="Python verification script",
         body="",
         created_at=NOW,
@@ -144,7 +140,7 @@ def test_contribution_requires_sorted_unique_files() -> None:
 
     with pytest.raises(ValueError, match="strictly sorted"):
         Contribution(
-            kind=ContributionKind.FORMALIZATION,
+            kind=ContributionKind.PROOF,
             title="Unsorted files",
             body="",
             created_at=NOW,
@@ -152,7 +148,7 @@ def test_contribution_requires_sorted_unique_files() -> None:
         )
     with pytest.raises(ValueError, match="duplicate paths"):
         Contribution(
-            kind=ContributionKind.FORMALIZATION,
+            kind=ContributionKind.PROOF,
             title="Duplicate files",
             body="",
             created_at=NOW,
@@ -187,7 +183,7 @@ def test_lean_contribution_rejects_reserved_or_invalid_lean_module_paths_on_all_
 
     with pytest.raises(ValueError):
         Contribution(
-            kind=ContributionKind.THEOREM,
+            kind=ContributionKind.PROOF,
             title="Reserved path attack",
             body="",
             created_at=NOW,
@@ -211,7 +207,7 @@ def test_lean_contribution_requires_entrypoint_in_files_and_case_unique_lean_pat
 
     with pytest.raises(ValueError, match="entrypoint must match"):
         Contribution(
-            kind=ContributionKind.THEOREM,
+            kind=ContributionKind.PROOF,
             title="Missing entrypoint",
             body="",
             created_at=NOW,
@@ -221,7 +217,7 @@ def test_lean_contribution_requires_entrypoint_in_files_and_case_unique_lean_pat
 
     with pytest.raises(ValueError, match="case-insensitively"):
         Contribution(
-            kind=ContributionKind.THEOREM,
+            kind=ContributionKind.PROOF,
             title="Case collision",
             body="",
             created_at=NOW,
@@ -230,6 +226,35 @@ def test_lean_contribution_requires_entrypoint_in_files_and_case_unique_lean_pat
                 SourceFile(path="Topic/main.lean", content=""),
             ),
             lean=spec,
+        )
+
+
+def test_contribution_enforces_lean_role_and_plane_coherence() -> None:
+    proof_spec = LeanSpec(
+        toolchain="leanprover/lean4:v4.36.0",
+        role=LeanRole.PROOF,
+        entrypoint="Topic/Main.lean",
+        declaration="t",
+    )
+    files = (SourceFile(path="Topic/Main.lean", content="theorem t : True := trivial\n"),)
+
+    with pytest.raises(ValueError, match="cannot carry a LeanSpec"):
+        Contribution(
+            kind=ContributionKind.DISCUSSION,
+            title="Chat with Lean",
+            body="",
+            created_at=NOW,
+            files=files,
+            lean=proof_spec,
+        )
+    with pytest.raises(ValueError, match="requires LeanRole 'statement'"):
+        Contribution(
+            kind=ContributionKind.CLAIM,
+            title="Claim with proof role",
+            body="",
+            created_at=NOW,
+            files=files,
+            lean=proof_spec,
         )
 
 
@@ -314,7 +339,7 @@ def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
         SourceFile(path=f"f{index:02d}.txt", content="x") for index in range(MAX_CONTRIBUTION_FILES)
     )
     Contribution(
-        kind=ContributionKind.REPRODUCTION,
+        kind=ContributionKind.REVIEW,
         title="At file count limit",
         body="",
         created_at=NOW,
@@ -327,7 +352,7 @@ def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
     )
     with pytest.raises(ValueError, match="32 files"):
         Contribution(
-            kind=ContributionKind.REPRODUCTION,
+            kind=ContributionKind.REVIEW,
             title="Too many files",
             body="",
             created_at=NOW,
@@ -336,7 +361,7 @@ def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
 
     # Exact 64 KiB boundary using UTF-8 bytes
     exact_cap = Contribution(
-        kind=ContributionKind.REPRODUCTION,
+        kind=ContributionKind.REVIEW,
         title="Exact 64 KiB cap",
         body="",
         created_at=NOW,
@@ -349,7 +374,7 @@ def test_contribution_enforces_file_count_and_total_utf8_byte_caps() -> None:
 
     with pytest.raises(ValueError, match="65536 UTF-8 bytes"):
         Contribution(
-            kind=ContributionKind.REPRODUCTION,
+            kind=ContributionKind.REVIEW,
             title="One byte over 64 KiB cap",
             body="",
             created_at=NOW,
@@ -394,7 +419,7 @@ def test_source_file_enforces_total_path_cap_and_directory_prefix_collisions() -
     # Adjacent and non-adjacent file-vs-directory prefix collisions must both be rejected.
     with pytest.raises(ValueError, match="collides with directory prefix"):
         Contribution(
-            kind=ContributionKind.REPRODUCTION,
+            kind=ContributionKind.REVIEW,
             title="Prefix collision",
             body="",
             created_at=NOW,

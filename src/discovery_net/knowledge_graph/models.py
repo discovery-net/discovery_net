@@ -9,6 +9,7 @@ from itertools import pairwise
 from typing import Final
 
 from discovery_net.knowledge_graph.enums import ContributionKind, LeanRole, RelationKind
+from discovery_net.knowledge_graph.grammar import validate_contribution_lean_coherence
 from discovery_net.knowledge_graph.identifiers import ArtifactRef
 
 RESERVED_LEAN_ROOT_MODULES: Final[frozenset[str]] = frozenset(
@@ -241,6 +242,7 @@ class Contribution:
         if self.lean is not None:
             if not isinstance(self.lean, LeanSpec):
                 raise TypeError("lean must be a LeanSpec or None")
+            validate_contribution_lean_coherence(self.kind, self.lean)
             if self.lean.entrypoint not in file_paths:
                 raise ValueError("lean entrypoint must match a file path in files")
             folded_lean_paths: set[str] = set()

@@ -4,20 +4,18 @@
   const REFRESH_INTERVAL_MS = 2000;
   const RESPONSE_RELATIONS = new Set([
     "replies_to",
-    "supports",
-    "contradicts",
-    "verifies",
-    "reproduces",
+    "attests",
+    "defeats",
+    "retracts",
     "formalizes",
-    "refines",
   ]);
-  const PROBLEM_KINDS = new Set(["problem_statement", "conjecture", "question"]);
+  const PROBLEM_KINDS = new Set(["claim"]);
   const WORK_KINDS = new Set([
-    "finding",
-    "lemma",
-    "proof_attempt",
+    "definition",
+    "axiom",
+    "proof",
     "counterexample",
-    "formalization",
+    "review",
   ]);
   const PRESENTATION_PRIORITY = new Map([
     ["subarea_of", 0],
@@ -1014,8 +1012,8 @@
           opacity: 0.16,
         },
       },
-      { selector: ".relation-contradicts", style: { "line-color": "#c44750", "target-arrow-color": "#c44750" } },
-      { selector: ".relation-supports, .relation-verifies", style: { "line-color": "#2c9464", "target-arrow-color": "#2c9464" } },
+      { selector: ".relation-defeats, .relation-retracts", style: { "line-color": "#c44750", "target-arrow-color": "#c44750" } },
+      { selector: ".relation-attests, .relation-proves", style: { "line-color": "#2c9464", "target-arrow-color": "#2c9464" } },
       { selector: ".selected", style: { "border-color": "#3157d5", "border-width": 5 } },
       { selector: ".incident", style: { opacity: 1, "z-index": 10 } },
       { selector: ".faded", style: { opacity: 0.13 } },

@@ -99,7 +99,7 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
 
     problem, problem_ref = _entry(
         _contribution(
-            ContributionKind.PROBLEM_STATEMENT,
+            ContributionKind.CLAIM,
             "Riemann hypothesis",
             "Every nontrivial zero of the zeta function has real part one half.",
             minute=2,
@@ -112,7 +112,7 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
 
     lemma, lemma_ref = _entry(
         _contribution(
-            ContributionKind.LEMMA,
+            ContributionKind.CLAIM,
             "Smoothed zero-density estimate",
             "A candidate uniform estimate after applying a compact smoothing kernel.",
             minute=3,
@@ -125,7 +125,7 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
 
     proof, proof_ref = _entry(
         _contribution(
-            ContributionKind.PROOF_ATTEMPT,
+            ContributionKind.PROOF,
             "Trace-formula reduction",
             "Reduce the zero-location claim to positivity of a spectral trace term.",
             minute=4,
@@ -133,22 +133,22 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
         signer=_SIGNERS[1],
         height=5,
         outgoing=(
-            (RelationKind.ABOUT, problem_ref),
-            (RelationKind.DEPENDS_ON, lemma_ref),
+            (RelationKind.PROVES, problem_ref),
+            (RelationKind.ASSUMES, lemma_ref),
         ),
     )
     entries.append(proof)
 
     objection, objection_ref = _entry(
         _contribution(
-            ContributionKind.OBJECTION,
+            ContributionKind.REVIEW,
             "Uncontrolled boundary term",
             "The proposed trace reduction does not yet bound one boundary contribution.",
             minute=5,
         ),
         signer=_SIGNERS[0],
         height=6,
-        outgoing=((RelationKind.CONTRADICTS, proof_ref),),
+        outgoing=((RelationKind.DEFEATS, proof_ref),),
     )
     entries.append(objection)
 
@@ -161,7 +161,7 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
         ),
         signer=_SIGNERS[2],
         height=7,
-        outgoing=((RelationKind.SUPPORTS, objection_ref),),
+        outgoing=((RelationKind.ATTESTS, objection_ref),),
     )
     entries.append(review)
 

@@ -42,7 +42,7 @@ CREATED_AT = datetime(2026, 8, 24, 12, 30, tzinfo=UTC)
 
 def contribution(title: str) -> Contribution:
     return Contribution(
-        kind=ContributionKind.PROBLEM_STATEMENT,
+        kind=ContributionKind.CLAIM,
         title=title,
         body=f"The body of {title}.",
         created_at=CREATED_AT,
@@ -73,7 +73,7 @@ def validate(encoded: bytes, ledger: LocalArtifactLedger | None = None) -> Trans
 
 def transaction_with_size(encoded_size: int) -> bytes:
     base = Contribution(
-        kind=ContributionKind.PROBLEM_STATEMENT,
+        kind=ContributionKind.CLAIM,
         title="Boundary-sized contribution",
         body="",
         created_at=CREATED_AT,
@@ -296,7 +296,7 @@ def test_relation_endpoints_must_be_contributions_not_other_relation_artifacts()
     invalid_relation = ContributionRelation(
         from_contribution=artifact_ref(committed_relation.envelopes[0]),
         to_contribution=artifact_ref(target.envelopes[0]),
-        kind=RelationKind.SUPPORTS,
+        kind=RelationKind.ATTESTS,
         created_at=CREATED_AT,
     )
 
@@ -322,8 +322,14 @@ def _lean_contribution(
     dependencies: tuple[ArtifactRef, ...] = (),
     assumptions: tuple[ArtifactRef, ...] = (),
 ) -> Contribution:
+    kind_by_role = {
+        LeanRole.CONTEXT: ContributionKind.DEFINITION,
+        LeanRole.STATEMENT: ContributionKind.CLAIM,
+        LeanRole.PROOF: ContributionKind.PROOF,
+        LeanRole.REFUTATION: ContributionKind.COUNTEREXAMPLE,
+    }
     return Contribution(
-        kind=ContributionKind.FORMALIZATION,
+        kind=kind_by_role[role],
         title=title,
         body="",
         created_at=CREATED_AT,
@@ -566,6 +572,13 @@ def test_validator_caches_repeated_ledger_lookups_within_one_transaction() -> No
             lookup_counts[reference] = lookup_counts.get(reference, 0) + 1
             return ledger.envelope_by_ref(reference)
 
+        def acyclic_relation_targets(
+            self,
+            source: ArtifactRef,
+            kind: RelationKind,
+        ) -> frozenset[ArtifactRef]:
+            return ledger.acyclic_relation_targets(source, kind)
+
     result = TransactionValidator(expected_chain_id=CHAIN_ID).validate(
         encode_transaction(batch_tx),
         CountingLedger(),
@@ -574,3 +587,640 @@ def test_validator_caches_repeated_ledger_lookups_within_one_transaction() -> No
     assert result.code is TransactionCode.ACCEPTED
     # Each proof references context_ref, but the committed envelope is fetched & decoded only once.
     assert lookup_counts[context_ref] == 1
+
+
+def _typed_contribution(kind: ContributionKind, title: str) -> Contribution:
+    return Contribution(
+        kind=kind,
+        title=title,
+        body=f"Body of {title}.",
+        created_at=CREATED_AT,
+    )
+
+
+def test_rejects_relations_violating_stratified_grammar() -> None:
+    area_tx = signed_transaction((_typed_contribution(ContributionKind.MATHEMATICAL_AREA, "NT"),))
+    discussion_tx = signed_transaction((_typed_contribution(ContributionKind.DISCUSSION, "Chat"),))
+    claim_a_tx = signed_transaction((_typed_contribution(ContributionKind.CLAIM, "Claim A"),))
+    claim_b_tx = signed_transaction((_typed_contribution(ContributionKind.CLAIM, "Claim B"),))
+    proof_tx = signed_transaction((_typed_contribution(ContributionKind.PROOF, "Proof A"),))
+    lean_claim_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Formal Claim A",
+                role=LeanRole.STATEMENT,
+                path="Grammar/ClaimA.lean",
+                content="theorem claimA : True := by sorry\n",
+                declaration="claimA",
+            ),
+        )
+    )
+    lean_claim_b_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Formal Claim B",
+                role=LeanRole.STATEMENT,
+                path="Grammar/ClaimB.lean",
+                content="theorem claimB : True := by sorry\n",
+                declaration="claimB",
+            ),
+        )
+    )
+
+    ledger = LocalArtifactLedger()
+    txs = (
+        area_tx,
+        discussion_tx,
+        claim_a_tx,
+        claim_b_tx,
+        proof_tx,
+        lean_claim_tx,
+        lean_claim_b_tx,
+    )
+    for idx, tx in enumerate(txs):
+        ledger = append(ledger, tx, transaction_index=idx)
+
+    area_ref = artifact_ref(area_tx.envelopes[0])
+    discussion_ref = artifact_ref(discussion_tx.envelopes[0])
+    claim_a_ref = artifact_ref(claim_a_tx.envelopes[0])
+    claim_b_ref = artifact_ref(claim_b_tx.envelopes[0])
+    proof_ref = artifact_ref(proof_tx.envelopes[0])
+    lean_claim_ref = artifact_ref(lean_claim_tx.envelopes[0])
+    lean_claim_b_ref = artifact_ref(lean_claim_b_tx.envelopes[0])
+
+    forbidden = (
+        (discussion_ref, area_ref, RelationKind.PROVES),
+        (proof_ref, discussion_ref, RelationKind.ASSUMES),
+        (claim_a_ref, claim_b_ref, RelationKind.PROVES),
+        (claim_a_ref, claim_b_ref, RelationKind.USES_CONTEXT),
+        (claim_a_ref, claim_b_ref, RelationKind.FORMALIZES),
+        (lean_claim_ref, lean_claim_b_ref, RelationKind.FORMALIZES),
+        (area_ref, claim_a_ref, RelationKind.ABOUT),
+        (discussion_ref, proof_ref, RelationKind.ATTESTS),
+        (claim_a_ref, proof_ref, RelationKind.DEFEATS),
+    )
+    for src, dst, kind in forbidden:
+        relation = ContributionRelation(
+            from_contribution=src,
+            to_contribution=dst,
+            kind=kind,
+            created_at=CREATED_AT,
+        )
+        result = validate(encode_transaction(signed_transaction((relation,))), ledger)
+        assert result.code is TransactionCode.INVALID_TRANSACTION, (src, dst, kind)
+
+
+def test_accepts_valid_bipartite_deductive_and_formalizes_relations() -> None:
+    defn_env = envelope(_typed_contribution(ContributionKind.DEFINITION, "Prime def"))
+    axiom_env = envelope(_typed_contribution(ContributionKind.AXIOM, "Custom axiom"))
+    prose_claim_env = envelope(_typed_contribution(ContributionKind.CLAIM, "Prose claim"))
+    lean_claim_env = envelope(
+        _lean_contribution(
+            title="Formal claim",
+            role=LeanRole.STATEMENT,
+            path="Valid/Claim.lean",
+            content="theorem claim : True := by sorry\n",
+            declaration="claim",
+        )
+    )
+    proof_env = envelope(_typed_contribution(ContributionKind.PROOF, "Proof of claim"))
+    counterexample_env = envelope(
+        _typed_contribution(ContributionKind.COUNTEREXAMPLE, "Refutation")
+    )
+
+    defn_ref = artifact_ref(defn_env)
+    axiom_ref = artifact_ref(axiom_env)
+    prose_claim_ref = artifact_ref(prose_claim_env)
+    lean_claim_ref = artifact_ref(lean_claim_env)
+    proof_ref = artifact_ref(proof_env)
+    counterexample_ref = artifact_ref(counterexample_env)
+
+    relations = (
+        envelope(
+            ContributionRelation(
+                from_contribution=prose_claim_ref,
+                to_contribution=defn_ref,
+                kind=RelationKind.USES_CONTEXT,
+                created_at=CREATED_AT,
+            )
+        ),
+        envelope(
+            ContributionRelation(
+                from_contribution=lean_claim_ref,
+                to_contribution=prose_claim_ref,
+                kind=RelationKind.FORMALIZES,
+                created_at=CREATED_AT,
+            )
+        ),
+        envelope(
+            ContributionRelation(
+                from_contribution=proof_ref,
+                to_contribution=prose_claim_ref,
+                kind=RelationKind.PROVES,
+                created_at=CREATED_AT,
+            )
+        ),
+        envelope(
+            ContributionRelation(
+                from_contribution=proof_ref,
+                to_contribution=axiom_ref,
+                kind=RelationKind.ASSUMES,
+                created_at=CREATED_AT,
+            )
+        ),
+        envelope(
+            ContributionRelation(
+                from_contribution=counterexample_ref,
+                to_contribution=prose_claim_ref,
+                kind=RelationKind.REFUTES,
+                created_at=CREATED_AT,
+            )
+        ),
+    )
+
+    tx = sign_transaction(
+        envelopes=(
+            defn_env,
+            axiom_env,
+            prose_claim_env,
+            lean_claim_env,
+            proof_env,
+            counterexample_env,
+            *relations,
+        ),
+        private_key=PRIVATE_KEY,
+    )
+    assert validate(encode_transaction(tx)).code is TransactionCode.ACCEPTED
+
+
+def test_rejects_same_tx_and_cross_tx_cycles_on_subarea_of_while_allowing_dags() -> None:
+    area_a = envelope(_typed_contribution(ContributionKind.MATHEMATICAL_AREA, "Area A"))
+    area_b = envelope(_typed_contribution(ContributionKind.MATHEMATICAL_AREA, "Area B"))
+    area_c = envelope(_typed_contribution(ContributionKind.MATHEMATICAL_AREA, "Area C"))
+    area_d = envelope(_typed_contribution(ContributionKind.MATHEMATICAL_AREA, "Area D"))
+    ref_a, ref_b, ref_c, ref_d = (
+        artifact_ref(area_a),
+        artifact_ref(area_b),
+        artifact_ref(area_c),
+        artifact_ref(area_d),
+    )
+
+    # Same-transaction 2-cycle A -> B -> A is rejected.
+    same_tx_cycle = sign_transaction(
+        envelopes=(
+            area_a,
+            area_b,
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_a,
+                    to_contribution=ref_b,
+                    kind=RelationKind.SUBAREA_OF,
+                    created_at=CREATED_AT,
+                )
+            ),
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_b,
+                    to_contribution=ref_a,
+                    kind=RelationKind.SUBAREA_OF,
+                    created_at=CREATED_AT,
+                )
+            ),
+        ),
+        private_key=PRIVATE_KEY,
+    )
+    assert validate(encode_transaction(same_tx_cycle)).code is TransactionCode.INVALID_TRANSACTION
+
+    # Diamond DAG A -> B, A -> C, B -> D, C -> D is accepted (DAG, not tree).
+    diamond_tx = sign_transaction(
+        envelopes=(
+            area_a,
+            area_b,
+            area_c,
+            area_d,
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_a,
+                    to_contribution=ref_b,
+                    kind=RelationKind.SUBAREA_OF,
+                    created_at=CREATED_AT,
+                )
+            ),
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_a,
+                    to_contribution=ref_c,
+                    kind=RelationKind.SUBAREA_OF,
+                    created_at=CREATED_AT,
+                )
+            ),
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_b,
+                    to_contribution=ref_d,
+                    kind=RelationKind.SUBAREA_OF,
+                    created_at=CREATED_AT,
+                )
+            ),
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_c,
+                    to_contribution=ref_d,
+                    kind=RelationKind.SUBAREA_OF,
+                    created_at=CREATED_AT,
+                )
+            ),
+        ),
+        private_key=PRIVATE_KEY,
+    )
+    assert validate(encode_transaction(diamond_tx)).code is TransactionCode.ACCEPTED
+    ledger = append(LocalArtifactLedger(), diamond_tx, transaction_index=0)
+
+    # Cross-transaction back-edge D -> A closes a 3-cycle D -> A -> B -> D and is rejected.
+    closing_edge = signed_transaction(
+        (
+            ContributionRelation(
+                from_contribution=ref_d,
+                to_contribution=ref_a,
+                kind=RelationKind.SUBAREA_OF,
+                created_at=CREATED_AT,
+            ),
+        )
+    )
+    assert (
+        validate(encode_transaction(closing_edge), ledger).code
+        is TransactionCode.INVALID_TRANSACTION
+    )
+
+
+def test_rejects_same_tx_and_cross_tx_cycles_on_uses_context() -> None:
+    def_a = envelope(_typed_contribution(ContributionKind.DEFINITION, "Def A"))
+    def_b = envelope(_typed_contribution(ContributionKind.DEFINITION, "Def B"))
+    ref_a, ref_b = artifact_ref(def_a), artifact_ref(def_b)
+
+    same_tx_cycle = sign_transaction(
+        envelopes=(
+            def_a,
+            def_b,
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_a,
+                    to_contribution=ref_b,
+                    kind=RelationKind.USES_CONTEXT,
+                    created_at=CREATED_AT,
+                )
+            ),
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_b,
+                    to_contribution=ref_a,
+                    kind=RelationKind.USES_CONTEXT,
+                    created_at=CREATED_AT,
+                )
+            ),
+        ),
+        private_key=PRIVATE_KEY,
+    )
+    assert validate(encode_transaction(same_tx_cycle)).code is TransactionCode.INVALID_TRANSACTION
+
+    # Commit A -> B, then reject cross-tx B -> A.
+    first_tx = sign_transaction(
+        envelopes=(
+            def_a,
+            def_b,
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_a,
+                    to_contribution=ref_b,
+                    kind=RelationKind.USES_CONTEXT,
+                    created_at=CREATED_AT,
+                )
+            ),
+        ),
+        private_key=PRIVATE_KEY,
+    )
+    assert validate(encode_transaction(first_tx)).code is TransactionCode.ACCEPTED
+    ledger = append(LocalArtifactLedger(), first_tx, transaction_index=0)
+
+    back_edge = signed_transaction(
+        (
+            ContributionRelation(
+                from_contribution=ref_b,
+                to_contribution=ref_a,
+                kind=RelationKind.USES_CONTEXT,
+                created_at=CREATED_AT,
+            ),
+        )
+    )
+    assert (
+        validate(encode_transaction(back_edge), ledger).code is TransactionCode.INVALID_TRANSACTION
+    )
+
+
+def test_accepts_legitimate_deductive_equivalence_cycle() -> None:
+    # A <-> B via P_AB (assumes B, proves A) and P_BA (assumes A, proves B) is valid in RFC 0002.
+    claim_a = envelope(_typed_contribution(ContributionKind.CLAIM, "Claim A"))
+    claim_b = envelope(_typed_contribution(ContributionKind.CLAIM, "Claim B"))
+    proof_ab = envelope(_typed_contribution(ContributionKind.PROOF, "B implies A"))
+    proof_ba = envelope(_typed_contribution(ContributionKind.PROOF, "A implies B"))
+    ref_a, ref_b = artifact_ref(claim_a), artifact_ref(claim_b)
+    ref_ab, ref_ba = artifact_ref(proof_ab), artifact_ref(proof_ba)
+
+    tx = sign_transaction(
+        envelopes=(
+            claim_a,
+            claim_b,
+            proof_ab,
+            proof_ba,
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_ab,
+                    to_contribution=ref_a,
+                    kind=RelationKind.PROVES,
+                    created_at=CREATED_AT,
+                )
+            ),
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_ab,
+                    to_contribution=ref_b,
+                    kind=RelationKind.ASSUMES,
+                    created_at=CREATED_AT,
+                )
+            ),
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_ba,
+                    to_contribution=ref_b,
+                    kind=RelationKind.PROVES,
+                    created_at=CREATED_AT,
+                )
+            ),
+            envelope(
+                ContributionRelation(
+                    from_contribution=ref_ba,
+                    to_contribution=ref_a,
+                    kind=RelationKind.ASSUMES,
+                    created_at=CREATED_AT,
+                )
+            ),
+        ),
+        private_key=PRIVATE_KEY,
+    )
+    assert validate(encode_transaction(tx)).code is TransactionCode.ACCEPTED
+
+
+def test_enforces_authorship_on_deductive_relations_and_retracts() -> None:
+    other_key = Ed25519PrivateKey.from_private_bytes(bytes(range(1, 33)))
+
+    def sign_by(
+        key: Ed25519PrivateKey,
+        artifacts: tuple[Artifact, ...],
+    ) -> SignedTransaction:
+        return sign_transaction(
+            envelopes=tuple(
+                sign_artifact(chain_id=CHAIN_ID, artifact=art, private_key=key) for art in artifacts
+            ),
+            private_key=key,
+        )
+
+    defn_tx = signed_transaction((_typed_contribution(ContributionKind.DEFINITION, "Def"),))
+    claim_tx = signed_transaction((_typed_contribution(ContributionKind.CLAIM, "Claim"),))
+    proof_tx = signed_transaction((_typed_contribution(ContributionKind.PROOF, "Proof"),))
+    cex_tx = signed_transaction((_typed_contribution(ContributionKind.COUNTEREXAMPLE, "Cex"),))
+    ledger = LocalArtifactLedger()
+    for idx, tx in enumerate((defn_tx, claim_tx, proof_tx, cex_tx)):
+        ledger = append(ledger, tx, transaction_index=idx)
+
+    defn_ref = artifact_ref(defn_tx.envelopes[0])
+    claim_ref = artifact_ref(claim_tx.envelopes[0])
+    proof_ref = artifact_ref(proof_tx.envelopes[0])
+    cex_ref = artifact_ref(cex_tx.envelopes[0])
+
+    # Third party cannot attach deductive edges to another author's contributions.
+    for src, dst, kind in (
+        (proof_ref, claim_ref, RelationKind.PROVES),
+        (proof_ref, claim_ref, RelationKind.ASSUMES),
+        (proof_ref, defn_ref, RelationKind.USES_CONTEXT),
+        (cex_ref, claim_ref, RelationKind.REFUTES),
+    ):
+        forged = sign_by(
+            other_key,
+            (
+                ContributionRelation(
+                    from_contribution=src,
+                    to_contribution=dst,
+                    kind=kind,
+                    created_at=CREATED_AT,
+                ),
+            ),
+        )
+        assert validate(encode_transaction(forged), ledger).code is (
+            TransactionCode.INVALID_TRANSACTION
+        )
+
+    # Third party CAN post REVIEW + ATTESTS / DEFEATS, but CANNOT RETRACTS another author's work.
+    other_review_env = sign_artifact(
+        chain_id=CHAIN_ID,
+        artifact=_typed_contribution(ContributionKind.REVIEW, "Peer review"),
+        private_key=other_key,
+    )
+    other_review_ref = artifact_ref(other_review_env)
+    forged_retract = sign_transaction(
+        envelopes=(
+            other_review_env,
+            sign_artifact(
+                chain_id=CHAIN_ID,
+                artifact=ContributionRelation(
+                    from_contribution=other_review_ref,
+                    to_contribution=proof_ref,
+                    kind=RelationKind.RETRACTS,
+                    created_at=CREATED_AT,
+                ),
+                private_key=other_key,
+            ),
+        ),
+        private_key=other_key,
+    )
+    assert validate(encode_transaction(forged_retract), ledger).code is (
+        TransactionCode.INVALID_TRANSACTION
+    )
+
+    valid_peer_defeat = sign_transaction(
+        envelopes=(
+            other_review_env,
+            sign_artifact(
+                chain_id=CHAIN_ID,
+                artifact=ContributionRelation(
+                    from_contribution=other_review_ref,
+                    to_contribution=proof_ref,
+                    kind=RelationKind.DEFEATS,
+                    created_at=CREATED_AT,
+                ),
+                private_key=other_key,
+            ),
+        ),
+        private_key=other_key,
+    )
+    assert validate(encode_transaction(valid_peer_defeat), ledger).code is TransactionCode.ACCEPTED
+
+    # Original author CAN retract their own proof via REVIEW + RETRACTS.
+    own_review_env = envelope(_typed_contribution(ContributionKind.REVIEW, "Author retraction"))
+    own_retract = sign_transaction(
+        envelopes=(
+            own_review_env,
+            envelope(
+                ContributionRelation(
+                    from_contribution=artifact_ref(own_review_env),
+                    to_contribution=proof_ref,
+                    kind=RelationKind.RETRACTS,
+                    created_at=CREATED_AT,
+                )
+            ),
+        ),
+        private_key=PRIVATE_KEY,
+    )
+    assert validate(encode_transaction(own_retract), ledger).code is TransactionCode.ACCEPTED
+
+
+def test_rejects_deductive_relations_from_lean_and_enforces_lean_ref_parity() -> None:
+    lean_def_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Formal Def",
+                role=LeanRole.CONTEXT,
+                path="Parity/Defs.lean",
+                content="def k : Nat := 1\n",
+            ),
+        )
+    )
+    lean_axiom_tx = signed_transaction(
+        (
+            Contribution(
+                kind=ContributionKind.AXIOM,
+                title="Formal Axiom",
+                body="",
+                created_at=CREATED_AT,
+                files=(
+                    SourceFile(
+                        path="Parity/Ax.lean",
+                        content="theorem myAx : True := by sorry\n",
+                    ),
+                ),
+                lean=LeanSpec(
+                    toolchain="leanprover/lean4:v4.36.0",
+                    role=LeanRole.STATEMENT,
+                    entrypoint="Parity/Ax.lean",
+                    declaration="myAx",
+                ),
+            ),
+        )
+    )
+    lean_proof_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Standalone Lean proof",
+                role=LeanRole.PROOF,
+                path="Parity/P.lean",
+                content="theorem p : True := trivial\n",
+                declaration="p",
+            ),
+        )
+    )
+    prose_claim_tx = signed_transaction((_typed_contribution(ContributionKind.CLAIM, "Prose"),))
+
+    ledger = LocalArtifactLedger()
+    for idx, tx in enumerate((lean_def_tx, lean_axiom_tx, lean_proof_tx, prose_claim_tx)):
+        ledger = append(ledger, tx, transaction_index=idx)
+
+    lean_axiom_ref = artifact_ref(lean_axiom_tx.envelopes[0])
+    lean_proof_ref = artifact_ref(lean_proof_tx.envelopes[0])
+    prose_claim_ref = artifact_ref(prose_claim_tx.envelopes[0])
+
+    # Deductive relation from Lean proof is rejected (LeanSpec is authoritative).
+    bad_rel = signed_transaction(
+        (
+            ContributionRelation(
+                from_contribution=lean_proof_ref,
+                to_contribution=prose_claim_ref,
+                kind=RelationKind.PROVES,
+                created_at=CREATED_AT,
+            ),
+        )
+    )
+    assert validate(encode_transaction(bad_rel), ledger).code is TransactionCode.INVALID_TRANSACTION
+
+    # Lean PROOF targeting AXIOM is rejected; Lean REFUTATION targeting AXIOM is accepted.
+    prove_axiom = signed_transaction(
+        (
+            _lean_contribution(
+                title="Prove axiom",
+                role=LeanRole.PROOF,
+                path="Parity/ProveAx.lean",
+                content="theorem q : True := trivial\n",
+                declaration="q",
+                target=lean_axiom_ref,
+            ),
+        )
+    )
+    assert validate(encode_transaction(prove_axiom), ledger).code is (
+        TransactionCode.INVALID_TRANSACTION
+    )
+
+    refute_axiom = signed_transaction(
+        (
+            _lean_contribution(
+                title="Refute axiom",
+                role=LeanRole.REFUTATION,
+                path="Parity/RefuteAx.lean",
+                content="theorem r : False := by sorry\n",
+                declaration="r",
+                target=lean_axiom_ref,
+            ),
+        )
+    )
+    assert validate(encode_transaction(refute_axiom), ledger).code is TransactionCode.ACCEPTED
+
+    # DEFINITION and CLAIM cannot depend on a PROOF (conservativity).
+    bad_def_dep = signed_transaction(
+        (
+            _lean_contribution(
+                title="Bad def",
+                role=LeanRole.CONTEXT,
+                path="Parity/BadDef.lean",
+                content="def bad : Nat := 0\n",
+                dependencies=(lean_proof_ref,),
+            ),
+        )
+    )
+    bad_claim_dep = signed_transaction(
+        (
+            _lean_contribution(
+                title="Bad claim",
+                role=LeanRole.STATEMENT,
+                path="Parity/BadClaim.lean",
+                content="theorem badC : True := by sorry\n",
+                declaration="badC",
+                dependencies=(lean_proof_ref,),
+            ),
+        )
+    )
+    assert validate(encode_transaction(bad_def_dep), ledger).code is (
+        TransactionCode.INVALID_TRANSACTION
+    )
+    assert validate(encode_transaction(bad_claim_dep), ledger).code is (
+        TransactionCode.INVALID_TRANSACTION
+    )
+
+
+def test_inspector_seed_snapshot_passes_transaction_validator() -> None:
+    from discovery_net.inspector.seed import seed_ledger_snapshot
+
+    snapshot = seed_ledger_snapshot()
+    validator = TransactionValidator(expected_chain_id=snapshot.entries[0].transaction.chain_id)
+    ledger = LocalArtifactLedger()
+    for entry in snapshot.entries:
+        result = validator.validate(encode_transaction(entry.transaction), ledger)
+        assert result.code is TransactionCode.ACCEPTED
+        ledger, outcome = ledger.append_transaction(entry)
+        assert outcome is AppendOutcome.ACCEPTED

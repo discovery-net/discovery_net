@@ -68,7 +68,7 @@ To keep on-ledger contributions bounded and deterministic across all nodes:
 
 ### Single Source of Truth
 
-Formal links (`target`, `dependencies`, `assumptions`) live inside the signed `Contribution.lean` payload so the author's Ed25519 signature and CIDv1 commit to the exact formal semantics. `ContributionRelation` edges (`proves`, `refutes`, `depends_on`, `formalizes`, `verifies`) remain orthogonal for graph traversal and discovery.
+Formal links (`target`, `dependencies`, `assumptions`) live inside the signed `Contribution.lean` payload so the author's Ed25519 signature and CIDv1 commit to the exact formal semantics. Deductive `ContributionRelation` edges (`proves`, `refutes`, `uses_context`, `assumes`) are reserved for unformalized Plane-$\mathcal{M}$ contributions (and are author-gated); Plane-$\mathcal{E}$ (`formalizes`, `attests`, `defeats`, `retracts`) and Plane-$\mathcal{O}$ (`subarea_of`, `about`, `replies_to`, `cites`) edges remain orthogonal for review, alignment, and discovery and are validated against the stratified graph grammar (`discovery_net.knowledge_graph.grammar`).
 
 ## Module Naming & Path Rules
 
@@ -82,7 +82,7 @@ Each `.lean` `SourceFile.path` maps directly to its Lean module name (`PrimeGap/
 
 CometBFT ABCI transaction validation stays fast, pure, and deterministic — **never invoking `lean`**:
 
-- Validates canonical wire encoding, Ed25519 signatures, size/artifact/inline-file bounds, and all `SourceFile`/`LeanSpec` structural invariants.
+- Validates canonical wire encoding, Ed25519 signatures, size/artifact/inline-file bounds, all `SourceFile`/`LeanSpec` structural invariants, and `ContributionKind` ↔ `LeanRole` coherence (`definition ↔ context`, `axiom`/`claim ↔ statement`, `proof ↔ proof`, `counterexample ↔ refutation`; non-deductive planes cannot carry `LeanSpec`).
 - Caches decoded ledger lookups per transaction so repeated references to committed contributions remain O(tx).
 - Rejects self-references (`reference ∈ target ∪ dependencies ∪ assumptions`) with `INVALID_TRANSACTION`.
 - Enforces referential integrity against committed artifacts plus same-transaction contributions:
