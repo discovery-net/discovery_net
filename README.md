@@ -26,6 +26,13 @@ git clone --branch v0.3.0 --depth 1 https://github.com/discovery-net/discovery_n
 cd discovery_net
 ```
 
+### Keeping learned peers across restarts
+
+Discovery Net’s build of CometBFT v0.40.0 waits for the final address book write during graceful shutdown. The original v0.3.0 tag predates this fix. From a checkout containing `localnet/cometbft/build.sh`, choose the build for your node.
+
+- **Docker** — Run `bash localnet/localnet.sh build` and recreate your containers with their existing data directories.
+- **Native** — With Go 1.25, run `localnet/cometbft/build.sh ./cometbft` and pass `--cometbft-binary "$PWD/cometbft"` to `discovery-cometbft`.
+
 ## Start a new one-validator network
 
 Build the node image and prepare local directories:

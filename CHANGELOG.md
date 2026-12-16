@@ -4,6 +4,10 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Discovery Net’s CometBFT build waits for the peer address book to finish saving on graceful shutdown. A restarted node can reconnect to peers it learned before its original bootstrap peer went offline. Rebuild the node image to pick up the fix.
+
 ## [0.3.0] - 2026-12-16
 
 Discovery Net now records a claim, its supporting argument and a review as separate contributions. Readers can follow the links to see which assumptions the argument needs and what another researcher challenged.
