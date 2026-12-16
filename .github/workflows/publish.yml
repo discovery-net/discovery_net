@@ -9,16 +9,77 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Full release verification
+    uses: ./.github/workflows/ci.yml
+
   build:
+    name: Build & smoke-test distributions
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          tag = os.environ["RELEASE_TAG"]
+          expected = f"v{version}"
+          if tag != expected:
+              raise SystemExit(f"Release tag {tag!r} does not match pyproject.toml version {expected!r}")
+          print(f"Verified release tag matches package version: {tag}")
+          PY
       - run: python -m pip install --upgrade pip build twine
       - run: python -m build
       - run: twine check --strict dist/*
+      - name: Verify sdist excludes repository-only directories
+        run: |
+          python - <<'PY'
+          import glob, re, tarfile
+
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"expected 1 sdist, found {sdists}"
+          forbidden = re.compile(r"^[^/]+/(\.agents|\.claude|deploy|docs/rfcs|localnet|paper|tests)(/|$)")
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              bad = [name for name in archive.getnames() if forbidden.match(name)]
+          if bad:
+              raise SystemExit(f"sdist includes forbidden repository-only paths: {bad[:10]}")
+          print(f"Verified sdist hygiene: {sdists[0]}")
+          PY
+      - name: Smoke-test built wheel and sdist in clean environments
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(mktemp -d)"
+          WHEEL_PATH="$(realpath dist/*.whl)"
+          SDIST_PATH="$(realpath dist/*.tar.gz)"
+          cd "$WORK_DIR"
+
+          python -m venv wheel-venv
+          wheel-venv/bin/pip install --quiet "$WHEEL_PATH"
+          wheel-venv/bin/discovery-net --help >/dev/null
+          wheel-venv/bin/discovery-inspector --help >/dev/null
+          wheel-venv/bin/python - <<'PY'
+          from importlib import resources
+          static = resources.files("discovery_net.inspector").joinpath("static")
+          assert static.joinpath("index.html").is_file()
+          assert static.joinpath("vendor/katex/katex.min.css").is_file()
+          assert static.joinpath("vendor/katex/fonts/KaTeX_Main-Regular.woff2").is_file()
+          print("Wheel smoke test passed")
+          PY
+
+          python -m venv sdist-venv
+          sdist-venv/bin/pip install --quiet "$SDIST_PATH"
+          sdist-venv/bin/discovery-net --help >/dev/null
+          echo "Sdist smoke test passed"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
