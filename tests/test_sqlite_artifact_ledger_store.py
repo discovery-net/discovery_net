@@ -287,3 +287,229 @@ def test_store_requires_a_path() -> None:
 def test_store_requires_an_artifact_ledger_snapshot(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="ArtifactLedgerSnapshot"):
         store_at(tmp_path).save(object())  # type: ignore[arg-type]
+
+
+def test_sqlite_store_enables_wal_mode_and_supports_readonly_reader(tmp_path: Path) -> None:
+    from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
+
+    path = tmp_path / "artifact-ledger.sqlite3"
+    store = SQLiteArtifactLedgerStore(path=path)
+    with sqlite3.connect(path) as connection:
+        journal_mode = connection.execute("PRAGMA journal_mode").fetchone()
+    assert journal_mode is not None
+    assert str(journal_mode[0]).lower() == "wal"
+
+    first = entry("First", height=1)
+    second = entry("Second", height=2)
+    store.append_block(height=1, new_entries=(first,), expected_committed_height=0)
+    reader = SQLiteArtifactLedgerReader(path=path)
+    assert reader.updates_after(0).entries == (first,)
+
+    store.append_block(height=2, new_entries=(second,), expected_committed_height=1)
+    update = reader.updates_after(1)
+    assert update.height == 2
+    assert update.entries == (second,)
+
+
+def test_append_block_and_handler_commit_decode_zero_historical_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from discovery_net.node.store import queries, sqlite_store
+    from discovery_net.wire import decode_transaction as real_decode
+
+    path = tmp_path / "artifact-ledger.sqlite3"
+    store = SQLiteArtifactLedgerStore(path=path)
+    first = entry("First", height=1)
+    second = entry("Second", height=2)
+    third = entry("Third", height=4)
+
+    handler = CometBFTCallbackHandler(
+        validator=TransactionValidator(expected_chain_id=CHAIN_ID),
+        store=store,
+    )
+    handler.finalize_block(height=1, transactions=(encode_transaction(first.transaction),))
+    handler.commit()
+    handler.finalize_block(height=2, transactions=(encode_transaction(second.transaction),))
+    handler.commit()
+
+    decode_calls = 0
+    select_all_calls = 0
+    inserted_batches: list[int] = []
+
+    real_select = queries.select_entries
+    real_insert = queries.insert_entries
+
+    def counting_decode(data: bytes) -> object:
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_decode(data)
+
+    def counting_select(connection: sqlite3.Connection) -> object:
+        nonlocal select_all_calls
+        select_all_calls += 1
+        return real_select(connection)
+
+    def counting_insert(
+        connection: sqlite3.Connection,
+        rows: tuple[queries.StoredArtifactLedgerEntry, ...],
+    ) -> None:
+        inserted_batches.append(len(rows))
+        real_insert(connection, rows)
+
+    monkeypatch.setattr(sqlite_store, "decode_transaction", counting_decode)
+    monkeypatch.setattr(queries, "select_entries", counting_select)
+    monkeypatch.setattr(queries, "insert_entries", counting_insert)
+
+    # Empty block commit via CometBFTCallbackHandler: zero decodes, zero reads, zero inserts.
+    handler.finalize_block(height=3, transactions=())
+    handler.commit()
+    assert decode_calls == 0
+    assert select_all_calls == 0
+    assert inserted_batches == []
+
+    # Non-empty block commit via CometBFTCallbackHandler: zero decodes, zero reads, 1 row written.
+    handler.finalize_block(height=4, transactions=(encode_transaction(third.transaction),))
+    handler.commit()
+    assert decode_calls == 0
+    assert select_all_calls == 0
+    assert inserted_batches == [1]
+
+    # Direct empty append_block: still zero decodes, zero reads, zero inserts.
+    store.append_block(height=5, new_entries=(), expected_committed_height=4)
+    assert decode_calls == 0
+    assert select_all_calls == 0
+    assert inserted_batches == [1]
+
+    # Startup recovery still performs full replay and recovers the exact committed snapshot.
+    monkeypatch.undo()
+    assert store.load() == ArtifactLedgerSnapshot(height=5, entries=(first, second, third))
+
+
+def test_append_block_enforces_atomic_head_consistency(tmp_path: Path) -> None:
+    path = tmp_path / "artifact-ledger.sqlite3"
+    store = SQLiteArtifactLedgerStore(path=path)
+    first = entry("First", height=1)
+    second = entry("Second", height=2)
+
+    with pytest.raises(ValueError, match="expected head"):
+        store.append_block(height=1, new_entries=(first,), expected_committed_height=1)
+    assert store.load() is None
+
+    handler = CometBFTCallbackHandler(
+        validator=TransactionValidator(expected_chain_id=CHAIN_ID),
+        store=store,
+    )
+    handler.finalize_block(height=1, transactions=(encode_transaction(first.transaction),))
+    handler.commit()
+
+    # Simulate another writer advancing the ledger while handler still holds head=1.
+    handler.finalize_block(height=2, transactions=(encode_transaction(second.transaction),))
+    SQLiteArtifactLedgerStore(path=path).append_block(
+        height=2,
+        new_entries=(),
+        expected_committed_height=1,
+    )
+
+    with pytest.raises(ValueError, match="expected head"):
+        handler.commit()
+    assert handler.committed_head().height == 1
+    assert store.load() == ArtifactLedgerSnapshot(height=2, entries=(first,))
+
+
+def test_append_block_rejects_invalid_heights_order_and_corrupted_head(tmp_path: Path) -> None:
+    path = tmp_path / "artifact-ledger.sqlite3"
+    store = SQLiteArtifactLedgerStore(path=path)
+    first = entry("First", height=1)
+    store.append_block(height=2, new_entries=(first,), expected_committed_height=0)
+
+    with pytest.raises(ValueError, match="must not precede"):
+        store.append_block(height=1, new_entries=())
+    with pytest.raises(ValueError, match="already committed height"):
+        store.append_block(height=2, new_entries=(entry("Late", height=2),))
+    with pytest.raises(ValueError, match="must follow the committed height"):
+        store.append_block(height=3, new_entries=(entry("Late", height=2),))
+    with pytest.raises(ValueError, match="must not exceed block height"):
+        store.append_block(height=3, new_entries=(entry("Future", height=4),))
+    with pytest.raises(ValueError, match="increasing block position order"):
+        store.append_block(
+            height=3,
+            new_entries=(
+                entry("Second", height=3, transaction_index=1),
+                entry("First", height=3, transaction_index=0),
+            ),
+        )
+    with pytest.raises(TypeError, match="height must be an integer"):
+        store.append_block(height=True, new_entries=())
+    with pytest.raises(TypeError, match="new_entries must be a tuple"):
+        store.append_block(height=3, new_entries=[])  # type: ignore[arg-type]
+
+    # Inject a corrupted future entry beyond committed_height=2 and verify append_block rejects it.
+    future = entry("Corrupted", height=5)
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """
+            INSERT INTO artifact_ledger_entries (
+                height,
+                transaction_index,
+                transaction_bytes
+            ) VALUES (?, ?, ?)
+            """,
+            (
+                future.height,
+                future.transaction_index.to_bytes(8, "big"),
+                encode_transaction(future.transaction),
+            ),
+        )
+    with pytest.raises(ValueError, match="beyond committed height"):
+        store.append_block(height=3, new_entries=())
+
+
+def test_append_block_rolls_back_atomically_on_sqlite_error(tmp_path: Path) -> None:
+    path = tmp_path / "artifact-ledger.sqlite3"
+    store = SQLiteArtifactLedgerStore(path=path)
+    first = entry("First", height=1)
+    store.append_block(height=1, new_entries=(first,), expected_committed_height=0)
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_height_two_append
+            BEFORE INSERT ON artifact_ledger_entries
+            WHEN NEW.height = 2
+            BEGIN
+                SELECT RAISE(ABORT, 'forced append failure');
+            END
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="forced append failure"):
+        store.append_block(
+            height=2,
+            new_entries=(entry("Second", height=2),),
+            expected_committed_height=1,
+        )
+
+    assert store.load() == ArtifactLedgerSnapshot(height=1, entries=(first,))
+
+
+def test_save_decodes_zero_historical_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from discovery_net.node.store import sqlite_store
+    from discovery_net.wire import decode_transaction as real_decode
+
+    store = store_at(tmp_path)
+    first = entry("First", height=1)
+    store.save(ArtifactLedgerSnapshot(height=1, entries=(first,)))
+
+    decode_calls = 0
+
+    def counting_decode(data: bytes) -> object:
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_decode(data)
+
+    monkeypatch.setattr(sqlite_store, "decode_transaction", counting_decode)
+    store.save(ArtifactLedgerSnapshot(height=2, entries=(first,)))
+    assert decode_calls == 0

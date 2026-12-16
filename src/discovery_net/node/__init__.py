@@ -16,6 +16,7 @@ from discovery_net.node.local_artifact_ledger import (
 from discovery_net.node.store import (
     ArtifactLedgerSnapshot,
     ArtifactLedgerStore,
+    IncrementalArtifactLedgerStore,
     SQLiteArtifactLedgerStore,
 )
 from discovery_net.node.transaction_validator import (
@@ -35,6 +36,7 @@ __all__ = [
     "CometBFTABCIAdapter",
     "CometBFTCallbackHandler",
     "FinalizeBlockResult",
+    "IncrementalArtifactLedgerStore",
     "LocalArtifactLedger",
     "SQLiteArtifactLedgerStore",
     "TransactionCode",

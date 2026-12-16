@@ -85,6 +85,19 @@ def contains_entries(connection: sqlite3.Connection) -> bool:
     )
 
 
+def select_max_entry_height(connection: sqlite3.Connection) -> int | None:
+    """Return the highest persisted entry height via the primary-key index, or none."""
+    row = connection.execute("SELECT MAX(height) FROM artifact_ledger_entries").fetchone()
+    if row is None or row[0] is None:
+        return None
+    if len(row) != 1:
+        raise ValueError("max entry height query returned an invalid row")
+    height = row[0]
+    if not isinstance(height, int) or isinstance(height, bool):
+        raise ValueError("artifact ledger database contains an invalid entry height")
+    return height
+
+
 def select_entries(
     connection: sqlite3.Connection,
 ) -> tuple[StoredArtifactLedgerEntry, ...]:

@@ -16,6 +16,7 @@ from discovery_net.node.local_artifact_ledger import (
 from discovery_net.node.store.artifact_ledger_store import (
     ArtifactLedgerSnapshot,
     ArtifactLedgerStore,
+    IncrementalArtifactLedgerStore,
 )
 from discovery_net.node.transaction_validator import (
     TransactionCode,
@@ -195,12 +196,19 @@ class CometBFTCallbackHandler:
             if pending_block is None:
                 raise RuntimeError("no finalized block is awaiting commit")
 
-            self._store.save(
-                ArtifactLedgerSnapshot(
+            if isinstance(self._store, IncrementalArtifactLedgerStore):
+                self._store.append_block(
                     height=pending_block.height,
-                    entries=pending_block.ledger.entries(),
+                    new_entries=pending_block.new_entries,
+                    expected_committed_height=self._committed_height,
                 )
-            )
+            else:
+                self._store.save(
+                    ArtifactLedgerSnapshot(
+                        height=pending_block.height,
+                        entries=pending_block.ledger.entries(),
+                    )
+                )
             self._committed_height = pending_block.height
             self._committed_ledger = pending_block.ledger
             self._pending_block = None
