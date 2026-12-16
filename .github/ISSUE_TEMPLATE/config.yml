@@ -1,0 +1,4 @@
+# Keep blank issues enabled while contributors can still file questions or ad-hoc reports.
+# Once GitHub Private Vulnerability Reporting is enabled in repository settings, add a
+# SECURITY.md file and link it here via contact_links.
+blank_issues_enabled: true

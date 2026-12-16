@@ -86,7 +86,7 @@ def test_mathlib_requires_a_configured_build(
     store: dict[ArtifactRef, Contribution] = {}
     ref = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Two is prime",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -129,7 +129,7 @@ def test_mathlib_trust_boundary(toolchain: str, monkeypatch: pytest.MonkeyPatch)
         ):
             ref = _register(
                 store,
-                kind=ContributionKind.PROOF_ATTEMPT,
+                kind=ContributionKind.PROOF,
                 title=path,
                 toolchain=toolchain,
                 role=LeanRole.PROOF,
@@ -188,7 +188,7 @@ def test_verifies_standalone_proof_and_multi_file_context_statement_proof(
 
     statement_ref = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Double of pair is symmetric",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -210,7 +210,7 @@ def test_verifies_standalone_proof_and_multi_file_context_statement_proof(
     # Proof uses the SAME declaration name `claim` and unfolds `localPred` definitionally!
     proof_ref = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Proof of double symmetry",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -247,7 +247,7 @@ def test_verifies_universe_polymorphic_proof_with_bijective_param_renaming(
     store: dict[ArtifactRef, Contribution] = {}
     stmt_ref = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Polymorphic pair projection",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -265,7 +265,7 @@ def test_verifies_universe_polymorphic_proof_with_bijective_param_renaming(
     )
     proof_ref = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Proof with swapped universe names",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -294,7 +294,7 @@ def test_verifies_refutation_including_universe_instantiation(
     store: dict[ArtifactRef, Contribution] = {}
     false_stmt_ref = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="False polymorphic claim",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -358,7 +358,7 @@ def test_assumption_carrying_proof_unlocks_transitively_when_discharged(
     # Agent A posts unfinished formal claim A0
     stmt_a0 = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Claim A0",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -378,7 +378,7 @@ def test_assumption_carrying_proof_unlocks_transitively_when_discharged(
     # Agent B posts statement A1 and proves A1 assuming A0
     stmt_a1 = _register(
         store,
-        kind=ContributionKind.LEMMA,
+        kind=ContributionKind.CLAIM,
         title="Claim A1",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -395,7 +395,7 @@ def test_assumption_carrying_proof_unlocks_transitively_when_discharged(
 
     proof_b = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Conditional proof B (A0 ⊢ A1)",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -419,7 +419,7 @@ def test_assumption_carrying_proof_unlocks_transitively_when_discharged(
     # Downstream proof D assumes A1, and proof E imports B via dependencies
     proof_d = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Downstream proof D assuming A1",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -442,7 +442,7 @@ def test_assumption_carrying_proof_unlocks_transitively_when_discharged(
 
     proof_e = _register(
         store,
-        kind=ContributionKind.COROLLARY,
+        kind=ContributionKind.PROOF,
         title="Proof E depending on conditional proof B",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -479,7 +479,7 @@ def test_assumption_carrying_proof_unlocks_transitively_when_discharged(
     # Agent C proves A0 unconditionally!
     proof_c = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Proof C discharging A0",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -538,7 +538,7 @@ def test_axiom_assumption_stays_conditional_and_refuted_assumption_fails_downstr
     )
     using_ax_ref = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Uses axiom",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -555,7 +555,7 @@ def test_axiom_assumption_stays_conditional_and_refuted_assumption_fails_downstr
     # Even if someone submits a proof targeting an AXIOM contribution, it stays CONDITIONAL
     _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Proof of axiom",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -576,7 +576,7 @@ def test_axiom_assumption_stays_conditional_and_refuted_assumption_fails_downstr
     # Refuting an assumed conjecture causes downstream conditional proofs to FAIL
     false_conj = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Zero equals one",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -591,7 +591,7 @@ def test_axiom_assumption_stays_conditional_and_refuted_assumption_fails_downstr
     )
     downstream_proof = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Consequence of 0 = 1",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -642,7 +642,7 @@ def test_s1_rejects_statement_type_mismatch(verifier: LeanVerifier, toolchain: s
     store: dict[ArtifactRef, Contribution] = {}
     stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Target 1 + 1 = 2",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -652,7 +652,7 @@ def test_s1_rejects_statement_type_mismatch(verifier: LeanVerifier, toolchain: s
     )
     bogus_proof = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Proves True instead",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -676,7 +676,7 @@ def test_s2_rejects_shadowed_type_and_module_path_collisions(
     # Attack 1: Proof shadows `Nat` locally to prove a fake statement
     stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Real Nat claim",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -691,7 +691,7 @@ def test_s2_rejects_shadowed_type_and_module_path_collisions(
     )
     shadow_proof = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Shadow Nat with Unit",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -732,7 +732,7 @@ def test_s2_rejects_shadowed_type_and_module_path_collisions(
     )
     combiner = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Imports colliding modules",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -753,7 +753,7 @@ def test_s3_rejects_universe_level_instantiation_in_proof(
     store: dict[ArtifactRef, Contribution] = {}
     stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Universe polymorphic statement",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -768,7 +768,7 @@ def test_s3_rejects_universe_level_instantiation_in_proof(
     )
     mono_proof = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Monomorphic Type 0 proof",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -835,7 +835,7 @@ def test_s4_rejects_soundness_escape_hatches(
     store: dict[ArtifactRef, Contribution] = {}
     ref = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title=f"Attack {name}",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -852,7 +852,7 @@ def test_s4_rejects_sorry_inside_statement_type(verifier: LeanVerifier, toolchai
     store: dict[ArtifactRef, Contribution] = {}
     poison_stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Statement with sorry in type",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -881,7 +881,7 @@ def test_s5_blocks_init_hooks_and_disallowed_lean_imports_and_timeouts(
     # Attack 1: `@[init]` / `initialize` hook must be rejected and never run in checker
     init_ref = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Initialize attack",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -904,7 +904,7 @@ def test_s5_blocks_init_hooks_and_disallowed_lean_imports_and_timeouts(
     # Attack 2: `import Lean` disallowed in user artifacts
     import_lean_ref = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Import Lean compiler internals",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -922,7 +922,7 @@ def test_s5_blocks_init_hooks_and_disallowed_lean_imports_and_timeouts(
     # Attack 3: Wall-clock / CPU bound kills runaway `set_option maxHeartbeats 0` elaboration
     dos_ref = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Runaway elaboration DoS",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -957,7 +957,7 @@ def test_s6_rejects_toolchain_mismatch_and_unverified_transitive_proof_dependenc
 
     wrong_tc_ref = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Wrong toolchain",
         toolchain="leanprover/lean4:v4.0.0",
         role=LeanRole.PROOF,
@@ -972,7 +972,7 @@ def test_s6_rejects_toolchain_mismatch_and_unverified_transitive_proof_dependenc
     # A bogus PROOF with `sorry` can exist on-ledger; depending on it MUST fail!
     bogus_dep = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Bogus proof with sorry",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -982,7 +982,7 @@ def test_s6_rejects_toolchain_mismatch_and_unverified_transitive_proof_dependenc
     )
     downstream = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Builds on bogus proof",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1006,7 +1006,7 @@ def test_s7_rejects_forged_stronger_assumption_and_undeclared_axiom(
     store: dict[ArtifactRef, Contribution] = {}
     stmt_a = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Weak claim A",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1017,7 +1017,7 @@ def test_s7_rejects_forged_stronger_assumption_and_undeclared_axiom(
     # Attacker declares assumption A, then tries to author a stronger `axiom` locally
     forged_b = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Forges stronger axiom alongside valid assumption",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1054,7 +1054,7 @@ def test_review_1_eval_io_sandbox_blocks_external_writes_and_olean_forging(
     # Attack 1: `#eval IO.FS.writeFile` trying to write outside the compile sandbox
     eval_write_ref = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Eval IO write outside sandbox",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1077,7 +1077,7 @@ def test_review_1_eval_io_sandbox_blocks_external_writes_and_olean_forging(
     # Attack 2: `#eval` attempting to overwrite target statement `.olean` via directory walk
     stmt_ref = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="False target statement",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1089,7 +1089,7 @@ def test_review_1_eval_io_sandbox_blocks_external_writes_and_olean_forging(
     )
     tamper_proof_ref = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Tamper with target olean",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1140,7 +1140,7 @@ def test_review_3_terminating_recursive_defs_verify_while_partial_defs_fail(
     )
     rec_proof = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Factorial and listSum proof",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1169,7 +1169,7 @@ def test_review_4_unproven_statement_is_well_formed_and_becomes_verified_when_pr
     store: dict[ArtifactRef, Contribution] = {}
     stmt_ref = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Open conjecture",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1190,7 +1190,7 @@ def test_review_4_unproven_statement_is_well_formed_and_becomes_verified_when_pr
     # Once a verified proof targets the statement, verifying the statement reports VERIFIED
     _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Proof of openClaim",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1215,7 +1215,7 @@ def test_review_5_bad_candidate_is_isolated_and_20_layer_open_dag_runs_in_linear
     store: dict[ArtifactRef, Contribution] = {}
     stmt_a = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Claim A",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1228,7 +1228,7 @@ def test_review_5_bad_candidate_is_isolated_and_20_layer_open_dag_runs_in_linear
     # Candidate 1 has a broken toolchain (UNVERIFIABLE) and Candidate 2 fails Lean compilation
     _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Unverifiable candidate",
         toolchain="leanprover/lean4:v4.0.0",
         role=LeanRole.PROOF,
@@ -1239,7 +1239,7 @@ def test_review_5_bad_candidate_is_isolated_and_20_layer_open_dag_runs_in_linear
     )
     _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Broken syntax candidate",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1251,7 +1251,7 @@ def test_review_5_bad_candidate_is_isolated_and_20_layer_open_dag_runs_in_linear
     # Candidate 3 is valid!
     _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Valid candidate",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1262,7 +1262,7 @@ def test_review_5_bad_candidate_is_isolated_and_20_layer_open_dag_runs_in_linear
     )
     downstream = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Downstream assuming A",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1298,7 +1298,7 @@ def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamo
     for level in range(depth + 1):
         ref = _register(
             store,
-            kind=ContributionKind.CONJECTURE,
+            kind=ContributionKind.CLAIM,
             title=f"Statement {level}",
             toolchain=tc,
             role=LeanRole.STATEMENT,
@@ -1317,7 +1317,7 @@ def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamo
         for branch in (0, 1):
             _register(
                 store,
-                kind=ContributionKind.PROOF_ATTEMPT,
+                kind=ContributionKind.PROOF,
                 title=f"Proof {level}_{branch}",
                 toolchain=tc,
                 role=LeanRole.PROOF,
@@ -1335,7 +1335,7 @@ def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamo
 
     root_proof = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Root proof assuming S0",
         toolchain=tc,
         role=LeanRole.PROOF,
@@ -1386,7 +1386,7 @@ def test_review_6_missing_lean_binary_reports_unverifiable() -> None:
     store: dict[ArtifactRef, Contribution] = {}
     ref = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Standalone proof",
         toolchain="leanprover/lean4:v4.36.0",
         role=LeanRole.PROOF,
@@ -1406,7 +1406,7 @@ def test_review_7_copy_pasted_statement_helpers_and_post_theorem_lemma(
     store: dict[ArtifactRef, Contribution] = {}
     stmt_ref = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Statement with local helper",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1426,7 +1426,7 @@ def test_review_7_copy_pasted_statement_helpers_and_post_theorem_lemma(
     # Copy-pasted statement file with identical local helper + filled proof + post-theorem lemma
     copy_proof = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Copy-paste proof with corollary",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1449,7 +1449,7 @@ def test_review_7_copy_pasted_statement_helpers_and_post_theorem_lemma(
     # Tampering with the copied local helper definition MUST still be rejected!
     conflicting_proof = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Tampered local helper",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1478,7 +1478,7 @@ def test_review_8_rejects_unsatisfiable_universe_refutation_counterexample(
     store: dict[ArtifactRef, Contribution] = {}
     helgi_stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Universe-polymorphic embedding claim (true for all u)",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1499,7 +1499,7 @@ def test_review_8_rejects_unsatisfiable_universe_refutation_counterexample(
     # First confirm the claim really IS provable for all u!
     valid_proof = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Valid proof of helgiClaim",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1582,7 +1582,7 @@ def test_review_9_definitional_equality_unfolding_imported_defs_succeeds(
     store: dict[ArtifactRef, Contribution] = {}
     stmt_5 = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="5 = 5",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1594,7 +1594,7 @@ def test_review_9_definitional_equality_unfolding_imported_defs_succeeds(
     )
     proof_2p3 = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="2 + 3 = 5 proves 5 = 5",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1607,7 +1607,7 @@ def test_review_9_definitional_equality_unfolding_imported_defs_succeeds(
 
     stmt_len = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="[1, 2].length = 2",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1622,7 +1622,7 @@ def test_review_9_definitional_equality_unfolding_imported_defs_succeeds(
     )
     proof_len = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="2 = 2 proves [1, 2].length = 2",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1637,7 +1637,7 @@ def test_review_9_definitional_equality_unfolding_imported_defs_succeeds(
 
     stmt_false = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="1 = 2",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1669,7 +1669,7 @@ def test_review_9_definitional_equality_unfolding_imported_defs_succeeds(
 
     wrong_proof = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Wrong proof 6 = 6 against 5 = 5",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1694,7 +1694,7 @@ def test_review_10_statement_depending_on_conditional_and_refuted_proof(
     store: dict[ArtifactRef, Contribution] = {}
     base_stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="False base assumption",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1708,7 +1708,7 @@ def test_review_10_statement_depending_on_conditional_and_refuted_proof(
     )
     cond_proof = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Conditional proof exposing helper",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1728,7 +1728,7 @@ def test_review_10_statement_depending_on_conditional_and_refuted_proof(
     )
     dependent_stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Statement depending on conditional proof",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1779,7 +1779,7 @@ def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -
     store: dict[ArtifactRef, Contribution] = {}
     stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Target statement",
         toolchain="leanprover/lean4:v4.36.0",
         role=LeanRole.STATEMENT,
@@ -1896,7 +1896,7 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
 
     standalone_mod = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Standalone module public theorem",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1914,7 +1914,7 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
 
     mod_ctx = _register(
         store,
-        kind=ContributionKind.FORMALIZATION,
+        kind=ContributionKind.DEFINITION,
         title="Module context",
         toolchain=toolchain,
         role=LeanRole.CONTEXT,
@@ -1930,7 +1930,7 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
 
     mod_stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Module statement",
         toolchain=toolchain,
         role=LeanRole.STATEMENT,
@@ -1952,7 +1952,7 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
 
     mod_proof = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Module proof of statement",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1977,7 +1977,7 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
     # Attack: `module` proof using `sorry` must still FAIL (not pass as axiom stub!).
     mod_sorry = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Module proof with sorry",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -1997,7 +1997,7 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
     # Attack: `module` proof smuggling `private import Lean` must still FAIL.
     mod_priv_lean = _register(
         store,
-        kind=ContributionKind.PROOF_ATTEMPT,
+        kind=ContributionKind.PROOF,
         title="Module proof with private import Lean",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -2024,7 +2024,7 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
     tc = "leanprover/lean4:v4.36.0"
     stmt = _register(
         store,
-        kind=ContributionKind.CONJECTURE,
+        kind=ContributionKind.CLAIM,
         title="Statement with slow proof",
         toolchain=tc,
         role=LeanRole.STATEMENT,
@@ -2034,7 +2034,7 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
     )
     timed_out_proof = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Proof hitting per-process timeout",
         toolchain=tc,
         role=LeanRole.PROOF,
@@ -2047,7 +2047,7 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
     )
     downstream = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Downstream assuming S",
         toolchain=tc,
         role=LeanRole.PROOF,
@@ -2096,7 +2096,7 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
     # Adding a second valid proof must still discharge S and unblock downstream!
     _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Fast valid proof",
         toolchain=tc,
         role=LeanRole.PROOF,
@@ -2128,7 +2128,7 @@ def test_review_15_max_length_lean_filename_verifies_for_plain_and_module_files(
 
     plain_ref = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Max-length plain Lean filename",
         toolchain=toolchain,
         role=LeanRole.PROOF,
@@ -2140,7 +2140,7 @@ def test_review_15_max_length_lean_filename_verifies_for_plain_and_module_files(
     )
     mod_ref = _register(
         store,
-        kind=ContributionKind.THEOREM,
+        kind=ContributionKind.PROOF,
         title="Max-length module Lean filename",
         toolchain=toolchain,
         role=LeanRole.PROOF,

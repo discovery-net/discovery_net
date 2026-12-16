@@ -23,7 +23,7 @@ def signed_transaction(
             sign_artifact(
                 chain_id=CHAIN_ID,
                 artifact=Contribution(
-                    kind=ContributionKind.PROBLEM_STATEMENT,
+                    kind=ContributionKind.CLAIM,
                     title=title,
                     body=f"Body for {title}",
                     created_at=datetime(2026, 8, 24, 12, 30, tzinfo=UTC),
@@ -58,10 +58,10 @@ def test_state_hash_has_fixed_vectors_for_ordered_entries() -> None:
         "658209c56cbbf49d7da1e00b6393fe444854670953c5e48cfa791f0fb750cb07"
     )
     assert first.state_hash().hex() == (
-        "7a9035c712ac6ab9a2358f57580569804b1341794797663a71a897d7c94daff7"
+        "d30f8f12833fa75d0268db10b64881d99c7ca24d16433747397efb1bdbb829ba"
     )
     assert second.state_hash().hex() == (
-        "cce7ef2f4b326a344633923526ebc1f965414c215119eb5e1094245a77ab26a8"
+        "389ddf33829e81eae0e105a31b812d370fbc40093f8a3b123b6713c579cd1090"
     )
 
 

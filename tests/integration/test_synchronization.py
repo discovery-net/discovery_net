@@ -72,7 +72,7 @@ def test_cli_submission_to_non_validator_reaches_every_ledger(
             directory=tmp_path,
             private_key=private_key(),
         ).submit(
-            kind=ContributionKind.FINDING,
+            kind=ContributionKind.CLAIM,
             title="A peer-to-peer finding",
             body="This contribution entered through a non-validator.",
         )[0]

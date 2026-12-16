@@ -82,7 +82,7 @@ def _signed_graph() -> tuple[ArtifactLedgerSnapshot, dict[str, ArtifactRef]]:
     for name, declaration in (("target", "claim"), ("assumption", "premise")):
         formal(
             name,
-            ContributionKind.CONJECTURE,
+            ContributionKind.CLAIM,
             f"import Example.Defs\ntheorem {declaration} : n = 1 := by sorry\n",
             LeanSpec(
                 toolchain=TOOLCHAIN,
@@ -94,7 +94,7 @@ def _signed_graph() -> tuple[ArtifactLedgerSnapshot, dict[str, ArtifactRef]]:
         )
     formal(
         "proof",
-        ContributionKind.PROOF_ATTEMPT,
+        ContributionKind.PROOF,
         PROOF,
         LeanSpec(
             toolchain=TOOLCHAIN,

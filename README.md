@@ -202,6 +202,10 @@ The joining node needs no validator initialization. On its first start, the laun
 
 This Docker workflow currently supports peers sharing a Docker host and external Docker P2P network. Connecting nodes on different physical machines still needs a deliberate P2P port exposure or gateway increment. A node that dials a cloud peer from behind NAT can still join as an outbound-only leaf with `localnet.sh join ... --advertise <public IP>` (`P2P_ADVERTISED` in the env file), because a peer with a strict address book rejects an advertised Docker alias it cannot resolve.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for issue triage, priority definitions (`priority:P0`–`priority:P3`), labels, and pull request verification expectations.
+
 ## License
 
 Copyright 2026 Discovery Net contributors.

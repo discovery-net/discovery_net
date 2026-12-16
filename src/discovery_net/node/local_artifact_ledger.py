@@ -7,13 +7,28 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Final, Protocol, final
 
-from discovery_net.knowledge_graph import ArtifactRef
-from discovery_net.wire import SignedEnvelope, SignedTransaction, artifact_ref, encode_transaction
+from discovery_net.knowledge_graph import (
+    ACYCLIC_RELATION_KINDS,
+    ArtifactRef,
+    Contribution,
+    ContributionKind,
+    ContributionRelation,
+    RelationKind,
+)
+from discovery_net.wire import (
+    CodecError,
+    SignedEnvelope,
+    SignedTransaction,
+    artifact_ref,
+    decode_payload,
+    encode_transaction,
+)
 
 _LEDGER_HASH_DOMAIN: Final = b"discovery-net:artifact-ledger:\x00"
 _EMPTY_LEDGER_HASH: Final = sha256(_LEDGER_HASH_DOMAIN).digest()
 _MAX_INT64: Final = (1 << 63) - 1
 _MAX_UINT64: Final = (1 << 64) - 1
+_EMPTY_TARGETS: Final[frozenset[ArtifactRef]] = frozenset()
 
 
 class AppendOutcome(StrEnum):
@@ -49,6 +64,14 @@ class ArtifactLedgerLookup(Protocol):
         """Return a committed artifact envelope by reference, if present."""
         ...
 
+    def acyclic_relation_targets(
+        self,
+        source: ArtifactRef,
+        kind: RelationKind,
+    ) -> frozenset[ArtifactRef]:
+        """Return committed target refs for an acyclic relation kind from source."""
+        ...
+
 
 @final
 @dataclass(frozen=True, slots=True, init=False)
@@ -57,6 +80,9 @@ class LocalArtifactLedger(ArtifactLedgerLookup):
 
     _entries: tuple[ArtifactLedgerEntry, ...] = field(repr=False)
     _envelopes_by_ref: dict[ArtifactRef, SignedEnvelope] = field(repr=False)
+    _acyclic_targets: dict[tuple[ArtifactRef, RelationKind], frozenset[ArtifactRef]] = field(
+        repr=False
+    )
     _state_hash: bytes = field(repr=False)
 
     def __init__(self, *, entries: tuple[ArtifactLedgerEntry, ...] = ()) -> None:
@@ -64,6 +90,7 @@ class LocalArtifactLedger(ArtifactLedgerLookup):
             raise TypeError("entries must be a tuple")
 
         envelopes_by_ref: dict[ArtifactRef, SignedEnvelope] = {}
+        acyclic_targets: dict[tuple[ArtifactRef, RelationKind], set[ArtifactRef]] = {}
         state_hash = _EMPTY_LEDGER_HASH
         previous_position: tuple[int, int] | None = None
 
@@ -80,11 +107,17 @@ class LocalArtifactLedger(ArtifactLedgerLookup):
                 if reference in envelopes_by_ref:
                     raise ValueError("entries must not contain duplicate artifacts")
                 envelopes_by_ref[reference] = envelope
+                _record_acyclic_envelope(envelope, acyclic_targets)
             state_hash = _advance_state_hash(state_hash, entry)
             previous_position = position
 
         object.__setattr__(self, "_entries", entries)
         object.__setattr__(self, "_envelopes_by_ref", envelopes_by_ref)
+        object.__setattr__(
+            self,
+            "_acyclic_targets",
+            {key: frozenset(targets) for key, targets in acyclic_targets.items()},
+        )
         object.__setattr__(self, "_state_hash", state_hash)
 
     def contains(self, artifact_ref: ArtifactRef) -> bool:
@@ -94,6 +127,14 @@ class LocalArtifactLedger(ArtifactLedgerLookup):
     def envelope_by_ref(self, artifact_ref: ArtifactRef) -> SignedEnvelope | None:
         """Return a committed artifact envelope by reference, if present."""
         return self._envelopes_by_ref.get(artifact_ref)
+
+    def acyclic_relation_targets(
+        self,
+        source: ArtifactRef,
+        kind: RelationKind,
+    ) -> frozenset[ArtifactRef]:
+        """Return committed target refs for an acyclic relation kind from source."""
+        return self._acyclic_targets.get((source, kind), _EMPTY_TARGETS)
 
     def append_transaction(
         self,
@@ -111,10 +152,20 @@ class LocalArtifactLedger(ArtifactLedgerLookup):
             return self, AppendOutcome.DUPLICATE
         if self._entries and _position(entry) <= _position(self._entries[-1]):
             raise ValueError("entry must follow the current ledger position")
+        delta_targets: dict[tuple[ArtifactRef, RelationKind], set[ArtifactRef]] = {}
+        for envelope in entry.transaction.envelopes:
+            _record_acyclic_envelope(envelope, delta_targets)
+        if delta_targets:
+            updated_acyclic = dict(self._acyclic_targets)
+            for key, targets in delta_targets.items():
+                updated_acyclic[key] = updated_acyclic.get(key, _EMPTY_TARGETS) | targets
+        else:
+            updated_acyclic = self._acyclic_targets
         return (
             self._from_state(
                 entries=(*self._entries, entry),
                 envelopes_by_ref=self._envelopes_by_ref | new_envelopes,
+                acyclic_targets=updated_acyclic,
                 state_hash=_advance_state_hash(self._state_hash, entry),
             ),
             AppendOutcome.ACCEPTED,
@@ -134,13 +185,42 @@ class LocalArtifactLedger(ArtifactLedgerLookup):
         *,
         entries: tuple[ArtifactLedgerEntry, ...],
         envelopes_by_ref: dict[ArtifactRef, SignedEnvelope],
+        acyclic_targets: dict[tuple[ArtifactRef, RelationKind], frozenset[ArtifactRef]],
         state_hash: bytes,
     ) -> LocalArtifactLedger:
         ledger = object.__new__(cls)
         object.__setattr__(ledger, "_entries", entries)
         object.__setattr__(ledger, "_envelopes_by_ref", envelopes_by_ref)
+        object.__setattr__(ledger, "_acyclic_targets", acyclic_targets)
         object.__setattr__(ledger, "_state_hash", state_hash)
         return ledger
+
+
+def _record_acyclic_envelope(
+    envelope: SignedEnvelope,
+    acyclic_targets: dict[tuple[ArtifactRef, RelationKind], set[ArtifactRef]],
+) -> None:
+    try:
+        decoded = decode_payload(envelope.payload_type, envelope.payload)
+    except CodecError:
+        return
+    if isinstance(decoded, ContributionRelation):
+        if decoded.kind not in ACYCLIC_RELATION_KINDS:
+            return
+        acyclic_targets.setdefault((decoded.from_contribution, decoded.kind), set()).add(
+            decoded.to_contribution
+        )
+        return
+    if (
+        isinstance(decoded, Contribution)
+        and decoded.kind is ContributionKind.DEFINITION
+        and decoded.lean is not None
+        and decoded.lean.dependencies
+    ):
+        source_ref = artifact_ref(envelope)
+        acyclic_targets.setdefault((source_ref, RelationKind.USES_CONTEXT), set()).update(
+            decoded.lean.dependencies
+        )
 
 
 def _require_integer(value: int, field_name: str) -> None:

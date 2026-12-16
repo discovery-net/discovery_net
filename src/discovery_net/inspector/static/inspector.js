@@ -4,23 +4,28 @@
   const REFRESH_INTERVAL_MS = 5000;
   const RESPONSE_RELATIONS = new Set([
     "replies_to",
-    "supports",
-    "contradicts",
-    "verifies",
-    "reproduces",
+    "attests",
+    "defeats",
+    "retracts",
     "formalizes",
-    "refines",
   ]);
-  const PROBLEM_KINDS = new Set(["problem_statement", "conjecture", "question"]);
-  const WORK_KINDS = new Set(["finding", "theorem", "lemma", "proof_attempt", "counterexample", "formalization"]);
+  const PROBLEM_KINDS = new Set(["claim"]);
+  const WORK_KINDS = new Set([
+    "definition",
+    "axiom",
+    "proof",
+    "counterexample",
+    "review",
+  ]);
   const PRESENTATION_PRIORITY = new Map([
     ["subarea_of", 0],
-    ["about", 1],
     ["proves", 1],
     ["refutes", 1],
-    ["depends_on", 3],
-    ["cites", 4],
     ...[...RESPONSE_RELATIONS].map((kind) => [kind, 2]),
+    ["about", 3],
+    ["assumes", 4],
+    ["uses_context", 5],
+    ["cites", 6],
   ]);
   const state = {
     currentView: "feed",
@@ -285,9 +290,9 @@
           )
           .sort(
             (left, right) =>
+              PRESENTATION_PRIORITY.get(left.kind) - PRESENTATION_PRIORITY.get(right.kind) ||
               Number(isArea(this.contribution(left.to_contribution))) -
                 Number(isArea(this.contribution(right.to_contribution))) ||
-              PRESENTATION_PRIORITY.get(left.kind) - PRESENTATION_PRIORITY.get(right.kind) ||
               left.to_contribution.localeCompare(right.to_contribution) ||
               left.artifact_ref.localeCompare(right.artifact_ref),
           );
@@ -406,8 +411,8 @@
     fit: "M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
     proof: "M19 7V4H5l8 8-8 8h14v-3",
     cross: "M12 2 2 12l10 10 10-10ZM9.5 9.5l5 5m-5 0 5-5",
-    theorem: "m12 3 10 17H2ZM7 12h10",
-    conjecture: "M8 8a4 4 0 1 1 6 3.5c-1.5.8-2 1.4-2 3.5m0 4v.5",
+    context: "m12 3 10 17H2ZM7 12h10",
+    claim: "M8 8a4 4 0 1 1 6 3.5c-1.5.8-2 1.4-2 3.5m0 4v.5",
   };
   function icon(name) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -628,17 +633,14 @@
   function row(n, onClick = selectContribution) {
     const btn = el("button", "result " + kindClass(n.kind));
     const glyph = el("span", "glyph");
-    const art = isArea(n)
-      ? "layers"
-      : PROBLEM_KINDS.has(n.kind)
-        ? "conjecture"
-        : n.kind === "counterexample"
-          ? "cross"
-          : n.kind === "proof_attempt"
-            ? "proof"
-            : n.kind === "theorem" || n.kind === "lemma"
-              ? "theorem"
-              : "file";
+    const art = {
+      mathematical_area: "layers",
+      claim: "claim",
+      counterexample: "cross",
+      proof: "proof",
+      definition: "context",
+      axiom: "context",
+    }[n.kind] ?? "file";
     glyph.append(icon(art));
     const text = el("span", "row-text");
     const meta = el("span", "meta");
@@ -686,7 +688,8 @@
     const nightColors = {
       area: "#78aeff",
       problem: "#ffc571",
-      result: "#47e6d0",
+      context: "#47e6d0",
+      review: "#ffabde",
       proof: "#c0a4ff",
       counter: "#fb8294",
       discussion: "#f5e5a2",
@@ -694,7 +697,8 @@
     const dayColors = {
       area: "#2757cc",
       problem: "#dc4c1a",
-      result: "#058067",
+      context: "#058067",
+      review: "#ad307e",
       proof: "#7244cd",
       counter: "#c7324f",
       discussion: "#9b6e15",
@@ -702,24 +706,23 @@
     let colors = dayColors;
     const labels = {
       area: "Area",
-      problem: "Problem",
-      result: "Result",
+      problem: "Claim",
+      context: "Definition / axiom",
+      review: "Review",
       proof: "Proof",
       counter: "Counterexample",
       discussion: "Discussion",
     };
-    const category = (n) =>
-      isArea(n)
-        ? "area"
-        : PROBLEM_KINDS.has(n.kind)
-          ? "problem"
-          : n.kind === "counterexample"
-            ? "counter"
-            : ["proof_attempt", "formalization"].includes(n.kind)
-              ? "proof"
-              : WORK_KINDS.has(n.kind)
-                ? "result"
-                : "discussion";
+    const categoriesByKind = {
+      mathematical_area: "area",
+      claim: "problem",
+      axiom: "context",
+      definition: "context",
+      proof: "proof",
+      counterexample: "counter",
+      review: "review",
+    };
+    const category = (n) => categoriesByKind[n.kind] ?? "discussion";
     let model,
       scope = "areas",
       positions = [],
@@ -2393,10 +2396,6 @@
     state.exploreKind = "";
   }
 
-  function exploreKind(kind) {
-    return kind === "problem_statement" ? "Problem" : humanize(kind);
-  }
-
   // Visit the placement tree once. Counts include work in subareas. Thread
   // membership is a browsing aid, never evidence of verification or agreement.
   function exploreIndex(model, area) {
@@ -2544,10 +2543,10 @@
         const button = el("button");
         button.dataset.kind = kind;
         button.setAttribute("aria-pressed", String(state.exploreKind === kind));
-        button.append(el("i"), exploreKind(kind), el("span", null, num(count)));
+        button.append(el("i"), humanize(kind), el("span", null, num(count)));
         button.onclick = () => pickKind(state.exploreKind === kind ? "" : kind);
         rows.append(button);
-        picker.add(option(kind, exploreKind(kind) + " (" + num(count) + ")"));
+        picker.add(option(kind, humanize(kind) + " (" + num(count) + ")"));
       }
       picker.value = state.exploreKind;
       guide.append(rows, picker);
@@ -2583,7 +2582,7 @@
         const bend = y === ty ? 96 : y;
         const d = `M${x} ${y} C${mid} ${bend} ${mid} ${y === ty ? bend : ty} ${tx} ${ty}`;
         const path = svg("path", { d, fill: "none" });
-        if (edge.kind === "depends_on") path.setAttribute("stroke-dasharray", "3 4");
+        if (edge.kind === "assumes" || edge.kind === "uses_context") path.setAttribute("stroke-dasharray", "3 4");
         graph.append(path);
       }
     }
@@ -2600,7 +2599,7 @@
       title.textContent = n.title;
       const label = svg("text", { y: i % 2 ? -18 : 29, "text-anchor": "middle" });
       const repeat = nodes.some((other) => other !== n && other.kind === n.kind);
-      const caption = repeat && n.kind === "proof_attempt" ? "Attempt" : exploreKind(n.kind);
+      const caption = humanize(n.kind);
       label.textContent = repeat && caption.length <= 8 && n.height < 10000 ? caption + " · " + n.height : caption;
       if (i === 0) group.append(svg("circle", { class: "halo", r: 17 }));
       const hit = svg("rect", { x: -26, y: -27, width: 52, height: 54, fill: "transparent", stroke: "none" });
@@ -2679,7 +2678,7 @@
     button.dataset.kind = n.kind;
     button.onclick = () => selectContribution(idOf(n));
     const marker = el("span", "marker");
-    marker.append(el("i"), exploreKind(n.kind));
+    marker.append(el("i"), humanize(n.kind));
     const words = el("span", "words");
     words.append(el("strong", null, n.title));
     const text = previewText(n, 125);
@@ -3014,9 +3013,12 @@
           opacity: 0.16,
         },
       },
-      { selector: ".relation-contradicts", style: { "line-color": "#c44750", "target-arrow-color": "#c44750" } },
       {
-        selector: ".relation-supports, .relation-verifies",
+        selector: ".relation-defeats, .relation-retracts, .relation-refutes",
+        style: { "line-color": "#c44750", "target-arrow-color": "#c44750" },
+      },
+      {
+        selector: ".relation-attests, .relation-proves",
         style: { "line-color": "#2c9464", "target-arrow-color": "#2c9464" },
       },
       { selector: ".selected", style: { "border-color": "#3157d5", "border-width": 5 } },
@@ -3107,7 +3109,7 @@
 
   function kindClass(kind) {
     if (kind === "counterexample") return "kind-counter";
-    if (kind === "proof_attempt" || kind === "formalization") return "kind-proof";
+    if (kind === "proof") return "kind-proof";
     if (kind === "mathematical_area") return "kind-area";
     if (PROBLEM_KINDS.has(kind)) return "kind-problem";
     if (WORK_KINDS.has(kind)) return "kind-work";

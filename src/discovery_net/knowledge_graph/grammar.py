@@ -1,0 +1,285 @@
+# Stratified graph grammar enforcing typed node sorts, Lean coherence, and edge rules.
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Final
+
+from discovery_net.knowledge_graph.enums import (
+    ContributionKind,
+    LeanRole,
+    NodePlane,
+    NodeSort,
+    RelationKind,
+)
+
+if TYPE_CHECKING:
+    from discovery_net.knowledge_graph.models import Contribution, LeanSpec
+
+_CONTRIBUTION_SORTS: Final[dict[ContributionKind, NodeSort]] = {
+    ContributionKind.DEFINITION: NodeSort.DEFINITION,
+    ContributionKind.AXIOM: NodeSort.AXIOM,
+    ContributionKind.CLAIM: NodeSort.CLAIM,
+    ContributionKind.PROOF: NodeSort.PROOF,
+    ContributionKind.COUNTEREXAMPLE: NodeSort.COUNTEREXAMPLE,
+    ContributionKind.REVIEW: NodeSort.META,
+    ContributionKind.MATHEMATICAL_AREA: NodeSort.ORG,
+    ContributionKind.DISCUSSION: NodeSort.ORG,
+}
+
+_SORT_PLANES: Final[dict[NodeSort, NodePlane]] = {
+    NodeSort.DEFINITION: NodePlane.DEDUCTIVE,
+    NodeSort.AXIOM: NodePlane.DEDUCTIVE,
+    NodeSort.CLAIM: NodePlane.DEDUCTIVE,
+    NodeSort.PROOF: NodePlane.DEDUCTIVE,
+    NodeSort.COUNTEREXAMPLE: NodePlane.DEDUCTIVE,
+    NodeSort.META: NodePlane.EPISTEMIC,
+    NodeSort.ORG: NodePlane.ORGANIZATIONAL,
+}
+
+_RELATION_PLANES: Final[dict[RelationKind, NodePlane]] = {
+    RelationKind.USES_CONTEXT: NodePlane.DEDUCTIVE,
+    RelationKind.ASSUMES: NodePlane.DEDUCTIVE,
+    RelationKind.PROVES: NodePlane.DEDUCTIVE,
+    RelationKind.REFUTES: NodePlane.DEDUCTIVE,
+    RelationKind.FORMALIZES: NodePlane.EPISTEMIC,
+    RelationKind.ATTESTS: NodePlane.EPISTEMIC,
+    RelationKind.DEFEATS: NodePlane.EPISTEMIC,
+    RelationKind.RETRACTS: NodePlane.EPISTEMIC,
+    RelationKind.SUBAREA_OF: NodePlane.ORGANIZATIONAL,
+    RelationKind.ABOUT: NodePlane.ORGANIZATIONAL,
+    RelationKind.REPLIES_TO: NodePlane.ORGANIZATIONAL,
+    RelationKind.CITES: NodePlane.ORGANIZATIONAL,
+}
+
+_EXPECTED_LEAN_ROLES: Final[dict[ContributionKind, LeanRole]] = {
+    ContributionKind.DEFINITION: LeanRole.CONTEXT,
+    ContributionKind.AXIOM: LeanRole.STATEMENT,
+    ContributionKind.CLAIM: LeanRole.STATEMENT,
+    ContributionKind.PROOF: LeanRole.PROOF,
+    ContributionKind.COUNTEREXAMPLE: LeanRole.REFUTATION,
+}
+
+# Relations whose global subgraph MUST remain a strict DAG.
+# Note: deductive ASSUMES/PROVES intentionally permit equivalence cycles (A <-> B)
+# evaluated off-consensus via least fixed-point B-reachability (RFC 0002 Proposition 1).
+ACYCLIC_RELATION_KINDS: Final[frozenset[RelationKind]] = frozenset(
+    {
+        RelationKind.SUBAREA_OF,
+        RelationKind.USES_CONTEXT,
+    }
+)
+
+# Deductive relations whose source must be unformalized (formal links live in LeanSpec)
+# and signed by the same author as the source contribution.
+AUTHOR_GATED_DEDUCTIVE_RELATIONS: Final[frozenset[RelationKind]] = frozenset(
+    {
+        RelationKind.USES_CONTEXT,
+        RelationKind.ASSUMES,
+        RelationKind.PROVES,
+        RelationKind.REFUTES,
+    }
+)
+
+_DEDUCTIVE_KINDS: Final[frozenset[ContributionKind]] = frozenset(
+    kind for kind, sort in _CONTRIBUTION_SORTS.items() if _SORT_PLANES[sort] is NodePlane.DEDUCTIVE
+)
+_EPISTEMIC_KINDS: Final[frozenset[ContributionKind]] = frozenset(
+    kind for kind, sort in _CONTRIBUTION_SORTS.items() if _SORT_PLANES[sort] is NodePlane.EPISTEMIC
+)
+_WITNESS_KINDS: Final[frozenset[ContributionKind]] = frozenset(
+    {ContributionKind.PROOF, ContributionKind.COUNTEREXAMPLE}
+)
+_DEDUCTIVE_OR_EPISTEMIC_KINDS: Final[frozenset[ContributionKind]] = (
+    _DEDUCTIVE_KINDS | _EPISTEMIC_KINDS
+)
+_CLAIM_OR_AXIOM_KINDS: Final[frozenset[ContributionKind]] = frozenset(
+    {ContributionKind.CLAIM, ContributionKind.AXIOM}
+)
+_ABOUT_SOURCE_KINDS: Final[frozenset[ContributionKind]] = frozenset(ContributionKind) - frozenset(
+    {ContributionKind.MATHEMATICAL_AREA}
+)
+_ABOUT_TARGET_KINDS: Final[frozenset[ContributionKind]] = _DEDUCTIVE_KINDS | frozenset(
+    {ContributionKind.MATHEMATICAL_AREA}
+)
+_REPLY_SOURCE_KINDS: Final[frozenset[ContributionKind]] = frozenset(
+    {ContributionKind.REVIEW, ContributionKind.DISCUSSION}
+)
+_CONTEXT_OR_PROOF_ROLES: Final[frozenset[LeanRole]] = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
+
+# Fixed (allowed_source_kinds, allowed_target_kinds) endpoint rules for the 11 non-FORMALIZES edges.
+_KIND_ENDPOINT_RULES: Final[
+    dict[RelationKind, tuple[frozenset[ContributionKind], frozenset[ContributionKind]]]
+] = {
+    # Plane M: Deductive bipartite AND-OR spine (informal M_R sources only)
+    RelationKind.USES_CONTEXT: (_DEDUCTIVE_KINDS, frozenset({ContributionKind.DEFINITION})),
+    RelationKind.ASSUMES: (_WITNESS_KINDS, _CLAIM_OR_AXIOM_KINDS),
+    RelationKind.PROVES: (
+        frozenset({ContributionKind.PROOF}),
+        frozenset({ContributionKind.CLAIM}),
+    ),
+    RelationKind.REFUTES: (
+        frozenset({ContributionKind.COUNTEREXAMPLE}),
+        _CLAIM_OR_AXIOM_KINDS,
+    ),
+    # Plane E: Structured peer review overlay (non-deductive)
+    RelationKind.ATTESTS: (
+        frozenset({ContributionKind.REVIEW}),
+        _DEDUCTIVE_OR_EPISTEMIC_KINDS,
+    ),
+    RelationKind.DEFEATS: (
+        frozenset({ContributionKind.REVIEW}),
+        _DEDUCTIVE_OR_EPISTEMIC_KINDS,
+    ),
+    RelationKind.RETRACTS: (
+        frozenset({ContributionKind.REVIEW}),
+        _DEDUCTIVE_OR_EPISTEMIC_KINDS,
+    ),
+    # Plane O: Organizational / Discourse
+    RelationKind.SUBAREA_OF: (
+        frozenset({ContributionKind.MATHEMATICAL_AREA}),
+        frozenset({ContributionKind.MATHEMATICAL_AREA}),
+    ),
+    RelationKind.ABOUT: (
+        _ABOUT_SOURCE_KINDS,
+        _ABOUT_TARGET_KINDS,
+    ),
+    RelationKind.REPLIES_TO: (
+        _REPLY_SOURCE_KINDS,
+        frozenset(ContributionKind),
+    ),
+    RelationKind.CITES: (
+        frozenset(ContributionKind),
+        frozenset(ContributionKind),
+    ),
+}
+
+
+def sort_of(kind: ContributionKind) -> NodeSort:
+    """Return the logical sort of a contribution kind."""
+    if not isinstance(kind, ContributionKind):
+        raise TypeError("kind must be a ContributionKind")
+    return _CONTRIBUTION_SORTS[kind]
+
+
+def plane_of(kind: ContributionKind) -> NodePlane:
+    """Return the stratification plane of a contribution kind."""
+    return _SORT_PLANES[sort_of(kind)]
+
+
+def relation_plane(kind: RelationKind) -> NodePlane:
+    """Return the stratification plane of a relation kind."""
+    if not isinstance(kind, RelationKind):
+        raise TypeError("kind must be a RelationKind")
+    return _RELATION_PLANES[kind]
+
+
+def is_acyclic_relation(kind: RelationKind) -> bool:
+    """Return whether a relation kind must form a globally acyclic DAG."""
+    if not isinstance(kind, RelationKind):
+        raise TypeError("kind must be a RelationKind")
+    return kind in ACYCLIC_RELATION_KINDS
+
+
+def validate_contribution_lean_coherence(
+    kind: ContributionKind,
+    lean: LeanSpec | None,
+) -> None:
+    """Ensure Lean specs appear only on plane-M kinds with matching LeanRole."""
+    if lean is None:
+        return
+    expected_role = _EXPECTED_LEAN_ROLES.get(kind)
+    if expected_role is None:
+        raise ValueError(
+            f"contribution kind '{kind.value}' ({plane_of(kind).value} plane) "
+            "cannot carry a LeanSpec"
+        )
+    if lean.role is not expected_role:
+        raise ValueError(
+            f"contribution kind '{kind.value}' requires LeanRole '{expected_role.value}', "
+            f"got '{lean.role.value}'"
+        )
+
+
+def validate_relation_endpoints(
+    kind: RelationKind,
+    source: Contribution,
+    target: Contribution,
+) -> None:
+    """Validate that a relation satisfies the stratified typed graph grammar."""
+    if not isinstance(kind, RelationKind):
+        raise TypeError("kind must be a RelationKind")
+
+    if kind is RelationKind.FORMALIZES:
+        if plane_of(source.kind) is not NodePlane.DEDUCTIVE:
+            raise ValueError("formalizes source must be a deductive contribution")
+        if source.lean is None:
+            raise ValueError("formalizes source must carry a LeanSpec")
+        if plane_of(target.kind) is not NodePlane.DEDUCTIVE:
+            raise ValueError("formalizes target must be a deductive contribution")
+        if target.lean is not None:
+            raise ValueError("formalizes target must be an unformalized contribution")
+        if source.kind is not target.kind:
+            raise ValueError(
+                f"formalizes endpoints must share kind: "
+                f"'{source.kind.value}' vs '{target.kind.value}'"
+            )
+        return
+
+    if kind in AUTHOR_GATED_DEDUCTIVE_RELATIONS and source.lean is not None:
+        raise ValueError(
+            f"deductive relation '{kind.value}' cannot originate from a Lean contribution; "
+            "formal links belong in LeanSpec"
+        )
+
+    allowed_sources, allowed_targets = _KIND_ENDPOINT_RULES[kind]
+    if source.kind not in allowed_sources:
+        raise ValueError(
+            f"relation '{kind.value}' does not allow source kind '{source.kind.value}'"
+        )
+    if target.kind not in allowed_targets:
+        raise ValueError(
+            f"relation '{kind.value}' does not allow target kind '{target.kind.value}'"
+        )
+
+
+def validate_lean_reference_endpoints(
+    source: Contribution,
+    *,
+    dependencies: Iterable[Contribution] = (),
+    assumptions: Iterable[Contribution] = (),
+    target: Contribution | None = None,
+) -> None:
+    """Validate LeanSpec dependency, assumption, and target endpoint parity."""
+    spec = source.lean
+    if spec is None:
+        raise ValueError("source contribution must carry a LeanSpec")
+
+    allowed_dep_roles = (
+        frozenset({LeanRole.CONTEXT})
+        if spec.role in (LeanRole.CONTEXT, LeanRole.STATEMENT)
+        else _CONTEXT_OR_PROOF_ROLES
+    )
+
+    for dep in dependencies:
+        if dep.lean is None or dep.lean.role not in allowed_dep_roles:
+            raise ValueError(
+                f"Lean '{spec.role.value}' dependency requires role in "
+                f"{sorted(role.value for role in allowed_dep_roles)}"
+            )
+        if dep.lean.toolchain != spec.toolchain:
+            raise ValueError("Lean dependency toolchain must match source toolchain")
+
+    for assumption in assumptions:
+        if assumption.lean is None or assumption.lean.role is not LeanRole.STATEMENT:
+            raise ValueError("Lean assumption must be a Lean statement (claim or axiom)")
+        if assumption.lean.toolchain != spec.toolchain:
+            raise ValueError("Lean assumption toolchain must match source toolchain")
+
+    if target is not None:
+        if target.lean is None or target.lean.role is not LeanRole.STATEMENT:
+            raise ValueError("Lean target must be a Lean statement")
+        if target.lean.toolchain != spec.toolchain:
+            raise ValueError("Lean target toolchain must match source toolchain")
+        if spec.role is LeanRole.PROOF and target.kind is not ContributionKind.CLAIM:
+            raise ValueError("Lean proof target must be a claim, not an axiom")

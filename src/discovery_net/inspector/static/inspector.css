@@ -1003,20 +1003,19 @@ html[data-theme="dark"] .catalog {
   --branch: #6a94e5;
   --selected: #203655;
 }
-.catalog :is([data-kind="problem_statement"], [data-kind="conjecture"], [data-kind="question"]),
-.catalog :is([data-kind="proof_attempt"], [data-kind="formalization"]) {
-  --key: var(--accent);
-}
-.catalog :is([data-kind="lemma"], [data-kind="corollary"], [data-kind="finding"]) {
-  --key: var(--green);
-}
-.catalog [data-kind="theorem"] {
+.catalog [data-kind="claim"] {
   --key: var(--gold);
 }
-.catalog :is([data-kind="objection"], [data-kind="counterexample"], [data-kind="retraction"], [data-kind="erratum"]) {
+.catalog [data-kind="proof"] {
+  --key: var(--accent);
+}
+.catalog :is([data-kind="definition"], [data-kind="axiom"]) {
+  --key: var(--green);
+}
+.catalog [data-kind="counterexample"] {
   --key: var(--red);
 }
-.catalog :is([data-kind="review"], [data-kind="review_assignment"], [data-kind="reproduction"]) {
+.catalog [data-kind="review"] {
   --key: var(--violet);
 }
 .catalog > .empty-state {
@@ -1681,6 +1680,12 @@ code {
 }
 .thread-relation {
   color: var(--muted);
+}
+.thread-relation:is(.relation-defeats, .relation-retracts, .relation-refutes) {
+  color: var(--red);
+}
+.thread-relation:is(.relation-attests, .relation-proves) {
+  color: var(--green);
 }
 .thread-body {
   font-size: 14px;

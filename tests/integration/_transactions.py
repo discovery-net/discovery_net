@@ -19,7 +19,7 @@ def private_key(key_offset: int = 0) -> Ed25519PrivateKey:
 def problem_contribution(title: str) -> Contribution:
     """Return one deterministic mathematical problem artifact."""
     return Contribution(
-        kind=ContributionKind.PROBLEM_STATEMENT,
+        kind=ContributionKind.CLAIM,
         title=title,
         body=f"Body for {title}",
         created_at=datetime(2026, 8, 25, 22, tzinfo=UTC),
@@ -48,7 +48,7 @@ def invalid_signature_transaction(chain_id: str) -> bytes:
     envelope = sign_artifact(
         chain_id=chain_id,
         artifact=Contribution(
-            kind=ContributionKind.PROBLEM_STATEMENT,
+            kind=ContributionKind.CLAIM,
             title="Invalid signature",
             body="This signature has been replaced.",
             created_at=datetime(2026, 8, 25, 22, tzinfo=UTC),
