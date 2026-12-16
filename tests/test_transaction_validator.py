@@ -1212,6 +1212,39 @@ def test_rejects_deductive_relations_from_lean_and_enforces_lean_ref_parity() ->
         TransactionCode.INVALID_TRANSACTION
     )
 
+    # Cross-tx mixed LeanSpec.dependencies + USES_CONTEXT cycle on definitions is rejected.
+    lean_def_ref = artifact_ref(lean_def_tx.envelopes[0])
+    lean_def_b_tx = signed_transaction(
+        (
+            _lean_contribution(
+                title="Formal Def B",
+                role=LeanRole.CONTEXT,
+                path="Parity/DefsB.lean",
+                content="import Parity.Defs\ndef k2 : Nat := k\n",
+                dependencies=(lean_def_ref,),
+            ),
+        )
+    )
+    assert validate(encode_transaction(lean_def_b_tx), ledger).code is TransactionCode.ACCEPTED
+    ledger = append(ledger, lean_def_b_tx, transaction_index=4)
+    lean_def_b_ref = artifact_ref(lean_def_b_tx.envelopes[0])
+    assert ledger.acyclic_relation_targets(lean_def_b_ref, RelationKind.USES_CONTEXT) == frozenset(
+        {lean_def_ref}
+    )
+    mixed_cycle = signed_transaction(
+        (
+            ContributionRelation(
+                from_contribution=lean_def_ref,
+                to_contribution=lean_def_b_ref,
+                kind=RelationKind.USES_CONTEXT,
+                created_at=CREATED_AT,
+            ),
+        )
+    )
+    assert validate(encode_transaction(mixed_cycle), ledger).code is (
+        TransactionCode.INVALID_TRANSACTION
+    )
+
 
 def test_inspector_seed_snapshot_passes_transaction_validator() -> None:
     from discovery_net.inspector.seed import seed_ledger_snapshot

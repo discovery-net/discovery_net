@@ -56,10 +56,18 @@ class CometBFTABCIAdapter:
         self,
         request: _abci.RequestProcessProposal,
     ) -> _abci.ResponseProcessProposal:
-        """Accept a proposal for deterministic execution during FinalizeBlock."""
+        """Accept a proposal only when every transaction validates sequentially."""
         _require_message(request, _abci.RequestProcessProposal)
-        # TODO: Reject proposals that violate deterministic knowledge-graph policies.
-        return _abci.ResponseProcessProposal(status=_abci.ResponseProcessProposal.ACCEPT)
+        accepted = self._handler.process_proposal(
+            height=request.height,
+            transactions=request.txs,
+        )
+        status = (
+            _abci.ResponseProcessProposal.ACCEPT
+            if accepted
+            else _abci.ResponseProcessProposal.REJECT
+        )
+        return _abci.ResponseProcessProposal(status=status)
 
     def finalize_block(
         self,

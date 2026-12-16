@@ -157,32 +157,47 @@ def test_check_tx_maps_validation_code_without_changing_state() -> None:
     assert store.snapshot is None
 
 
-def test_prepare_proposal_preserves_the_prefix_that_fits() -> None:
+def test_prepare_proposal_preserves_the_valid_prefix_that_fits() -> None:
     application, store = adapter()
-    transactions = (b"one", b"12345", b"x")
+    first = transaction("First")
+    second = transaction("Second")
+    third = transaction("Third")
 
     response = application.prepare_proposal(
         abci.RequestPrepareProposal(
-            max_tx_bytes=8,
-            txs=transactions,
+            max_tx_bytes=len(first) + len(second),
+            txs=(b"not-an-envelope", first, first, second, third),
         )
     )
 
-    assert tuple(response.txs) == transactions[:2]
+    assert tuple(response.txs) == (first, second)
     assert store.snapshot is None
 
 
-def test_process_proposal_returns_an_explicit_deterministic_acceptance() -> None:
+def test_process_proposal_accepts_valid_and_rejects_invalid_proposals() -> None:
     application, store = adapter()
+    first = transaction("First")
+    second = transaction("Second")
 
-    response = application.process_proposal(
-        abci.RequestProcessProposal(
-            height=1,
-            txs=(b"not-an-envelope",),
-        )
+    empty_response = application.process_proposal(abci.RequestProcessProposal(height=1, txs=()))
+    valid_response = application.process_proposal(
+        abci.RequestProcessProposal(height=1, txs=(first, second))
+    )
+    malformed_response = application.process_proposal(
+        abci.RequestProcessProposal(height=1, txs=(b"not-an-envelope",))
+    )
+    duplicate_response = application.process_proposal(
+        abci.RequestProcessProposal(height=1, txs=(first, first))
+    )
+    wrong_height_response = application.process_proposal(
+        abci.RequestProcessProposal(height=2, txs=(first,))
     )
 
-    assert response.status == abci.ResponseProcessProposal.ACCEPT
+    assert empty_response.status == abci.ResponseProcessProposal.ACCEPT
+    assert valid_response.status == abci.ResponseProcessProposal.ACCEPT
+    assert malformed_response.status == abci.ResponseProcessProposal.REJECT
+    assert duplicate_response.status == abci.ResponseProcessProposal.REJECT
+    assert wrong_height_response.status == abci.ResponseProcessProposal.REJECT
     assert store.snapshot is None
 
 
@@ -217,7 +232,7 @@ def test_finalize_block_rejects_an_oversized_transaction_that_bypassed_check_tx(
     finalized = application.finalize_block(abci.RequestFinalizeBlock(height=1, txs=(oversized,)))
     application.commit(abci.RequestCommit())
 
-    assert proposal.status == abci.ResponseProcessProposal.ACCEPT
+    assert proposal.status == abci.ResponseProcessProposal.REJECT
     assert tuple(result.code for result in finalized.tx_results) == (
         TransactionCode.TRANSACTION_TOO_LARGE,
     )

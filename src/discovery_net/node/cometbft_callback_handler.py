@@ -128,19 +128,64 @@ class CometBFTCallbackHandler:
         transactions: Sequence[bytes],
         maximum_transaction_bytes: int,
     ) -> tuple[bytes, ...]:
-        """Return the longest transaction prefix within the proposal byte limit."""
+        """Select the longest valid transaction prefix within the proposal byte limit."""
         _require_nonnegative_int64(maximum_transaction_bytes, "maximum_transaction_bytes")
         transaction_bytes = _transaction_bytes(transactions)
-        selected: list[bytes] = []
-        selected_size = 0
 
-        for transaction in transaction_bytes:
-            selected_size += len(transaction)
-            if selected_size > maximum_transaction_bytes:
-                break
-            selected.append(transaction)
+        with self._lock:
+            ledger = self._committed_ledger
+            proposal_height = self._committed_height + 1
+            selected: list[bytes] = []
+            selected_size = 0
 
-        return tuple(selected)
+            for transaction in transaction_bytes:
+                result = self._validator.validate(transaction, ledger)
+                if result.code is not TransactionCode.ACCEPTED:
+                    continue
+                if selected_size + len(transaction) > maximum_transaction_bytes:
+                    break
+                entry = ArtifactLedgerEntry(
+                    transaction=decode_transaction(transaction),
+                    height=proposal_height,
+                    transaction_index=len(selected),
+                )
+                ledger, outcome = ledger.append_transaction(entry)
+                if outcome is not AppendOutcome.ACCEPTED:
+                    raise RuntimeError("validated transaction could not be appended")
+                selected.append(transaction)
+                selected_size += len(transaction)
+
+            return tuple(selected)
+
+    def process_proposal(
+        self,
+        *,
+        height: int,
+        transactions: Sequence[bytes],
+    ) -> bool:
+        """Return True iff the proposal height and every transaction validate sequentially."""
+        _require_block_height(height)
+        transaction_bytes = _transaction_bytes(transactions)
+
+        with self._lock:
+            if height != self._committed_height + 1:
+                return False
+
+            ledger = self._committed_ledger
+            for transaction_index, transaction in enumerate(transaction_bytes):
+                result = self._validator.validate(transaction, ledger)
+                if result.code is not TransactionCode.ACCEPTED:
+                    return False
+                entry = ArtifactLedgerEntry(
+                    transaction=decode_transaction(transaction),
+                    height=height,
+                    transaction_index=transaction_index,
+                )
+                ledger, outcome = ledger.append_transaction(entry)
+                if outcome is not AppendOutcome.ACCEPTED:
+                    return False
+
+            return True
 
     def finalize_block(
         self,
