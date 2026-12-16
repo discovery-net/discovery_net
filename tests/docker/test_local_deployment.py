@@ -63,6 +63,7 @@ def test_independent_docker_nodes_are_isolated_durable_and_convergent(tmp_path: 
         )
         nodes.append(validator)
         validator.start()
+        validator_id = validator.node_id()
 
         bridge = DockerNode(
             project=projects[1],
@@ -74,7 +75,7 @@ def test_independent_docker_nodes_are_isolated_durable_and_convergent(tmp_path: 
             p2p_alias=f"bridge-{suffix}",
             p2p_network=p2p_network,
             rpc_port=ports[1],
-            persistent_peers=f"{validator.node_id()}@{validator.p2p_alias}:26656",
+            persistent_peers=f"{validator_id}@{validator.p2p_alias}:26656",
         )
         nodes.append(bridge)
         bridge.start()
@@ -108,10 +109,17 @@ def test_independent_docker_nodes_are_isolated_durable_and_convergent(tmp_path: 
         wait_for_matching_entries((validator, peer), minimum_entries=2)
 
         peer.stop()
+        # The bridge was the only configured peer. A clean shutdown must persist
+        # the validator learned via PEX, even before the first periodic save.
+        book_path = peer.cometbft_data_directory / "cometbft" / "config" / "addrbook.json"
+        book = json.loads(book_path.read_bytes())
+        assert validator_id in {entry["addr"]["id"] for entry in book["addrs"]}
+
         peer.start()
         peer.wait_for_peers(frozenset({validator.project}))
         assert peer.node_id() == peer_id
-        wait_for_matching_entries((validator, peer), minimum_entries=2)
+        assert validator.rpc.broadcast_commit(signed_transaction(chain_id, "After restart")) > 0
+        wait_for_matching_entries((validator, peer), minimum_entries=3)
 
         invalid = DockerNode(
             project=f"discovery-net-invalid-{suffix}",
