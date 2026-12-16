@@ -22,6 +22,7 @@ All notable changes to Discovery Net are documented in this file.
 
 - **`discovery_net.knowledge_graph.grammar`:** Single source of truth for `NodePlane`, `NodeSort`, `ACYCLIC_RELATION_KINDS`, `AUTHOR_GATED_DEDUCTIVE_RELATIONS`, `sort_of`, `plane_of`, `relation_plane`, `is_acyclic_relation`, `validate_contribution_lean_coherence`, `validate_relation_endpoints`, and `validate_lean_reference_endpoints`.
 - **Incremental acyclic relation index on `LocalArtifactLedger`:** Exposes `acyclic_relation_targets(source, kind)` covering `subarea_of`, `uses_context`, and `definition` `LeanSpec.dependencies` for global cycle checks during transaction validation.
+- **ABCI `PrepareProposal` and `ProcessProposal` enforcement:** `CometBFTCallbackHandler` now validates transactions sequentially against a working ledger copy during `prepare_proposal` (filtering out invalid, duplicate, grammar-violating, and cycle-forming transactions within `max_tx_bytes`) and `process_proposal` (returning `REJECT` when a proposed block has a mismatched height or contains any transaction rejected by `TransactionValidator`).
 
 ## [0.2.0] - 2026-12-12
 

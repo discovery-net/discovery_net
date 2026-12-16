@@ -213,26 +213,115 @@ def test_initialize_chain_must_precede_block_execution() -> None:
         )
 
 
-def test_prepare_proposal_returns_the_longest_prefix_within_the_byte_limit() -> None:
+def test_prepare_proposal_returns_the_longest_valid_prefix_within_the_byte_limit() -> None:
     handler, store = callback_handler()
-    transactions = (b"one", b"12345", b"x")
+    first = transaction("First")
+    second = transaction("Second")
+    third = transaction("Third")
 
-    assert (
-        handler.prepare_proposal(
-            transactions=transactions,
-            maximum_transaction_bytes=8,
-        )
-        == transactions[:2]
-    )
-    assert (
-        handler.prepare_proposal(
-            transactions=transactions,
-            maximum_transaction_bytes=7,
-        )
-        == transactions[:1]
-    )
+    assert handler.prepare_proposal(
+        transactions=(b"not-json", first, first, second, third),
+        maximum_transaction_bytes=len(first) + len(second),
+    ) == (first, second)
+    assert handler.prepare_proposal(
+        transactions=(first, second, third),
+        maximum_transaction_bytes=len(first) + len(second) - 1,
+    ) == (first,)
     assert store.save_calls == 0
     assert store.snapshot is None
+
+
+def test_prepare_and_process_proposal_enforce_sequential_grammar_and_cycle_rules() -> None:
+    handler, store = callback_handler()
+    now = datetime(2026, 8, 25, 12, tzinfo=UTC)
+
+    def _encode_artifacts(*artifacts: Contribution | ContributionRelation) -> bytes:
+        envelopes = tuple(
+            sign_artifact(chain_id=CHAIN_ID, artifact=art, private_key=PRIVATE_KEY)
+            for art in artifacts
+        )
+        return encode_transaction(sign_transaction(envelopes=envelopes, private_key=PRIVATE_KEY))
+
+    def_a = Contribution(kind=ContributionKind.DEFINITION, title="Def A", body="", created_at=now)
+    def_b = Contribution(kind=ContributionKind.DEFINITION, title="Def B", body="", created_at=now)
+    area = Contribution(
+        kind=ContributionKind.MATHEMATICAL_AREA, title="NT", body="", created_at=now
+    )
+    discussion = Contribution(
+        kind=ContributionKind.DISCUSSION, title="Chat", body="", created_at=now
+    )
+
+    env_a = sign_artifact(chain_id=CHAIN_ID, artifact=def_a, private_key=PRIVATE_KEY)
+    env_b = sign_artifact(chain_id=CHAIN_ID, artifact=def_b, private_key=PRIVATE_KEY)
+    env_area = sign_artifact(chain_id=CHAIN_ID, artifact=area, private_key=PRIVATE_KEY)
+    env_disc = sign_artifact(chain_id=CHAIN_ID, artifact=discussion, private_key=PRIVATE_KEY)
+    ref_a, ref_b = artifact_ref(env_a), artifact_ref(env_b)
+    ref_area, ref_disc = artifact_ref(env_area), artifact_ref(env_disc)
+
+    tx_nodes = encode_transaction(
+        sign_transaction(envelopes=(env_a, env_b, env_area, env_disc), private_key=PRIVATE_KEY)
+    )
+    tx_valid_edge = _encode_artifacts(
+        ContributionRelation(
+            from_contribution=ref_a,
+            to_contribution=ref_b,
+            kind=RelationKind.USES_CONTEXT,
+            created_at=now,
+        )
+    )
+    tx_cycle_edge = _encode_artifacts(
+        ContributionRelation(
+            from_contribution=ref_b,
+            to_contribution=ref_a,
+            kind=RelationKind.USES_CONTEXT,
+            created_at=now,
+        )
+    )
+    tx_bad_grammar = _encode_artifacts(
+        ContributionRelation(
+            from_contribution=ref_disc,
+            to_contribution=ref_area,
+            kind=RelationKind.PROVES,
+            created_at=now,
+        )
+    )
+
+    # PrepareProposal keeps tx_nodes and dependent tx_valid_edge, dropping cycle & bad grammar.
+    prepared = handler.prepare_proposal(
+        transactions=(tx_nodes, tx_bad_grammar, tx_valid_edge, tx_cycle_edge),
+        maximum_transaction_bytes=1 << 20,
+    )
+    assert prepared == (tx_nodes, tx_valid_edge)
+
+    # ProcessProposal accepts the valid causal sequence and rejects any invalid/cyclic block.
+    assert handler.process_proposal(height=1, transactions=prepared) is True
+    assert handler.process_proposal(height=1, transactions=()) is True
+    assert handler.process_proposal(height=1, transactions=(tx_nodes, tx_bad_grammar)) is False
+    assert (
+        handler.process_proposal(height=1, transactions=(tx_nodes, tx_valid_edge, tx_cycle_edge))
+        is False
+    )
+    assert handler.process_proposal(height=2, transactions=prepared) is False
+    assert store.save_calls == 0
+    assert store.snapshot is None
+
+
+@pytest.mark.parametrize("height", [0, -1, 1 << 63])
+def test_process_proposal_rejects_height_outside_cometbft_range(height: int) -> None:
+    handler, _ = callback_handler()
+
+    with pytest.raises(ValueError, match="height"):
+        handler.process_proposal(height=height, transactions=())
+
+
+def test_process_proposal_requires_bytes_transactions() -> None:
+    handler, _ = callback_handler()
+
+    with pytest.raises(TypeError, match="transactions must contain bytes"):
+        handler.process_proposal(
+            height=1,
+            transactions=(b"valid", "invalid"),  # type: ignore[arg-type]
+        )
 
 
 @pytest.mark.parametrize("maximum_transaction_bytes", [-1, 1 << 63])
