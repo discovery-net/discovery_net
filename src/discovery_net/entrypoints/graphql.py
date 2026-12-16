@@ -331,13 +331,11 @@ def _contribution_node(indexed: IndexedArtifact | None) -> _ContributionNode | N
 
 def _contribution_nodes(
     indexed: tuple[IndexedArtifact, ...],
-    kind: ContributionKind | None = None,
 ) -> list[_ContributionNode]:
     return [
         _ContributionNode(_indexed=value)
         for value in indexed
         if isinstance(value.artifact, Contribution)
-        and (kind is None or value.artifact.kind is kind)
     ]
 
 

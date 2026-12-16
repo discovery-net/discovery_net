@@ -6,7 +6,6 @@ from discovery_net.verification.lean4 import (
     LeanVerifier,
     VerificationResult,
     VerificationStatus,
-    snapshot_contributions,
 )
 
 __all__ = [
@@ -15,5 +14,4 @@ __all__ = [
     "LeanVerifier",
     "VerificationResult",
     "VerificationStatus",
-    "snapshot_contributions",
 ]

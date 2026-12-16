@@ -40,8 +40,6 @@ from discovery_net.verification._checker_source import (
     load_checker_lean_source,
 )
 from discovery_net.verification._mathlib import MathlibInstallation, load_mathlib
-from discovery_net.wire import artifact_ref as envelope_artifact_ref
-from discovery_net.wire import decode_payload
 
 _resource: types.ModuleType | None
 try:
@@ -157,17 +155,6 @@ def _as_lookup(source: ContributionSource) -> ContributionLookup:
     return source
 
 
-def snapshot_contributions(snapshot: ArtifactLedgerSnapshot) -> dict[ArtifactRef, Contribution]:
-    """Decode all contributions from a ledger snapshot into a lookup map."""
-    result: dict[ArtifactRef, Contribution] = {}
-    for entry in snapshot.entries:
-        for envelope in entry.transaction.envelopes:
-            artifact = decode_payload(envelope.payload_type, envelope.payload)
-            if isinstance(artifact, Contribution):
-                result[envelope_artifact_ref(envelope)] = artifact
-    return result
-
-
 @dataclass(frozen=True, slots=True)
 class _OleanEntry:
     module: str
@@ -181,7 +168,6 @@ class _OleanEntry:
 
 @dataclass(frozen=True, slots=True)
 class _VerifiedNode:
-    ref: ArtifactRef
     role: LeanRole
     declaration: str | None
     self_oleans: tuple[_OleanEntry, ...]
@@ -238,7 +224,6 @@ class LeanVerifier:
         "__weakref__",
         "_allow_unsandboxed",
         "_checker_finalizer",
-        "_checker_tempdir",
         "_lean_binary",
         "_mathlib_root",
         "_timeout_seconds",
@@ -279,7 +264,6 @@ class LeanVerifier:
         self._total_timeout_seconds = float(total_timeout_seconds)
         self._allow_unsandboxed = allow_unsandboxed
         self._toolchain_info: _ToolchainInfo | None = None
-        self._checker_tempdir: tempfile.TemporaryDirectory[str] | None = None
         self._checker_finalizer: (
             weakref.finalize[[tempfile.TemporaryDirectory[str]], LeanVerifier] | None
         ) = None
@@ -288,7 +272,6 @@ class LeanVerifier:
         """Release any temporary files created for the compiled kernel checker."""
         finalizer = self._checker_finalizer
         self._checker_finalizer = None
-        self._checker_tempdir = None
         self._toolchain_info = None
         if finalizer is not None:
             finalizer()
@@ -976,7 +959,6 @@ class LeanVerifier:
                 },
             )
             node = _VerifiedNode(
-                ref=reference,
                 role=spec.role,
                 declaration=None,
                 self_oleans=self_oleans,
@@ -1012,7 +994,6 @@ class LeanVerifier:
                 },
             )
             node = _VerifiedNode(
-                ref=reference,
                 role=spec.role,
                 declaration=spec.declaration,
                 self_oleans=self_oleans,
@@ -1057,7 +1038,6 @@ class LeanVerifier:
                 payload=request,
             )
             node = _VerifiedNode(
-                ref=reference,
                 role=spec.role,
                 declaration=spec.declaration,
                 self_oleans=self_oleans,
@@ -1408,7 +1388,6 @@ class LeanVerifier:
             raise
 
         _set_tree_readonly(checker_dir, preserve_executable=True)
-        self._checker_tempdir = tempdir
         self._checker_finalizer = weakref.finalize(self, _cleanup_tempdir_obj, tempdir)
         self._toolchain_info = _ToolchainInfo(
             version=version,

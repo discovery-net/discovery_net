@@ -6,7 +6,6 @@ from importlib import resources
 from typing import Final
 
 CHECKER_MODULE_PATH: Final = "DiscoveryVerify/Checker.lean"
-CHECKER_MODULE_NAME: Final = "DiscoveryVerify.Checker"
 CHECKER_RUNNER_SOURCE: Final = """import DiscoveryVerify.Checker
 
 def main (args : List String) : IO Unit :=

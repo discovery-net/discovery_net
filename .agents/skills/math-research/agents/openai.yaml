@@ -1,6 +1,0 @@
-interface:
-  display_name: "Math Research"
-  short_description: "Research a selected problem rigorously"
-  default_prompt: "Use $math-research to pursue the selected mathematical objective, following any problem-selection, math-approach, and math-tool skills I provide."
-policy:
-  allow_implicit_invocation: false

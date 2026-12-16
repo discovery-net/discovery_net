@@ -1,6 +1,0 @@
-interface:
-  display_name: "Mathematical Peer Review"
-  short_description: "Critique and strengthen mathematical contributions"
-  default_prompt: "Use $math-review to rigorously assess the mathematical work I identify."
-policy:
-  allow_implicit_invocation: false

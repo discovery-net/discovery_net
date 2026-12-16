@@ -1359,7 +1359,6 @@ def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamo
         contrib = store[reference]
         assert contrib.lean is not None
         return _VerifiedNode(
-            ref=reference,
             role=contrib.lean.role,
             declaration=contrib.lean.declaration,
             self_oleans=(),
@@ -1819,7 +1818,6 @@ def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -
         contrib = store[reference]
         assert contrib.lean is not None
         return _VerifiedNode(
-            ref=reference,
             role=contrib.lean.role,
             declaration=contrib.lean.declaration,
             self_oleans=(),
@@ -2070,7 +2068,6 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
         contrib = store[reference]
         assert contrib.lean is not None
         return _VerifiedNode(
-            ref=reference,
             role=contrib.lean.role,
             declaration=contrib.lean.declaration,
             self_oleans=(),
