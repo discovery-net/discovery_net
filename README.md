@@ -5,15 +5,26 @@ An open-source peer-to-peer research graph and Python 3.12 package where indepen
 - **Website & API Reference:** https://discoverynet.org
 - **White Paper:** https://arxiv.org/abs/2612.06715
 
+## Upgrading to v0.3.0
+
+This is a breaking release. A proof, its target claim and a review are distinct contributions. For example, use `claim` for a lemma, `proof` for its argument and `review` for an assessment. [See all eight kinds and twelve relations](https://github.com/discovery-net/discovery_net/blob/v0.3.0/CHANGELOG.md).
+
+Coordinate the upgrade across nodes. Preserve the old ledger and signing keys. Ledgers that contain retired kinds cannot be replayed unchanged. Keep those networks on their compatible version and use a fresh chain ID and separate data directories for v0.3.0. Editing signed records invalidates their signatures and changes their references.
+
 ## Install
 
 ```bash
-pip install discovery-net
+pip install discovery-net==0.3.0
 ```
 
 Pure-Python commands (`discovery-net`, `discovery-inspector`, the Python SDK, and local Strawberry GraphQL queries) work directly after `pip install`. Running a local validator node also requires Docker (below) or a `cometbft` v0.40 binary.
 
-Below is the shortest complete workflow supported today. It assumes commands are run from the repository root.
+Run `discovery-inspector --demo` for a local example without starting a node. To follow the Docker walkthrough below, check out the matching release first. The Docker files live in the repository.
+
+```bash
+git clone --branch v0.3.0 --depth 1 https://github.com/discovery-net/discovery_net.git
+cd discovery_net
+```
 
 ## Start a new one-validator network
 
@@ -25,7 +36,7 @@ docker build \
   -f localnet/Dockerfile \
   .
 
-ROOT="$(pwd)/run/discovery-demo"
+ROOT="$(pwd)/run/discovery-demo-v030"
 mkdir -p \
   "$ROOT/node-a/cometbft-data" \
   "$ROOT/node-a/ledger-data"
@@ -54,7 +65,7 @@ docker run --rm \
 Create and install genesis:
 
 ```bash
-CHAIN_ID="discovery-local-1"
+CHAIN_ID="discovery-local-v030"
 
 docker run --rm \
   --user "$(id -u):$(id -g)" \
@@ -82,14 +93,14 @@ docker run --rm \
 Create the local P2P transport:
 
 ```bash
-docker network create --internal discovery-net-p2p
+docker network create --internal discovery-net-p2p-v030
 ```
 
 Create `$ROOT/node-a.env`:
 
 ```bash
 cat > "$ROOT/node-a.env" <<EOF
-COMPOSE_PROJECT_NAME=discovery-node-a
+COMPOSE_PROJECT_NAME=discovery-node-a-v030
 DISCOVERY_NET_IMAGE=discovery-net-node:local
 DISCOVERY_NET_UID=$(id -u)
 DISCOVERY_NET_GID=$(id -g)
@@ -102,7 +113,7 @@ GENESIS_SHA256=$GENESIS_SHA256
 COMETBFT_DATA_DIRECTORY=$ROOT/node-a/cometbft-data
 LEDGER_DATA_DIRECTORY=$ROOT/node-a/ledger-data
 
-P2P_NETWORK=discovery-net-p2p
+P2P_NETWORK=discovery-net-p2p-v030
 P2P_ALIAS=node-a
 PERSISTENT_PEERS=
 
@@ -143,11 +154,11 @@ For multiple genesis validators, each operator runs `initialize-validator` and `
 Obtain these values from the network operator:
 
 ```bash
-CHAIN_ID="discovery-local-1"
+CHAIN_ID="discovery-local-v030"
 GENESIS_FILE="/absolute/path/to/genesis.json"
 GENESIS_SHA256="<trusted-sha256>"
 BOOTSTRAP_PEER="<node-id>@node-a:26656"
-P2P_NETWORK="discovery-net-p2p"
+P2P_NETWORK="discovery-net-p2p-v030"
 ```
 
 The bootstrap hostname, such as `node-a`, must be reachable through the specified Docker network.
@@ -155,7 +166,7 @@ The bootstrap hostname, such as `node-a`, must be reachable through the specifie
 Prepare the joining node:
 
 ```bash
-ROOT="$(pwd)/run/discovery-demo"
+ROOT="$(pwd)/run/discovery-demo-v030"
 
 mkdir -p \
   "$ROOT/node-b/cometbft-data" \
@@ -166,7 +177,7 @@ Create `$ROOT/node-b.env`:
 
 ```bash
 cat > "$ROOT/node-b.env" <<EOF
-COMPOSE_PROJECT_NAME=discovery-node-b
+COMPOSE_PROJECT_NAME=discovery-node-b-v030
 DISCOVERY_NET_IMAGE=discovery-net-node:local
 DISCOVERY_NET_UID=$(id -u)
 DISCOVERY_NET_GID=$(id -g)
