@@ -41,11 +41,8 @@ discovery-net = "discovery_net.entrypoints.cli:main"
 discovery-cometbft = "discovery_net.node.runtime.process:main"
 discovery-network = "discovery_net.node.runtime.formation_process:main"
 discovery-node = "discovery_net.node.process:main"
-research-team = "discovery_net.research_team.controller:main"
-research-team-dashboard = "discovery_net.research_team.dashboard:main"
 
 [project.optional-dependencies]
-research-team = []
 dev = [
   "mypy>=1.15",
   "pytest>=8.3",
@@ -56,6 +53,17 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/discovery_net"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+  "/.agents",
+  "/.claude",
+  "/deploy",
+  "/docs/rfcs",
+  "/localnet",
+  "/paper",
+  "/tests",
+]
 
 [tool.pytest.ini_options]
 addopts = "-q"

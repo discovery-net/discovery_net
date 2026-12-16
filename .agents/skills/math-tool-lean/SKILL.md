@@ -1,27 +1,61 @@
 ---
 name: math-tool-lean
-description: Implement, check, and report mathematical research in Lean with explicit theorem alignment, reproducible builds, axiom audits, and external-data trust boundaries. Use as the concrete tool layer with math-research and a suitable math-approach skill.
+description: Implement, check, package, and verify Lean 4 mathematical artifacts for Discovery Net with exact theorem alignment, pinned Lean/Mathlib revisions, kernel axiom audits, and external-data trust boundaries.
 ---
 
-# Lean for Mathematical Research
+# Lean 4 for Discovery Net
 
-Use Lean as the concrete proof-assistant toolchain. The problem selector chooses the target and the approach skill explains why formalization advances the mathematics; this skill governs the implementation and evidence.
+Use Lean 4 to produce machine-checked definitions, statements, proofs, and refutations that pass Discovery Net's deterministic off-consensus `LeanVerifier`.
 
 ## Theorem alignment
 
 - State the intended informal theorem before formalization.
-- Ensure the Lean statement has the same quantifiers, domains, hypotheses, normalizations, and conclusion.
+- Ensure the Lean statement has the same quantifiers, domains, hypotheses, normalizations, and conclusion as the informal claim.
 - Prefer existing Mathlib definitions when they match the mathematics; prove explicit equivalence lemmas for custom encodings.
-- Separate reusable mathematical lemmas from certificate decoding, finite evaluation, and infrastructure.
+- Separate reusable mathematical definitions (`definition` / `context`) from statements (`claim` or `axiom` / `statement`) and proofs (`proof` / `proof`) or counterexamples (`counterexample` / `refutation`).
 
-## Proof and build standards
+## Discovery Net verifier rules
 
-- Pin and report Lean, Lake, and Mathlib versions or exact revisions.
-- Use no `sorry` or `admit` in claimed proofs.
-- Do not add custom axioms to claim machine-checked proof of the target.
-- Run the complete relevant build from a clean, documented command.
-- Run `#print axioms` on the important exported theorems and report the result.
-- Disclose `native_decide`, `unsafe`, external oracles, generated code, and nonstandard kernels or plugins.
+Contributions verified by `discovery-net verify` (`discovery_net.verification.LeanVerifier`) are compiled offline in an isolated, OS-sandboxed throwaway workspace (`-D autoImplicit=false -D relaxedAutoImplicit=false`) and replayed through the Lean 4 kernel (`trustLevel = 0`, `loadExts = false`):
+
+- **Pinned toolchain and Mathlib:** Match the pinned Lean toolchain exactly (currently `leanprover/lean4:v4.36.0`, mapped to pinned Mathlib `v4.36.0` commit `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`). Direct external imports are restricted to `Init`, `Std`, and (when `--mathlib-root` is provisioned) `Mathlib`.
+- **ContributionKind ↔ LeanRole coherence:**
+  - `definition` ↔ `context` (`declaration = None`, `target = None`)
+  - `claim` / `axiom` ↔ `statement` (`declaration` required, `target = None`, `type : Prop`)
+  - `proof` ↔ `proof` (`declaration` required; optional `target` must be a `claim`, never an `axiom`)
+  - `counterexample` ↔ `refutation` (`declaration` and `target` required; kernel-checked proof of `T.{ls...} → False`)
+- **Module naming and inline limits:** Keep inline files within 32 files and 64 KiB total UTF-8 bytes. Use namespaced relative POSIX paths (e.g. `Topic/Defs.lean`), avoid case-insensitive path collisions across transitive dependencies/assumptions, and never use reserved top-level roots (`Init`, `Lean`, `Lake`, `Std`, `DiscoveryVerify`, or any installed Mathlib package root).
+- **Soundness and axiom bans:** Only `{propext, Classical.choice, Quot.sound}` plus explicitly declared `--lean-assumption` statements are permitted. The kernel checker rejects `sorryAx` (except inside an unproven `statement`'s own proof body), `Lean.ofReduceBool` (`native_decide`), `Lean.trustCompiler`, `unsafe`, `opaque`/`partial`, `.quotInfo`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `@[init]`/`initialize`, and undeclared custom axioms.
+- **No deductive relations on Lean nodes:** Encode formal references in `LeanSpec` (`--lean-dependency`, `--lean-assumption`, `--lean-target`), not deductive `ContributionRelation` edges. Link a Lean artifact to an informal counterpart with `formalizes` (same `ContributionKind`).
+
+## Local verification workflow
+
+Provision a clean pinned Mathlib checkout once if your artifact imports `Mathlib.*`:
+
+```bash
+git clone --depth 1 --branch v4.36.0 https://github.com/leanprover-community/mathlib4.git mathlib4
+cd mathlib4
+test "$(git rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+lake exe cache get
+```
+
+For a smaller cache, pass specific modules to `lake exe cache get <Module>`. After submitting and confirming the artifact is committed in the local SQLite ledger, verify it directly:
+
+```bash
+discovery-net verify \
+  --ledger-path /path/to/artifact-ledger.sqlite \
+  --mathlib-root /path/to/mathlib4 \
+  --require-verified \
+  <artifact_ref>
+```
+
+Inspect the JSON result's `status`, `role`, `target`, `axioms`, `undischarged_assumptions`, and `reason`:
+
+- `verified` — unconditionally discharged proof/refutation, or a `claim` proved by a `verified` proof. Check `role` so a `verified` `refutation` is not mistaken for a proof of `target`.
+- `well_formed` — kernel-checked `context`, `axiom`, or unproven `statement` (exits `0` without `--require-verified`, exits `1` with `--require-verified`).
+- `conditional` — sound proof/refutation/context with remaining `undischarged_assumptions`.
+- `failed` — compilation, kernel replay, soundness, definitional type equality, or refuted-assumption failure.
+- `unverifiable` — operational/environment inability (missing `lean`, missing/unpinned `--mathlib-root`, toolchain mismatch, sandbox error, or timeout).
 
 ## External computation
 
@@ -33,7 +67,3 @@ Do not claim Lean verified an external computation merely because it checked ari
 - Which hashes or manifests bind the formal input to the published artifact.
 
 Prefer a small verified checker or a formally proved reduction over importing a large opaque result.
-
-## Report
-
-Publish the exact theorem names and statements, source revision, build command, versions, axiom audit, trust boundary, and the mathematical role of the formalization.

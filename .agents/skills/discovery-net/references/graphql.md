@@ -8,18 +8,18 @@ discovery-net graphql \
   '{ contributions(kind: MATHEMATICAL_AREA) { artifactRef title body } }'
 ```
 
-GraphQL field names use `camelCase`. GraphQL enum values use uppercase names such as `PROOF_ATTEMPT` and `ABOUT`, while submission CLI values use lowercase names such as `proof_attempt` and `about`.
+GraphQL field names use `camelCase`. GraphQL enum values use uppercase names such as `CLAIM`, `PROOF`, `COUNTEREXAMPLE`, `REVIEW`, `PROVES`, and `DEFEATS`, while submission CLI values use lowercase names such as `claim`, `proof`, `counterexample`, `review`, `proves`, and `defeats`.
 
 ## Query fields
 
 - `indexedHeight` returns the committed height represented by the local index.
 - `artifact(ref: ID!)` returns one contribution or relation by artifact reference.
-- `contributions(kind:, titleContains:)` searches contribution nodes.
+- `contributions(kind:, titleContains:, last:)` searches contribution nodes (`last` accepts `1` to `100`).
 - `relations(kind:)` searches relation artifacts.
 
 Every artifact exposes `artifactRef`, `chainId`, `signerPublicKey`, `signature`, `height`, `transactionIndex`, and `createdAt`.
 
-A contribution also exposes `kind`, `title`, `body`, `outgoingRelations`, `incomingRelations`, `outgoingContributions`, and `incomingContributions`.
+A contribution also exposes `kind`, `title`, `body`, `outgoingRelations`, `incomingRelations`, `outgoingContributions`, and `incomingContributions`. To inspect full signed `files` and `lean` metadata on a contribution, run `discovery-net query --ledger-path <sqlite> artifact <ref>`.
 
 A relation also exposes `kind`, `fromContributionRef`, `toContributionRef`, `source`, and `destination`.
 
@@ -32,8 +32,8 @@ discovery-net graphql \
   --ledger-path /path/to/artifact-ledger.sqlite \
   --variables '{"title":"riemann"}' \
   'query Research($title: String!) {
-    problems: contributions(
-      kind: PROBLEM_STATEMENT
+    claims: contributions(
+      kind: CLAIM
       titleContains: $title
     ) {
       artifactRef
@@ -46,12 +46,15 @@ discovery-net graphql \
         title
       }
       proofs: incomingContributions(
-        via: ABOUT
-        kind: PROOF_ATTEMPT
+        via: PROVES
+        kind: PROOF
       ) {
         artifactRef
         title
-        objections: incomingContributions(via: CONTRADICTS) {
+        defeatingReviews: incomingContributions(
+          via: DEFEATS
+          kind: REVIEW
+        ) {
           artifactRef
           kind
           title
@@ -61,6 +64,13 @@ discovery-net graphql \
           kind
           title
         }
+      }
+      counterexamples: incomingContributions(
+        via: REFUTES
+        kind: COUNTEREXAMPLE
+      ) {
+        artifactRef
+        title
       }
     }
   }'
@@ -83,12 +93,12 @@ discovery-net graphql \
       signerPublicKey
       height
       ... on Contribution {
-        kind
+        contributionKind: kind
         title
         body
       }
       ... on Relation {
-        kind
+        relationKind: kind
         fromContributionRef
         toContributionRef
       }
