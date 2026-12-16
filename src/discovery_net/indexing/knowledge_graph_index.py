@@ -56,6 +56,13 @@ class IndexedArtifact:
         """Return the artifact reference derived from the signed envelope."""
         return self._artifact_ref
 
+    @property
+    def contribution_detail(self) -> Contribution:
+        """Expose the decoded signed payload without inferring links from graph relations."""
+        if not isinstance(self.artifact, Contribution):
+            raise TypeError("indexed artifact must be a Contribution")
+        return self.artifact
+
 
 @dataclass(frozen=True, slots=True)
 class _ContributionKindNode:

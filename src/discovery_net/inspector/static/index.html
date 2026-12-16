@@ -1,167 +1,178 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>Discovery Net Inspector</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2016%2016%22%20width%3D%2216%22%20height%3D%2216%22%20role%3D%22img%22%20aria-label%3D%22Discovery%20Net%22%3E%3Ctitle%3EDiscovery%20Net%3C%2Ftitle%3E%3Crect%20x%3D%220%22%20y%3D%220%22%20width%3D%2216%22%20height%3D%2216%22%20fill%3D%22%232852E9%22%20rx%3D%223.5%22%2F%3E%3Cpath%20fill%3D%22%23FFFFFF%22%20fill-rule%3D%22evenodd%22%20d%3D%22M5.9%202.23C6.6%202.07%207.35%202%208.2%202C11.45%202%2013.5%204%2013.5%207C13.5%2010.8%2010.6%2014%206.8%2014C4.24%2014%202.5%2012.56%202.5%2010.45C2.5%208.11%204.54%206.35%207.14%206.35C7.79%206.35%208.36%206.44%208.92%206.63L8.33%208.41C7.95%208.28%207.62%208.23%207.26%208.23C6.12%208.23%205.15%209.2%205.15%2010.44C5.15%2011.5%205.9%2012.15%206.95%2012.15C9%2012.15%2010.8%209.66%2010.8%207C10.8%205.04%209.58%203.85%207.78%203.85C7.37%203.85%206.94%203.9%206.6%204A2.6%202.6%200%200%200%205.9%202.23Z%22%2F%3E%3Ccircle%20fill%3D%22%23FFFFFF%22%20cx%3D%224%22%20cy%3D%224%22%20r%3D%221.5%22%2F%3E%3C%2Fsvg%3E">
     <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-    <link rel="stylesheet" href="/inspector.css">
+    <!-- Preload the Cytoscape container rule locally under the strict stylesheet policy. -->
+    <link id="__________cytoscape_stylesheet" rel="stylesheet" href="/inspector.css">
   </head>
   <body>
-    <div class="app-shell">
-      <header class="app-header">
-        <a class="brand" href="#feed" data-view-link="feed">
-          <span class="brand-mark" aria-hidden="true">∿</span>
-          <span>
-            <strong>Discovery Net</strong>
-            <small>Knowledge inspector</small>
-          </span>
+    <a class="skip" href="#content">Skip to content</a>
+    <header class="app-header">
+      <div class="bar wrap">
+        <a class="brand" href="#overview" aria-label="Discovery Net overview">
+          <svg class="mark" aria-hidden="true" viewBox="0 0 1047 152" width="180">
+            <g class="brand-symbol" transform="translate(2 1) scale(1.5)">
+              <path fill-rule="evenodd" d="M24 3.36C30.75 1.1 38.25 0 46 0C72.75 0 90 16.5 90 41.25C90 73 66 100 34.5 100C13.5 100 0 87.75 0 70.75C0 52 17.5 36.25 40.75 36.25C46.25 36.25 51.25 37 56 38.75L51.5 51.75C48.5 50.75 45.5 50.25 42.5 50.25C30.75 50.25 21 59.5 21 71.5C21 80.5 27 86.5 36 86.5C53.25 86.5 68.25 63.5 68.25 42C68.25 24.75 58.25 14 42.25 14C37.5 14 33.75 14.75 29.98 16.14A18.5 18.5 0 0 0 24 3.36Z"/>
+              <circle cx="11.5" cy="17" r="11.5"/>
+            </g>
+            <g transform="translate(171 18) scale(1)">
+              <g fill="currentColor" fill-rule="evenodd">
+                <path transform="translate(0 0)" d="M0 0H33C64.5 0 85 19.9 85 50C85 80.1 64.5 100 33 100H0ZM17 15V85H32C54.1 85 67.5 71.8 67.5 50C67.5 28.2 54.1 15 32 15Z"/>
+                <path transform="translate(93 0)" d="M2 27H18V100H2ZM0 5.5A10 10 0 1 1 20 5.5A10 10 0 1 1 0 5.5Z"/>
+                <path transform="translate(121 0)" d="M0 80.5L14.5 76.5C16.8 84.4 22.6 88.5 32 88.5C40.1 88.5 44.5 85.5 44.5 80C44.5 75 41.6 72.8 33.4 71L22.8 68.6C9.2 65.5 3 58.8 3 48C3 34.7 13.9 25.5 30.3 25.5C45.6 25.5 56 32.5 59.3 45.2L44.8 49.1C42.7 42 37.2 38.4 29.8 38.4C22.6 38.4 18.4 41.5 18.4 46.5C18.4 50.5 21.4 53.4 28.6 55L39.3 57.4C53.9 60.7 60.4 67.1 60.4 78.2C60.4 92.5 49 101.5 31.4 101.5C14.6 101.5 3.9 94.3 0 80.5Z"/>
+                <path transform="translate(188 0)" d="M70.9 49.2L55.8 54.4C52.8 44.8 45.3 39.9 36.8 39.9C24.6 39.9 16.5 49.7 16.5 63.5C16.5 77.3 24.6 87.1 36.8 87.1C45.7 87.1 52.8 82.2 56.2 72.5L71.2 77.6C66.5 92.5 53.5 101.5 36.6 101.5C15.1 101.5 0 85.5 0 63.5C0 41.5 15.1 25.5 36.6 25.5C53.2 25.5 66.5 34.8 70.9 49.2Z"/>
+                <path transform="translate(265 0)" d="M37.5 25.5C59.3 25.5 75 41.6 75 63.5C75 85.4 59.3 101.5 37.5 101.5C15.7 101.5 0 85.4 0 63.5C0 41.6 15.7 25.5 37.5 25.5ZM37.5 40C25 40 16.5 49.8 16.5 63.5C16.5 77.2 25 87 37.5 87C50 87 58.5 77.2 58.5 63.5C58.5 49.8 50 40 37.5 40Z"/>
+                <path transform="translate(338 0)" d="M0 27H18L37 81L56 27H73L45.5 100H27.5Z"/>
+                <path transform="translate(409 0)" d="M16.5 68.5C18 81.2 25.5 87.8 37 87.8C45.9 87.8 52 83.4 55 76.5L69.1 81.4C63.9 94.4 52 101.5 36.5 101.5C14.7 101.5 0 86 0 63.5C0 41.4 15.7 25.5 36.4 25.5C57.6 25.5 71 40.7 71 62.2C71 64.4 70.9 66.6 70.7 68.5ZM16.9 56.5H54.7C53.7 45.8 46.8 39.1 36.2 39.1C26.8 39.1 19.2 45.2 16.9 56.5Z"/>
+                <path transform="translate(490 0)" d="M0 27H15.5V41C19.6 31.5 28.3 25.8 39 25.8H42V42.2C40.6 42 39 41.9 37.4 41.9C23.7 41.9 16.2 50.5 16.2 65V100H0Z"/>
+                <path transform="translate(539 0)" d="M0 27H18.2L38.5 80L57.4 27H75L43.7 109.1C38.2 123.5 30.1 130.1 16.8 130.1C12.1 130.1 8.7 129.4 5 128L9.9 114.4C11.9 115.2 13.9 115.6 16.4 115.6C22.7 115.6 25.8 112.3 28.7 104.9L30.5 100Z"/>
+                <path transform="translate(658 0)" d="M0 0H16.5L67 71V0H83.5V100H67L16.5 29V100H0Z"/>
+                <path transform="translate(752 0)" d="M16.5 68.5C18 81.2 25.5 87.8 37 87.8C45.9 87.8 52 83.4 55 76.5L69.1 81.4C63.9 94.4 52 101.5 36.5 101.5C14.7 101.5 0 86 0 63.5C0 41.4 15.7 25.5 36.4 25.5C57.6 25.5 71 40.7 71 62.2C71 64.4 70.9 66.6 70.7 68.5ZM16.9 56.5H54.7C53.7 45.8 46.8 39.1 36.2 39.1C26.8 39.1 19.2 45.2 16.9 56.5Z"/>
+                <path transform="translate(826 0)" d="M12 41H0V27H12V8L28.2 2.5V27H47.5V41H28.2V76C28.2 83.2 31.5 86.5 38.5 86.5C41.6 86.5 44.5 85.9 47 84.8L47 99.2C43.4 100.7 38.6 101.3 34.4 101.3C19.5 101.3 12 92.9 12 78Z"/>
+              </g>
+            </g>
+          </svg>
         </a>
-
-        <nav class="view-navigation" aria-label="Inspector views">
-          <button type="button" data-view="feed" aria-pressed="true">Feed</button>
-          <button type="button" data-view="explore" aria-pressed="false">Explore</button>
-          <button type="button" data-view="graph" aria-pressed="false">Graph</button>
-          <button type="button" data-view="network" aria-pressed="false">Network</button>
+        <nav class="tabs" aria-label="Inspector">
+          <a data-view="overview" href="#overview">Overview</a>
+          <a data-view="feed" href="#feed">Feed</a>
+          <a data-view="explore" href="#explore">Explore</a>
+          <a data-view="network" href="#network">Network</a>
         </nav>
-
-        <div class="live-controls">
-          <span class="live-state" id="liveState" aria-live="polite">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span id="liveLabel">Connecting</span>
-          </span>
-          <button type="button" id="liveToggle" aria-pressed="false">Pause</button>
-          <button type="button" id="refreshButton">Update now</button>
+        <div class="tools">
+          <button id="find" aria-label="Search contributions" data-icon="search"><span>Search</span><kbd>⌘ K</kbd></button>
+          <a data-view="saved" href="#saved" aria-label="Saved contributions" title="Saved" data-icon="save"></a>
+          <button id="theme" aria-label="Switch theme" title="Switch theme" data-icon="moon"></button>
         </div>
-      </header>
+      </div>
+    </header>
 
-      <main>
-        <div class="error-message" id="errorMessage" role="alert" hidden></div>
-
-        <section class="node-summary" aria-label="Local node status">
-          <div>
-            <span>Chain</span>
-            <strong id="chainValue">—</strong>
-            <small id="syncValue">Waiting for observation</small>
+    <main class="wrap" id="content" tabindex="-1">
+      <div class="title-line">
+        <h1 id="pageTitle">Network overview</h1>
+        <div class="tools source">
+          <button id="source" aria-label="Node details" aria-expanded="false" aria-controls="sourceDetails">
+            <span id="liveState" role="status"><i></i><span id="liveLabel">Connecting</span></span>
+            <span id="chainValue"></span><span data-icon="down"></span>
+          </button>
+          <button id="liveToggle" aria-pressed="false" title="Pause updates" aria-label="Pause updates" data-icon="pause"></button>
+          <button id="refreshButton" title="Refresh" aria-label="Refresh" data-icon="refresh"></button>
+          <div id="sourceDetails" class="panel" hidden>
+            <strong id="sourceChain"></strong>
+            <span id="syncValue"></span>
+            <span id="consensusValue"></span>
+            <span id="mempoolValue"></span>
+            <span id="observedAt"></span>
+            <a href="#network">View node and peers</a>
+            <button id="mobileRefresh">Refresh now</button>
           </div>
-          <div>
-            <span>Height</span>
-            <strong id="heightValue" class="tabular">—</strong>
-            <small id="consensusValue">Consensus unavailable</small>
-          </div>
-          <div>
-            <span>Peers</span>
-            <strong id="peerValue" class="tabular">—</strong>
-            <small>Direct connections</small>
-          </div>
-          <div>
-            <span>Knowledge</span>
-            <strong id="graphValue" class="tabular">—</strong>
-            <small id="mempoolValue">Mempool unavailable</small>
-          </div>
-        </section>
-
-        <section class="view" id="feedView" data-view-panel="feed">
-          <div class="view-heading">
-            <div>
-              <p class="eyebrow">Committed activity</p>
-              <h1>Network feed</h1>
-              <p>Atomic transactions, ordered by their consensus position.</p>
-            </div>
-            <span class="provenance">Consensus-derived · read only</span>
-          </div>
-          <div class="feed-layout">
-            <div>
-              <div class="feed-list" id="feedList"></div>
-              <button class="load-older" type="button" id="loadOlder" hidden>
-                Load older activity
-              </button>
-            </div>
-            <aside class="detail-panel sticky-detail" id="feedDetail">
-              <div class="empty-state">Select a contribution to read it and its discussion.</div>
-            </aside>
-          </div>
-        </section>
-
-        <section class="view" id="exploreView" data-view-panel="explore" hidden>
-          <div class="view-heading">
-            <div>
-              <p class="eyebrow">Knowledge catalog</p>
-              <h1>Explore mathematics</h1>
-              <p>Browse areas, problems, mathematical work, and discussion.</p>
-            </div>
-            <span class="provenance">Locally indexed consensus</span>
-          </div>
-          <div class="explore-layout">
-            <section class="catalog-panel">
-              <nav class="breadcrumbs" id="exploreBreadcrumbs" aria-label="Knowledge path"></nav>
-              <div class="catalog-content" id="exploreCatalog"></div>
-            </section>
-            <aside class="detail-panel" id="exploreDetail">
-              <div class="empty-state">Choose an area or contribution to begin.</div>
-            </aside>
-          </div>
-        </section>
-
-        <section class="view" id="graphView" data-view-panel="graph" hidden>
-          <div class="view-heading graph-heading">
-            <div>
-              <p class="eyebrow">Structure</p>
-              <h1>Knowledge graph</h1>
-              <p>One deterministic presentation tree with every committed relation retained.</p>
-            </div>
-            <div class="graph-controls">
-              <label for="kindFilter">Show</label>
-              <select id="kindFilter">
-                <option value="all">All contribution kinds</option>
-              </select>
-              <button type="button" id="fitGraph">Fit graph</button>
+        </div>
+      </div>
+      <div class="error-message" id="errorMessage" role="alert" hidden></div>
+      <section class="metrics" id="metrics" aria-label="Network totals">
+        <div class="counts">
+          <a href="#explore"><span data-icon="layers"></span><strong id="areaCount">—</strong> areas</a>
+          <a href="#feed"><span data-icon="file"></span><strong id="researchCount">—</strong> contributions</a>
+          <a href="#graph"><span data-icon="edges"></span><strong id="relationCount">—</strong> relations</a>
+        </div>
+        <a href="#network"><span data-icon="box"></span> Block <strong id="heightValue">—</strong></a>
+        <a href="#network"><span data-icon="network"></span><strong id="peerValue">—</strong> <span id="peerLabel">peers</span></a>
+      </section>
+      <section id="workspace" data-view-panel="overview graph">
+        <div id="mapPanel" class="map-panel">
+          <div class="map-head">
+            <h2>Knowledge graph</h2>
+            <div class="map-options">
+              <div class="switch" aria-label="Map scope" role="group">
+                <button id="areas" data-icon="edges" title="All areas and contributions" aria-pressed="true">Atlas</button>
+                <button id="research" data-icon="file" aria-pressed="false">Research</button>
+              </div>
+              <label class="filter"><span data-icon="filter"></span><select id="kindFilter" aria-label="Filter contribution type">
+                <option value="all">All types</option>
+              </select><span data-icon="down"></span></label>
             </div>
           </div>
-          <div class="graph-layout">
-            <div class="knowledge-stage" id="knowledgeGraph" aria-label="Committed knowledge graph"></div>
-            <aside class="detail-panel graph-detail" id="graphDetail">
-              <div class="empty-state">Select a node to inspect its content and relations.</div>
-            </aside>
+          <div class="map-wrap">
+            <canvas id="map" tabindex="0" aria-label="Research map. Arrow keys select nodes, Enter opens details, plus and minus zoom."></canvas>
+            <div id="mapEmpty" hidden></div>
+            <div id="mapTip" role="status" hidden></div>
           </div>
-          <div class="legend">
-            <span><i class="legend-node area-node"></i>Area</span>
-            <span><i class="legend-node problem-node"></i>Problem</span>
-            <span><i class="legend-node work-node"></i>Mathematical work</span>
-            <span><i class="legend-node discourse-node"></i>Review and discussion</span>
-            <span><i class="legend-line real-relation-line"></i>Committed relation</span>
-          </div>
-        </section>
-
-        <section class="view" id="networkView" data-view-panel="network" hidden>
-          <div class="view-heading">
-            <div>
-              <p class="eyebrow">Local observation</p>
-              <h1>Peer network</h1>
-              <p>This node and its authenticated direct connections; it is not a global topology.</p>
+          <div class="caption">
+            <div class="legend" id="legend"></div>
+            <div class="zoom">
+              <button id="out" title="Zoom out" aria-label="Zoom out" data-icon="minus"></button>
+              <button id="fitGraph" title="Fit graph" aria-label="Fit graph" data-icon="fit"></button>
+              <button id="in" title="Zoom in" aria-label="Zoom in" data-icon="plus"></button>
+              <button id="expand" aria-label="Expand graph" title="Expand graph" data-icon="expand"></button>
             </div>
-            <span class="provenance">Observed + peer-reported</span>
           </div>
-          <div class="network-layout">
-            <div class="peer-stage" id="peerGraph" aria-label="Direct peer graph"></div>
-            <aside class="detail-panel" id="networkDetail"></aside>
+          <div class="timeline">
+            <button id="play" data-icon="play">Replay</button>
+            <div class="scrub">
+              <canvas id="activity" aria-hidden="true"></canvas>
+              <input type="range" min="0" max="1" value="1" id="block" aria-label="Replay up to block">
+            </div>
+            <button id="end" title="Return to latest block">Latest</button>
           </div>
-          <div class="legend">
-            <span><i class="legend-node local-node"></i>Local node</span>
-            <span><i class="legend-node peer-node"></i>Direct peer</span>
-            <span><i class="legend-line outbound-line"></i>Outbound</span>
-            <span><i class="legend-line inbound-line"></i>Inbound</span>
-          </div>
-        </section>
+        </div>
+        <aside class="sidebar" aria-label="Research overview">
+          <section class="recent">
+            <div class="panel-title"><h2 id="recentTitle">Latest research</h2><a href="#feed" class="more">View feed<span data-icon="right"></span></a></div>
+            <div id="recentList"></div>
+          </section>
+          <section id="topics">
+            <div class="panel-title"><h2>Research by area</h2><a class="more" href="#explore">Explore<span data-icon="right"></span></a></div>
+            <div id="topicList"></div>
+          </section>
+        </aside>
+      </section>
 
-        <footer>
-          <span id="observedAt">No snapshot observed</span>
-          <span>Knowledge is consensus-derived. Peer metadata is local or peer-reported.</span>
-        </footer>
-      </main>
-    </div>
+      <section data-view-panel="feed" hidden>
+        <div class="feed-list" id="feedList"></div>
+        <button class="secondary load" id="loadOlder" hidden>Load older activity</button>
+      </section>
+      <section data-view-panel="explore" class="panel catalog" aria-label="Explore mathematics" hidden></section>
+      <section data-view-panel="saved" class="panel" id="savedView" hidden></section>
+      <section data-view-panel="network" hidden>
+        <p class="hint">Direct connections observed by this node. Select a peer to inspect its connection.</p>
+        <div class="network-layout">
+          <div class="panel" id="peerGraph" aria-label="Direct peer graph"></div>
+          <aside class="panel" id="networkDetail"></aside>
+        </div>
+        <div id="peerList"></div>
+      </section>
+    </main>
 
+    <dialog id="reader" aria-labelledby="readerTitle">
+      <div class="dialog-bar">
+        <button id="back" aria-label="Previous contribution" data-icon="left"></button>
+        <span id="readerTitle">Contribution</span>
+        <button id="locate" aria-label="Locate on graph" title="Locate on graph" data-icon="edges"></button>
+        <button id="bookmark" aria-label="Save contribution" data-icon="save"></button>
+        <button id="closeReader" autofocus aria-label="Close contribution" data-icon="close"></button>
+      </div>
+      <div class="reader-content">
+        <div id="details"></div>
+        <details id="neighborhood">
+          <summary>Relation tree</summary>
+          <div class="knowledge-stage" id="knowledgeGraph" aria-label="Contribution neighborhood"></div>
+          <p class="hint" id="treeNote"></p>
+        </details>
+      </div>
+    </dialog>
+    <dialog id="searchDialog" aria-label="Search contributions">
+      <div class="dialog-bar">
+        <span data-icon="search"></span>
+        <input type="search" id="query" autofocus placeholder="Search titles, areas or references" aria-label="Search titles, areas or references">
+        <button id="closeSearch" aria-label="Close search" data-icon="close"></button>
+      </div>
+      <div id="results"></div>
+    </dialog>
     <!-- Vendored: markdown-it 15.0.1, DOMPurify 3.4.14, KaTeX 0.18.4, Cytoscape.js 3.34.2. -->
     <script src="/vendor/markdown-it/markdown-it.min.js" defer></script>
     <script src="/vendor/dompurify/purify.min.js" defer></script>

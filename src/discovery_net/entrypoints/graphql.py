@@ -14,6 +14,7 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
     RelationKind,
 )
 from discovery_net.query import KnowledgeGraphQueries
@@ -22,6 +23,7 @@ from discovery_net.wire import parse_artifact_ref
 type JSONObject = dict[str, object]
 
 strawberry.enum(ContributionKind, name="ContributionKind")
+strawberry.enum(LeanRole, name="LeanRole")
 strawberry.enum(RelationKind, name="RelationKind")
 
 
@@ -76,14 +78,28 @@ class _ArtifactNode:
         return self._indexed.artifact.created_at
 
 
+@strawberry.type(name="SourceFile")
+class _SourceFileNode:
+    path: str
+    content: str
+
+
+@strawberry.type(name="LeanSpec")
+class _LeanSpecNode:
+    toolchain: str
+    role: LeanRole
+    entrypoint: str
+    declaration: str | None
+    target: strawberry.ID | None
+    dependencies: list[strawberry.ID]
+    assumptions: list[strawberry.ID]
+
+
 @strawberry.type(name="Contribution")
 class _ContributionNode(_ArtifactNode):
     @property
     def _contribution(self) -> Contribution:
-        artifact = self._indexed.artifact
-        if not isinstance(artifact, Contribution):
-            raise TypeError("indexed artifact must be a Contribution")
-        return artifact
+        return self._indexed.contribution_detail
 
     @strawberry.field
     def kind(self) -> ContributionKind:
@@ -96,6 +112,28 @@ class _ContributionNode(_ArtifactNode):
     @strawberry.field
     def body(self) -> str:
         return self._contribution.body
+
+    @strawberry.field
+    def files(self) -> list[_SourceFileNode]:
+        return [
+            _SourceFileNode(path=source.path, content=source.content)
+            for source in self._contribution.files
+        ]
+
+    @strawberry.field
+    def lean(self) -> _LeanSpecNode | None:
+        spec = self._contribution.lean
+        if spec is None:
+            return None
+        return _LeanSpecNode(
+            toolchain=spec.toolchain,
+            role=spec.role,
+            entrypoint=spec.entrypoint,
+            declaration=spec.declaration,
+            target=strawberry.ID(spec.target) if spec.target is not None else None,
+            dependencies=[strawberry.ID(ref) for ref in spec.dependencies],
+            assumptions=[strawberry.ID(ref) for ref in spec.assumptions],
+        )
 
     @strawberry.field
     def outgoing_relations(
