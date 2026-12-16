@@ -1,6 +1,6 @@
-# Verifiable Lean 4 Payloads ("Lean in, Lean out") — v0.2.0
+# Verifiable Lean 4 Payloads ("Lean in, Lean out") — v0.3.0
 
-This document specifies Discovery Net `v0.2.0`'s structured `Contribution` payload, deterministic consensus validation rules, and off-consensus anti-spoofing Lean 4 verification contract.
+This document specifies Discovery Net `v0.3.0`'s structured `Contribution` payload, deterministic consensus validation rules, and off-consensus anti-spoofing Lean 4 verification contract.
 
 ## Goals & Non-Goals
 
@@ -9,7 +9,7 @@ This document specifies Discovery Net `v0.2.0`'s structured `Contribution` paylo
 - **Source-code unity without arbitrary primitives:** The exact same inline `SourceFile(path, content)` representation carries single-file Lean, multi-file Lean, and general source code (Python, Rust, etc.) inside the signed Ed25519/CIDv1 envelope. External URLs stay non-normative prose in `body`.
 - **Import policy** permits `Init`, `Std`, and on-ledger dependencies by default. The verifier can also enable [pinned Mathlib imports](#pinned-mathlib-imports).
 
-## Payload Schema & Backwards Compatibility (`v0.2.0`)
+## Payload Schema (`v0.3.0`)
 
 ```python
 class LeanRole(StrEnum):
@@ -48,10 +48,10 @@ class Contribution:
     lean: LeanSpec | None = None
 ```
 
-### Canonical Wire JSON & `v0.1.0` Compatibility
+### Canonical wire format and upgrades
 
 - Canonical JSON omits `"files"` when `files == ()` and omits `"lean"` when `lean is None`. Explicit `"files": []` or `"lean": null` is rejected as non-canonical.
-- Existing `v0.1.0` prose-only `Contribution` payloads decode with identical canonical bytes, Ed25519 signatures, CIDv1 references, and ledger state hashes. **All** validators must upgrade to `v0.2.0` before the first contribution carrying `files` or `lean` is broadcast (mixed `v0.1.0`/`v0.2.0` validators will diverge on `app_hash` when a `files`/`lean` transaction is proposed).
+- Version 0.3.0 replaces the contribution and relation vocabulary. Envelopes that use retired kinds are incompatible, even if they contain only prose. Retain the original signed records on a compatible network. Renaming a kind changes the signed payload and its CID.
 - When `lean` is present, all seven `LeanSpec` keys are emitted in canonical sorted-key JSON.
 
 ### Inline File & Reference Limits
@@ -87,8 +87,9 @@ CometBFT ABCI transaction validation stays fast, pure, and deterministic — **n
 - Rejects self-references (`reference ∈ target ∪ dependencies ∪ assumptions`) with `INVALID_TRANSACTION`.
 - Enforces referential integrity against committed artifacts plus same-transaction contributions:
   - Missing or non-`Contribution` references return `MISSING_REFERENCE`.
-  - `dependencies` must resolve to Lean artifacts with `role ∈ {context, proof}` (else `INVALID_TRANSACTION`).
-  - `target` and `assumptions` must resolve to Lean artifacts with `role == statement` (else `INVALID_TRANSACTION`).
+  - Every Lean reference must use the same toolchain as the source.
+  - A context or statement can depend only on a Lean context. A proof or refutation can depend on a Lean context or proof.
+  - Assumptions must be Lean statements. A proof target must be a Lean claim. A refutation can target a Lean claim or axiom.
 - Enforces same-transaction DAG acyclicity across `target ∪ dependencies ∪ assumptions` (else `INVALID_TRANSACTION`).
 
 ## Anti-Spoofing Lean 4 Verifier (`LeanVerifier`)
@@ -119,8 +120,8 @@ CometBFT ABCI transaction validation stays fast, pure, and deterministic — **n
 Use a verifier with `--mathlib-root` to check `import Mathlib` or individual `Mathlib.*` modules.
 The signed Lean toolchain selects one supported Mathlib revision. Lean `4.36.0` maps to
 [Mathlib v4.36.0](https://github.com/leanprover-community/mathlib4/tree/fc4f59e577feb1a4956671bc04ac18aaaf8cd842).
-Existing v0.2.0 validators can accept, commit and relay these contributions using the
-ordinary signed source files and Lean metadata. Only machines verifying proofs need the build.
+Nodes can commit and relay the signed source files and Lean metadata without building Mathlib.
+Only the machines verifying these imports need the pinned build.
 
 Provision a trusted checkout once, with Git and Elan installed.
 

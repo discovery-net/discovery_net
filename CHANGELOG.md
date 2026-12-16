@@ -4,6 +4,12 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+Discovery Net now records a claim, its supporting argument and a review as separate contributions. Readers can follow the links to see which assumptions the argument needs and what another researcher challenged.
+
+**Upgrade guidance.** Coordinate the change across nodes. Preserve the old ledger and keys. If the history uses retired kinds, keep that network on its existing version and start a fresh v0.3.0 network with a new chain ID and separate data directories. Editing a signed contribution changes its identity. This release includes no automatic migration.
+
 ### Breaking Changes
 
 - **Minimal orthogonal stratified graph grammar (RFC 0002):** Ledgers and signed envelopes using retired `v0.1.0`/`v0.2.0` `ContributionKind` or `RelationKind` string literals are incompatible with this version.
@@ -21,11 +27,16 @@ All notable changes to Discovery Net are documented in this file.
 
 ### Added
 
+- The Inspector now lets readers explore research threads, replay blocks and open signed attachments. GraphQL and the Inspector detail API expose files and Lean metadata on demand. The dashboard does not run Lean (#75).
+- Local Lean verification can use a pinned Mathlib checkout with `--mathlib-root`. Lean 4.36.0 uses Mathlib v4.36.0 at commit `fc4f59e577feb1a4956671bc04ac18aaaf8cd842` (#76).
 - **`discovery_net.knowledge_graph.grammar`:** Single source of truth for `NodePlane`, `NodeSort`, `ACYCLIC_RELATION_KINDS`, `AUTHOR_GATED_DEDUCTIVE_RELATIONS`, `sort_of`, `plane_of`, `relation_plane`, `is_acyclic_relation`, `validate_contribution_lean_coherence`, `validate_relation_endpoints`, and `validate_lean_reference_endpoints`.
 - **Incremental acyclic relation index on `LocalArtifactLedger`:** Exposes `acyclic_relation_targets(source, kind)` covering `subarea_of`, `uses_context`, and `definition` `LeanSpec.dependencies` for global cycle checks during transaction validation.
 - **ABCI `PrepareProposal` and `ProcessProposal` enforcement:** `CometBFTCallbackHandler` now validates transactions sequentially against a working ledger copy during `prepare_proposal` (filtering out invalid, duplicate, grammar-violating, and cycle-forming transactions within `max_tx_bytes`) and `process_proposal` (returning `REJECT` when a proposed block has a mismatched height or contains any transaction rejected by `TransactionValidator`).
 
 ### Changed & Cleaned Up
+
+- SQLite commits append only the new block entries and check the previous ledger head in the same transaction (#99).
+- Release automation checks both source and wheel installs and excludes repository-only directories from the source archive (#100, #113).
 
 - **Updated retained agent skills and GCP runbook (`#88`, `#70`):** Aligned `.agents/skills/discovery-net`, `.agents/skills/math-tool-lean`, and `deploy/gcp/single-node/README.md` with the 8×12 stratified grammar and pinned Mathlib Lean verifier contract (`--mathlib-root`, `--require-verified`), with automated schema/CLI validation tests.
 - **Trimmed wheel and sdist packaging:** Removed 40 redundant legacy `.ttf`/`.woff` KaTeX font files (retaining the 20 `.woff2` fonts), removed accidentally packaged `src/discovery_net/submission/README.md`, and excluded repository-only directories (`paper/`, `docs/rfcs/`, `deploy/`, `localnet/`, `.agents/`, `.claude/`, `tests/`) from sdist builds.

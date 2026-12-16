@@ -56,7 +56,8 @@ jobs:
             fi
           }
 
-          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]; then
+          # A reusable workflow inherits the caller's event, including a published release.
+          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ]; then
             integration="true"
             lean="true"
             gcp_config="true"
