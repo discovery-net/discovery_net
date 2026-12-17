@@ -7,9 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tools.dead_code import check_unused
 from tools.python_policy import check_source
 
-RULES = "C901,PLR0912,D100,D104,D419,RET505,RET506,RET507,RET508"
+RULES = "ARG,C901,PLR0912,D100,D104,D419,RET505,RET506,RET507,RET508"
 GENERATED = Path("src/discovery_net/_cometbft")
 
 
@@ -87,7 +88,8 @@ def lint(files: list[Path]) -> int:
     formatting = subprocess.run([*ruff, "format", "--check", "--", *paths])
     _advice(paths)
     errors = sum(check_source(path) for path in files)
-    return int(bool(check.returncode or formatting.returncode or errors))
+    analysis_error = check_unused(files)
+    return int(bool(check.returncode or formatting.returncode or errors or analysis_error))
 
 
 def main() -> int:

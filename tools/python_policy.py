@@ -7,6 +7,8 @@ import tokenize
 from collections.abc import Iterator
 from pathlib import Path
 
+from tools.import_policy import forbidden_imports
+
 MAX_FUNCTION_LINES = 40
 _BROAD = {"Exception", "BaseException"}
 _UNTYPED = {"Any", "object", "dict", "Dict", "Mapping", "MutableMapping"}
@@ -81,9 +83,11 @@ def _reasons(source: str) -> set[int]:
     }
 
 
-def diagnostics(source: str) -> Iterator[tuple[int, str]]:
+def diagnostics(source: str, *, path: Path | None = None) -> Iterator[tuple[int, str]]:
     """Yield one-based source lines and actionable lint messages."""
     tree = ast.parse(source)
+    if path is not None:
+        yield from forbidden_imports(path, tree)
     reasons = _reasons(source)
     names = _suppressors(tree)
     for node in ast.walk(tree):
@@ -101,7 +105,7 @@ def check_source(path: Path) -> int:
     try:
         with tokenize.open(path) as stream:
             source = stream.read()
-        for line, message in diagnostics(source):
+        for line, message in diagnostics(source, path=path):
             print(f"{path}:{line}: {message}")
             errors += int(not message.startswith("warning"))
     except (SyntaxError, tokenize.TokenError, UnicodeError) as error:
