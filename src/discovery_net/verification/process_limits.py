@@ -150,10 +150,14 @@ class _CgroupScope:
             ) from error
         return cls(leaf)
 
+    @property
+    def procs_path(self) -> Path:
+        return self._leaf / "cgroup.procs"
+
     def attach(self, pid: int) -> None:
         try:
-            (self._leaf / "cgroup.procs").write_text(f"{pid}\n", encoding="utf-8")
-            procs = (self._leaf / "cgroup.procs").read_text(encoding="utf-8").split()
+            self.procs_path.write_text(f"{pid}\n", encoding="utf-8")
+            procs = self.procs_path.read_text(encoding="utf-8").split()
         except OSError as error:
             raise UnverifiableError(
                 f"failed attaching pid {pid} to cgroup v2: {error}",
@@ -286,10 +290,13 @@ def _spawn_and_collect(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=(os.name == "posix"),
-            preexec_fn=_build_rlimit_preexec(request, cpu_limit, use_cgroup=use_cgroup),
+            preexec_fn=_build_rlimit_preexec(
+                request,
+                cpu_limit,
+                use_cgroup=use_cgroup,
+                cgroup_procs=cgroup.procs_path if cgroup is not None else None,
+            ),
         )
-        if cgroup is not None:
-            cgroup.attach(proc.pid)
         outcome = _drain_streams_bounded(
             proc,
             deadline=clock() + call_timeout,
@@ -298,11 +305,13 @@ def _spawn_and_collect(
         )
         oom_killed = cgroup.oom_killed() if cgroup is not None else False
         return outcome, oom_killed
-    except OSError as error:
-        raise UnverifiableError(
-            f"failed {request.label}: {error}",
-            failure_kind=FailureKind.OPERATIONAL_ERROR,
-        ) from error
+    except (OSError, subprocess.SubprocessError) as error:
+        kind = (
+            FailureKind.SANDBOX_UNAVAILABLE
+            if cgroup is not None and isinstance(error, subprocess.SubprocessError)
+            else FailureKind.OPERATIONAL_ERROR
+        )
+        raise UnverifiableError(f"failed {request.label}: {error}", failure_kind=kind) from error
     finally:
         if proc is not None:
             kill_process_group(proc)
@@ -493,6 +502,7 @@ def _build_rlimit_preexec(
     cpu_limit: int,
     *,
     use_cgroup: bool,
+    cgroup_procs: Path | None = None,
 ) -> Callable[[], None] | None:
     if _resource is None or os.name != "posix":
         return None
@@ -503,6 +513,9 @@ def _build_rlimit_preexec(
     )
 
     def _apply() -> None:
+        if cgroup_procs is not None:
+            with cgroup_procs.open("wb") as handle:
+                handle.write(f"{os.getpid()}\n".encode())
         _clamp_rlimit(res_mod, "RLIMIT_CPU", cpu_limit)
         _clamp_rlimit(res_mod, "RLIMIT_FSIZE", fsize)
         if mem_limit is not None:
