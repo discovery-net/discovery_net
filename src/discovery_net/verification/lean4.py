@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
 import json
 import math
 import os
 import re
 import shutil
-import signal
-import stat
 import subprocess
 import sys
 import tempfile
 import time
-import types
 import weakref
 from collections import defaultdict
 from collections.abc import Mapping
@@ -40,14 +35,24 @@ from discovery_net.verification._checker_source import (
     load_checker_lean_source,
 )
 from discovery_net.verification._mathlib import MathlibInstallation, load_mathlib
-
-_resource: types.ModuleType | None
-try:
-    import resource as _resource_module
-except ImportError:  # pragma: no cover - Windows
-    _resource = None
-else:
-    _resource = _resource_module
+from discovery_net.verification._process_limits import (
+    DEFAULT_CHECKER_MAX_HEARTBEATS,
+    DEFAULT_MAX_ARTIFACT_OLEAN_BYTES,
+    DEFAULT_MAX_OLEAN_BYTES,
+    DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_PIDS,
+    DEFAULT_MAX_TMPFS_BYTES,
+    DEFAULT_MEMORY_MAX_BYTES,
+    MAX_CHECKER_RESPONSE_BYTES,
+    OleanIntegrityError,
+    OleanSizeLimitError,
+    read_bounded_text,
+    resolve_default_cgroup_root,
+    run_bounded_process,
+    stream_copy_regular_file_nofollow,
+    stream_file_sha256,
+)
+from discovery_net.verification._process_limits import FailureKind as FailureKind
 
 _LEAN_VERSION_RE: Final = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)")
 _IMPORT_LINE_RE: Final = re.compile(
@@ -94,6 +99,7 @@ class VerificationResult:
     discharged_assumptions: tuple[ArtifactRef, ...] = ()
     refuted_assumptions: tuple[ArtifactRef, ...] = ()
     reason: str | None = None
+    failure_kind: FailureKind | None = None
 
 
 class ContributionLookup(Protocol):
@@ -183,7 +189,16 @@ class _VerificationFailure(RuntimeError):
 
 
 class _UnverifiableError(RuntimeError):
-    """Operational/environment error mapped to VerificationStatus.UNVERIFIABLE."""
+    """Operational/resource error mapped to VerificationStatus.UNVERIFIABLE."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_kind: FailureKind = FailureKind.OPERATIONAL_ERROR,
+    ) -> None:
+        super().__init__(message)
+        self.failure_kind = failure_kind
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,9 +238,17 @@ class LeanVerifier:
     __slots__ = (
         "__weakref__",
         "_allow_unsandboxed",
+        "_cgroup_root",
         "_checker_finalizer",
+        "_checker_max_heartbeats",
         "_lean_binary",
         "_mathlib_root",
+        "_max_artifact_olean_bytes",
+        "_max_olean_bytes",
+        "_max_output_bytes",
+        "_max_pids",
+        "_max_tmpfs_bytes",
+        "_memory_max_bytes",
         "_timeout_seconds",
         "_toolchain_info",
         "_total_timeout_seconds",
@@ -239,6 +262,14 @@ class LeanVerifier:
         timeout_seconds: float = 60.0,
         total_timeout_seconds: float = 300.0,
         allow_unsandboxed: bool = False,
+        memory_max_bytes: int = DEFAULT_MEMORY_MAX_BYTES,
+        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+        max_olean_bytes: int = DEFAULT_MAX_OLEAN_BYTES,
+        max_artifact_olean_bytes: int = DEFAULT_MAX_ARTIFACT_OLEAN_BYTES,
+        max_tmpfs_bytes: int = DEFAULT_MAX_TMPFS_BYTES,
+        max_pids: int = DEFAULT_MAX_PIDS,
+        checker_max_heartbeats: int = DEFAULT_CHECKER_MAX_HEARTBEATS,
+        cgroup_root: Path | None = None,
     ) -> None:
         if not isinstance(lean_binary, str) or not lean_binary.strip():
             raise ValueError("lean_binary must not be blank")
@@ -258,11 +289,36 @@ class LeanVerifier:
             raise ValueError("total_timeout_seconds must be a finite positive number")
         if not isinstance(allow_unsandboxed, bool):
             raise TypeError("allow_unsandboxed must be a bool")
+        for field_name, field_value in (
+            ("memory_max_bytes", memory_max_bytes),
+            ("max_output_bytes", max_output_bytes),
+            ("max_olean_bytes", max_olean_bytes),
+            ("max_artifact_olean_bytes", max_artifact_olean_bytes),
+            ("max_tmpfs_bytes", max_tmpfs_bytes),
+            ("max_pids", max_pids),
+            ("checker_max_heartbeats", checker_max_heartbeats),
+        ):
+            if (
+                isinstance(field_value, bool)
+                or not isinstance(field_value, int)
+                or field_value <= 0
+            ):
+                raise ValueError(f"{field_name} must be a positive integer")
         self._lean_binary = lean_binary
         self._mathlib_root = mathlib_root
         self._timeout_seconds = float(timeout_seconds)
         self._total_timeout_seconds = float(total_timeout_seconds)
         self._allow_unsandboxed = allow_unsandboxed
+        self._memory_max_bytes = memory_max_bytes
+        self._max_output_bytes = max_output_bytes
+        self._max_olean_bytes = max_olean_bytes
+        self._max_artifact_olean_bytes = max_artifact_olean_bytes
+        self._max_tmpfs_bytes = max_tmpfs_bytes
+        self._max_pids = max_pids
+        self._checker_max_heartbeats = checker_max_heartbeats
+        self._cgroup_root = (
+            cgroup_root if cgroup_root is not None else resolve_default_cgroup_root()
+        )
         self._toolchain_info: _ToolchainInfo | None = None
         self._checker_finalizer: (
             weakref.finalize[[tempfile.TemporaryDirectory[str]], LeanVerifier] | None
@@ -375,6 +431,7 @@ class LeanVerifier:
                 declaration=spec.declaration,
                 target=spec.target,
                 reason=str(error),
+                failure_kind=error.failure_kind,
             )
             session.result_cache[reference] = unverifiable
             return unverifiable, False
@@ -386,6 +443,7 @@ class LeanVerifier:
                 declaration=spec.declaration,
                 target=spec.target,
                 reason=f"unexpected verifier error: {error}",
+                failure_kind=FailureKind.OPERATIONAL_ERROR,
             )
             session.result_cache[reference] = unverifiable
             return unverifiable, False
@@ -436,6 +494,7 @@ class LeanVerifier:
                 target=spec.target,
                 axioms=node.axioms,
                 reason=str(error),
+                failure_kind=error.failure_kind,
             )
             return unverifiable, False
 
@@ -941,14 +1000,16 @@ class LeanVerifier:
             all_checked_entries.extend(target_node.self_oleans)
         _verify_olean_digests(all_checked_entries)
 
-        # Run trusted kernel checker (never imports untrusted .oleans)
+        # Run trusted kernel checker inside the OS sandbox (never writing into trusted_store_dir)
         checker_work_dir = session.session_dir / f"check_{slot_name}"
         checker_work_dir.mkdir(parents=True, exist_ok=True)
+        checker_ro_paths = (session.trusted_store_dir,)
 
         if spec.role is LeanRole.CONTEXT:
             response = self._run_checker(
                 toolchain=toolchain,
                 work_dir=checker_work_dir,
+                ro_paths=checker_ro_paths,
                 deadline=session.deadline,
                 payload={
                     "command": "verify_context",
@@ -972,14 +1033,15 @@ class LeanVerifier:
             assert spec.declaration is not None
             helper_oleans = self_oleans[:-1]
             entrypoint_olean = self_oleans[-1]
-            sealed_root = trusted_artifact_dir / "sealed"
-            sealed_out = sealed_root / Path(spec.entrypoint).with_suffix(".olean")
-            sealed_out.parent.mkdir(parents=True, exist_ok=True)
+            sealed_staging_root = checker_work_dir / "sealed_staging"
+            sealed_staging_out = sealed_staging_root / Path(spec.entrypoint).with_suffix(".olean")
+            sealed_staging_out.parent.mkdir(parents=True, exist_ok=True)
             verified_deps_dir = checker_work_dir / "verified_deps_for_seal"
             _materialize_oleans(verified_deps_dir, (*dep_oleans, *helper_oleans))
             response = self._run_checker(
                 toolchain=toolchain,
                 work_dir=checker_work_dir,
+                ro_paths=checker_ro_paths,
                 deadline=session.deadline,
                 payload={
                     "command": "verify_and_seal_statement",
@@ -988,10 +1050,20 @@ class LeanVerifier:
                     "helper_oleans": [entry.to_json() for entry in helper_oleans],
                     "entrypoint_olean": entrypoint_olean.to_json(),
                     "declaration": spec.declaration,
-                    "sealed_out_path": str(sealed_out),
+                    "sealed_out_path": str(sealed_staging_out),
                     "verified_olean_dirs": [str(verified_deps_dir)],
                     "allowed_assumptions": sorted(assumption_decl_names),
                 },
+            )
+            sealed_root = trusted_artifact_dir / "sealed"
+            sealed_out = sealed_root / Path(spec.entrypoint).with_suffix(".olean")
+            sealed_sha256, _ = self._copy_untrusted_olean(
+                sealed_staging_out,
+                sealed_out,
+                root_dir=sealed_staging_root,
+                rel_path=spec.entrypoint,
+                require_olean_magic=True,
+                remaining_artifact_bytes=self._max_olean_bytes,
             )
             node = _VerifiedNode(
                 role=spec.role,
@@ -1001,7 +1073,7 @@ class LeanVerifier:
                 sealed_entrypoint_olean=_OleanEntry(
                     module=entrypoint_olean.module,
                     path=sealed_out,
-                    sha256=_file_sha256(sealed_out),
+                    sha256=sealed_sha256,
                 ),
                 axioms=_extract_axioms(response),
                 transitive_assumptions=tuple(sorted(transitive_assumptions_set)),
@@ -1034,6 +1106,7 @@ class LeanVerifier:
             response = self._run_checker(
                 toolchain=toolchain,
                 work_dir=checker_work_dir,
+                ro_paths=checker_ro_paths,
                 deadline=session.deadline,
                 payload=request,
             )
@@ -1123,30 +1196,32 @@ class LeanVerifier:
         )
 
         # Throwaway directory completely separate from session_dir & trusted_store_dir.
-        # Keep read-only dependency copies in `ro_deps` outside writable `work`.
+        # Keep both read-only source files (`ro_src`) and dependencies (`ro_deps`) outside `work`.
         with tempfile.TemporaryDirectory(prefix="discovery_net_untrusted_") as untrusted_root:
             compile_root = Path(untrusted_root).resolve()
             ro_deps_dir = compile_root / "ro_deps"
+            ro_src_dir = compile_root / "ro_src"
             work_dir = compile_root / "work"
-            src_dir = work_dir / "src"
             out_dir = work_dir / "out"
             home_dir = work_dir / "home"
             tmp_dir = work_dir / "tmp"
             ro_deps_dir.mkdir(parents=True, exist_ok=True)
-            src_dir.mkdir(parents=True, exist_ok=True)
+            ro_src_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
             home_dir.mkdir(parents=True, exist_ok=True)
             tmp_dir.mkdir(parents=True, exist_ok=True)
 
             for source_file in lean_files:
-                destination = src_dir / source_file.path
+                destination = ro_src_dir / source_file.path
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_text(source_file.content, encoding="utf-8")
 
             _materialize_oleans(ro_deps_dir, dep_oleans)
             _set_tree_readonly(ro_deps_dir)
+            _set_tree_readonly(ro_src_dir)
             try:
                 compiled: list[_OleanEntry] = []
+                remaining_artifact_bytes = self._max_artifact_olean_bytes
                 search_dirs = (toolchain.libdir, *toolchain.library_paths, ro_deps_dir, out_dir)
                 clean_env = _clean_subprocess_env(
                     lean_path=os.pathsep.join(map(str, search_dirs)),
@@ -1154,12 +1229,13 @@ class LeanVerifier:
                     tmp_dir=tmp_dir,
                 )
                 for rel_path in ordered_paths:
-                    src_file = src_dir / rel_path
+                    src_file = ro_src_dir / rel_path
                     out_olean = out_dir / Path(rel_path).with_suffix(".olean")
                     out_olean.parent.mkdir(parents=True, exist_ok=True)
                     raw_args = (
                         toolchain.lean_exe,
-                        f"--root={src_dir}",
+                        "--threads=1",
+                        f"--root={ro_src_dir}",
                         "-D",
                         "autoImplicit=false",
                         "-D",
@@ -1175,82 +1251,140 @@ class LeanVerifier:
                         sysroot=toolchain.sysroot,
                         library_paths=toolchain.library_paths,
                         allow_unsandboxed=self._allow_unsandboxed,
+                        extra_ro_paths=(ro_src_dir,),
+                        exec_path=Path(toolchain.lean_exe),
+                        tmpfs_size_bytes=self._max_tmpfs_bytes,
+                        tmpfs_dirs=(home_dir, tmp_dir),
                     )
                     self._run_lean_process(
                         args=sandboxed_args,
-                        cwd=src_dir,
+                        cwd=ro_src_dir,
                         env=clean_env,
                         label=f"compiling '{rel_path}'",
                         deadline=deadline,
                         failure_is_unverifiable=False,
                     )
                     trusted_olean = trusted_out_dir / Path(rel_path).with_suffix(".olean")
-                    trusted_olean.parent.mkdir(parents=True, exist_ok=True)
-                    _copy_regular_file_nofollow(
+                    olean_sha256, olean_size = self._copy_untrusted_olean(
                         out_olean,
                         trusted_olean,
                         root_dir=out_dir,
                         rel_path=rel_path,
+                        require_olean_magic=True,
+                        remaining_artifact_bytes=remaining_artifact_bytes,
                     )
+                    remaining_artifact_bytes -= olean_size
                     sidecars: list[tuple[str, Path, str]] = []
                     for suffix in _OLEAN_MODULE_SIDECAR_SUFFIXES:
                         out_sidecar = out_olean.with_name(out_olean.name + suffix)
                         if out_sidecar.exists() or out_sidecar.is_symlink():
                             trusted_sidecar = trusted_olean.with_name(trusted_olean.name + suffix)
-                            _copy_regular_file_nofollow(
+                            sidecar_sha256, sidecar_size = self._copy_untrusted_olean(
                                 out_sidecar,
                                 trusted_sidecar,
                                 root_dir=out_dir,
                                 rel_path=f"{rel_path}{suffix}",
+                                require_olean_magic=False,
+                                remaining_artifact_bytes=remaining_artifact_bytes,
                             )
-                            sidecars.append(
-                                (suffix, trusted_sidecar, _file_sha256(trusted_sidecar))
-                            )
+                            remaining_artifact_bytes -= sidecar_size
+                            sidecars.append((suffix, trusted_sidecar, sidecar_sha256))
                     compiled.append(
                         _OleanEntry(
                             module=_path_to_module(rel_path),
                             path=trusted_olean,
-                            sha256=_file_sha256(trusted_olean),
+                            sha256=olean_sha256,
                             sidecars=tuple(sidecars),
                         )
                     )
                 return tuple(compiled)
             finally:
+                _set_tree_writable(ro_src_dir)
                 _set_tree_writable(ro_deps_dir)
+
+    def _copy_untrusted_olean(
+        self,
+        src: Path,
+        dst: Path,
+        *,
+        root_dir: Path,
+        rel_path: str,
+        require_olean_magic: bool,
+        remaining_artifact_bytes: int,
+    ) -> tuple[str, int]:
+        effective_limit = min(self._max_olean_bytes, max(0, remaining_artifact_bytes))
+        try:
+            return stream_copy_regular_file_nofollow(
+                src,
+                dst,
+                root_dir=root_dir,
+                rel_path=rel_path,
+                max_file_bytes=effective_limit,
+                require_olean_magic=require_olean_magic,
+            )
+        except OleanSizeLimitError as error:
+            raise _UnverifiableError(
+                str(error),
+                failure_kind=FailureKind.OLEAN_SIZE_LIMIT,
+            ) from error
+        except OleanIntegrityError as error:
+            raise _VerificationFailure(str(error)) from error
 
     def _run_checker(
         self,
         *,
         toolchain: _ToolchainInfo,
         work_dir: Path,
+        ro_paths: tuple[Path, ...],
         deadline: float,
         payload: dict[str, object],
     ) -> dict[str, object]:
-        request_path = work_dir / "checker_request.json"
-        response_path = work_dir / "checker_response.json"
+        resolved_work = work_dir.resolve()
+        request_path = resolved_work / "checker_request.json"
+        response_path = resolved_work / "checker_response.json"
         request_payload = dict(payload)
         request_payload["mathlib"] = toolchain.mathlib is not None
         request_payload["response_path"] = str(response_path)
+        request_payload["max_heartbeats"] = self._checker_max_heartbeats
         request_path.write_text(json.dumps(request_payload), encoding="utf-8")
-        home_dir = work_dir / "checker_home"
+        home_dir = resolved_work / "checker_home"
+        tmp_dir = resolved_work / "checker_tmp"
         home_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
         search_dirs = (toolchain.libdir, toolchain.checker_dir, *toolchain.library_paths)
         clean_env = _clean_subprocess_env(
             lean_path=os.pathsep.join(map(str, search_dirs)),
             home_dir=home_dir,
             shared_lib_dir=toolchain.libdir,
+            tmp_dir=tmp_dir,
         )
+        # Pass `--threads=1` only to `lean --run`, never to the native checker binary.
         if toolchain.checker_executable is not None:
             checker_args: tuple[str, ...] = (str(toolchain.checker_executable), str(request_path))
+            exec_path = toolchain.checker_executable
         else:
             checker_args = (
                 toolchain.lean_exe,
+                "--threads=1",
                 "--run",
                 str(toolchain.checker_runner),
                 str(request_path),
             )
+            exec_path = Path(toolchain.lean_exe)
+        sandboxed_checker_args = _wrap_with_os_sandbox(
+            checker_args,
+            writable_dir=resolved_work,
+            ro_deps_dir=toolchain.checker_dir,
+            sysroot=toolchain.sysroot,
+            library_paths=toolchain.library_paths,
+            allow_unsandboxed=self._allow_unsandboxed,
+            extra_ro_paths=ro_paths,
+            exec_path=exec_path,
+            tmpfs_size_bytes=self._max_tmpfs_bytes,
+            tmpfs_dirs=(home_dir, tmp_dir),
+        )
         self._run_lean_process(
-            args=checker_args,
+            args=sandboxed_checker_args,
             cwd=toolchain.checker_dir,
             env=clean_env,
             label="running kernel checker",
@@ -1259,7 +1393,16 @@ class LeanVerifier:
         )
         if not response_path.is_file():
             raise _UnverifiableError("kernel checker did not write a response file")
-        raw_response = response_path.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            raw_response = read_bounded_text(
+                response_path,
+                max_bytes=MAX_CHECKER_RESPONSE_BYTES,
+            ).strip()
+        except OleanSizeLimitError as error:
+            raise _UnverifiableError(
+                str(error),
+                failure_kind=FailureKind.OUTPUT_LIMIT,
+            ) from error
         if not raw_response:
             raise _UnverifiableError("kernel checker produced an empty response")
         try:
@@ -1291,7 +1434,10 @@ class LeanVerifier:
             try:
                 mathlib = load_mathlib(self._mathlib_root, version)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
-                raise _UnverifiableError(f"Mathlib unavailable: {error}") from error
+                raise _UnverifiableError(
+                    f"Mathlib unavailable: {error}",
+                    failure_kind=FailureKind.MATHLIB_UNAVAILABLE,
+                ) from error
         sysroot = Path(self._run_simple_lean_query(("--print-prefix",)).strip()).resolve()
         libdir = Path(self._run_simple_lean_query(("--print-libdir",)).strip()).resolve()
         direct_lean = sysroot / "bin" / "lean"
@@ -1346,6 +1492,7 @@ class LeanVerifier:
                         deadline=deadline,
                         failure_is_unverifiable=True,
                         timeout_override=checker_build_timeout,
+                        is_trusted_build=True,
                     )
                     self._run_lean_process(
                         args=(
@@ -1354,6 +1501,7 @@ class LeanVerifier:
                             "-o",
                             str(exe_path),
                             str(c_file),
+                            f"-Wl,-rpath,{libdir}",
                             "-lleanshared",
                         ),
                         cwd=checker_dir,
@@ -1362,6 +1510,7 @@ class LeanVerifier:
                         deadline=deadline,
                         failure_is_unverifiable=True,
                         timeout_override=checker_build_timeout,
+                        is_trusted_build=True,
                     )
                     checker_executable = exe_path
                 except (_VerificationFailure, _UnverifiableError):
@@ -1382,6 +1531,7 @@ class LeanVerifier:
                     deadline=deadline,
                     failure_is_unverifiable=True,
                     timeout_override=checker_build_timeout,
+                    is_trusted_build=True,
                 )
         except Exception:
             _cleanup_tempdir_obj(tempdir)
@@ -1446,6 +1596,9 @@ class LeanVerifier:
                 ro_deps_dir=ro_deps_dir,
                 sysroot=sysroot,
                 allow_unsandboxed=False,
+                exec_path=Path(lean_exe),
+                tmpfs_size_bytes=self._max_tmpfs_bytes,
+                tmpfs_dirs=(home_dir, tmp_dir),
             )
             clean_env = _clean_subprocess_env(
                 lean_path=str(libdir),
@@ -1460,6 +1613,7 @@ class LeanVerifier:
                 deadline=deadline,
                 failure_is_unverifiable=True,
                 timeout_override=15.0,
+                is_trusted_build=True,
             )
 
     def _run_lean_process(
@@ -1472,69 +1626,84 @@ class LeanVerifier:
         deadline: float | None,
         failure_is_unverifiable: bool,
         timeout_override: float | None = None,
+        is_trusted_build: bool = False,
     ) -> str:
         call_timeout = self._timeout_seconds if timeout_override is None else timeout_override
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise _UnverifiableError(f"{_BUDGET_EXHAUSTED_MARKER} before {label}")
+                raise _UnverifiableError(
+                    f"{_BUDGET_EXHAUSTED_MARKER} before {label}",
+                    failure_kind=FailureKind.BUDGET_EXHAUSTED,
+                )
             call_timeout = min(call_timeout, remaining)
 
         cpu_limit = max(1, math.ceil(call_timeout))
+        if is_trusted_build:
+            max_output = max(self._max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES)
+            memory_max = max(self._memory_max_bytes, DEFAULT_MEMORY_MAX_BYTES)
+            fsize_limit = max(self._max_olean_bytes, self._max_tmpfs_bytes, DEFAULT_MAX_TMPFS_BYTES)
+            cgroup_root: Path | None = None
+        else:
+            max_output = self._max_output_bytes
+            memory_max = self._memory_max_bytes
+            fsize_limit = max(self._max_olean_bytes, self._max_tmpfs_bytes)
+            cgroup_root = self._cgroup_root
 
-        preexec: object | None = None
-        if _resource is not None and os.name == "posix":
-            res_mod = _resource
-
-            def _apply_limits() -> None:
-                soft, hard = res_mod.getrlimit(res_mod.RLIMIT_CPU)
-                target = cpu_limit if hard == res_mod.RLIM_INFINITY else min(cpu_limit, hard)
-                if soft == res_mod.RLIM_INFINITY or target < soft:
-                    res_mod.setrlimit(res_mod.RLIMIT_CPU, (target, hard))
-
-            preexec = _apply_limits
-
-        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.Popen(
-                args,
+            outcome = run_bounded_process(
+                args=args,
                 cwd=cwd,
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                encoding="utf-8",
-                errors="replace",
-                start_new_session=(os.name == "posix"),
-                preexec_fn=preexec if callable(preexec) else None,
+                timeout_seconds=call_timeout,
+                cpu_limit_seconds=cpu_limit,
+                fsize_limit_bytes=fsize_limit,
+                max_output_bytes=max_output,
+                memory_max_bytes=memory_max,
+                max_pids=self._max_pids,
+                cgroup_root=cgroup_root,
             )
-            stdout, stderr = proc.communicate(timeout=call_timeout)
-            returncode = proc.returncode
         except OSError as error:
             raise _UnverifiableError(f"failed {label}: {error}") from error
-        except subprocess.TimeoutExpired as error:
-            raise _UnverifiableError(
-                f"Lean process timed out after {call_timeout:g}s while {label}"
-            ) from error
-        finally:
-            if proc is not None:
-                _kill_process_group(proc)
 
-        if returncode != 0:
-            sigxcpu = getattr(signal, "SIGXCPU", None)
-            if isinstance(sigxcpu, int) and returncode in {-sigxcpu, 128 + sigxcpu}:
-                raise _UnverifiableError(
-                    f"Lean process timed out (CPU limit {cpu_limit}s) while {label}"
-                )
-            details = (stderr or stdout).strip()
+        if outcome.output_limit_exceeded:
+            raise _UnverifiableError(
+                f"Lean process exceeded output limit ({max_output} bytes) while {label}",
+                failure_kind=FailureKind.OUTPUT_LIMIT,
+            )
+        if outcome.oom_killed:
+            raise _UnverifiableError(
+                f"Lean process exceeded memory limit ({memory_max} bytes) while {label}",
+                failure_kind=FailureKind.OOM_KILL,
+            )
+        if outcome.file_size_limit_exceeded:
+            raise _UnverifiableError(
+                f"Lean process exceeded file size limit ({fsize_limit} bytes) while {label}",
+                failure_kind=FailureKind.FILE_SIZE_LIMIT,
+            )
+        if outcome.timed_out:
+            raise _UnverifiableError(
+                f"Lean process timed out after {call_timeout:g}s while {label}",
+                failure_kind=FailureKind.TIMEOUT,
+            )
+        if outcome.cpu_limit_exceeded:
+            raise _UnverifiableError(
+                f"Lean process timed out (CPU limit {cpu_limit}s) while {label}",
+                failure_kind=FailureKind.TIMEOUT,
+            )
+
+        if outcome.returncode != 0:
+            details = (outcome.stderr or outcome.stdout).strip()
             if self._mathlib_root is None and "unknown module prefix 'Mathlib'" in details:
                 raise _UnverifiableError(
-                    "Mathlib is unavailable. Pass --mathlib-root with a trusted pinned build."
+                    "Mathlib is unavailable. Pass --mathlib-root with a trusted pinned build.",
+                    failure_kind=FailureKind.MATHLIB_UNAVAILABLE,
                 )
-            snippet = details[:600] if details else f"exit code {returncode}"
+            snippet = details[:600] if details else f"exit code {outcome.returncode}"
             if failure_is_unverifiable:
                 raise _UnverifiableError(f"Lean checker error while {label}: {snippet}")
             raise _VerificationFailure(f"Lean failed while {label}: {snippet}")
-        return stdout
+        return outcome.stdout
 
 
 def _cleanup_tempdir_obj(tempdir: tempfile.TemporaryDirectory[str]) -> None:
@@ -1561,7 +1730,8 @@ def _index_candidates(
 
 
 def _file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest, _ = stream_file_sha256(path)
+    return digest
 
 
 def _verify_olean_digests(entries: list[_OleanEntry]) -> None:
@@ -1583,53 +1753,10 @@ def _verify_olean_digests(entries: list[_OleanEntry]) -> None:
 
 def _check_session_deadline(session: _VerificationSession) -> None:
     if time.monotonic() >= session.deadline:
-        raise _UnverifiableError(_BUDGET_EXHAUSTED_MARKER)
-
-
-def _kill_process_group(proc: subprocess.Popen[str]) -> None:
-    killpg = getattr(os, "killpg", None)
-    sigkill = getattr(signal, "SIGKILL", None)
-    if callable(killpg) and isinstance(sigkill, int):
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            killpg(proc.pid, sigkill)
-    if proc.poll() is None:
-        with contextlib.suppress(OSError):
-            proc.kill()
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=5.0)
-
-
-def _copy_regular_file_nofollow(
-    src: Path,
-    dst: Path,
-    *,
-    root_dir: Path,
-    rel_path: str,
-) -> None:
-    if src.is_symlink() or not src.is_file():
-        raise _VerificationFailure(f"Lean did not produce expected regular olean for '{rel_path}'")
-    resolved_src = src.resolve()
-    resolved_root = root_dir.resolve()
-    if not resolved_src.is_relative_to(resolved_root):
-        raise _VerificationFailure(f"compiled olean for '{rel_path}' escaped output directory")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(src, flags)
-    except OSError as error:
-        raise _VerificationFailure(
-            f"failed to open compiled olean for '{rel_path}': {error}"
-        ) from error
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise _VerificationFailure(f"compiled olean for '{rel_path}' is not a regular file")
-        with os.fdopen(fd, "rb") as reader:
-            fd = -1
-            data = reader.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    dst.write_bytes(data)
+        raise _UnverifiableError(
+            _BUDGET_EXHAUSTED_MARKER,
+            failure_kind=FailureKind.BUDGET_EXHAUSTED,
+        )
 
 
 def _wrap_with_os_sandbox(
@@ -1640,14 +1767,28 @@ def _wrap_with_os_sandbox(
     sysroot: Path,
     library_paths: tuple[Path, ...] = (),
     allow_unsandboxed: bool = False,
+    extra_ro_paths: tuple[Path, ...] = (),
+    exec_path: Path | None = None,
+    tmpfs_size_bytes: int = DEFAULT_MAX_TMPFS_BYTES,
+    tmpfs_dirs: tuple[Path, ...] = (),
 ) -> tuple[str, ...]:
-    """Run untrusted Lean compilation in an OS sandbox (fail closed unless opted out)."""
+    """Run untrusted Lean compilation or kernel replay in an OS sandbox (fail closed)."""
+    resolved_exec: Path | None = None
+    if exec_path is not None:
+        resolved_exec = exec_path.resolve()
+    elif args:
+        candidate_exec = Path(args[0])
+        if candidate_exec.is_absolute():
+            resolved_exec = candidate_exec.resolve()
+
     if sys.platform == "darwin" and shutil.which("sandbox-exec") is not None:
         profile = _macos_seatbelt_profile(
             writable_dir=writable_dir,
             ro_deps_dir=ro_deps_dir,
             sysroot=sysroot,
             library_paths=library_paths,
+            extra_ro_paths=extra_ro_paths,
+            exec_path=resolved_exec,
         )
         return ("sandbox-exec", "-p", profile, *args)
     if sys.platform.startswith("linux") and shutil.which("bwrap") is not None:
@@ -1665,6 +1806,8 @@ def _wrap_with_os_sandbox(
             "/dev",
             "--proc",
             "/proc",
+            "--size",
+            str(tmpfs_size_bytes),
             "--tmpfs",
             "/tmp",
         ]
@@ -1673,32 +1816,31 @@ def _wrap_with_os_sandbox(
                 bwrap_args.extend(("--symlink", os.readlink(system_path), system_path))
             elif os.path.exists(system_path):
                 bwrap_args.extend(("--ro-bind", system_path, system_path))
-        ro_deps_real = str(ro_deps_dir.resolve())
+        ro_paths: list[Path] = [
+            sysroot.resolve(),
+            *(lib.resolve() for lib in library_paths),
+            ro_deps_dir.resolve(),
+            *(path.resolve() for path in extra_ro_paths),
+        ]
+        seen_ro: set[str] = set()
+        for ro_path in ro_paths:
+            ro_real = str(ro_path)
+            if ro_real not in seen_ro:
+                seen_ro.add(ro_real)
+                bwrap_args.extend(("--ro-bind", ro_real, ro_real))
         writable_real = str(writable_dir.resolve())
-        sysroot_real = str(sysroot.resolve())
-        for library in library_paths:
-            bwrap_args.extend(("--ro-bind", str(library), str(library)))
-        bwrap_args.extend(
-            (
-                "--ro-bind",
-                sysroot_real,
-                sysroot_real,
-                "--ro-bind",
-                ro_deps_real,
-                ro_deps_real,
-                "--bind",
-                writable_real,
-                writable_real,
-                "--",
-                *args,
-            )
-        )
+        bwrap_args.extend(("--bind", writable_real, writable_real))
+        for tmpfs_dir in tmpfs_dirs:
+            tmpfs_real = str(tmpfs_dir.resolve())
+            bwrap_args.extend(("--size", str(tmpfs_size_bytes), "--tmpfs", tmpfs_real))
+        bwrap_args.extend(("--", *args))
         return tuple(bwrap_args)
     if allow_unsandboxed:
         return args
     raise _UnverifiableError(
         "no OS sandbox available for untrusted Lean compilation "
-        "(install bubblewrap 'bwrap' on Linux or sandbox-exec on macOS)"
+        "(install bubblewrap 'bwrap' on Linux or sandbox-exec on macOS)",
+        failure_kind=FailureKind.SANDBOX_UNAVAILABLE,
     )
 
 
@@ -1708,22 +1850,47 @@ def _seatbelt_quote(path: Path) -> str:
 
 
 def _macos_seatbelt_profile(
-    *, writable_dir: Path, ro_deps_dir: Path, sysroot: Path, library_paths: tuple[Path, ...]
+    *,
+    writable_dir: Path,
+    ro_deps_dir: Path,
+    sysroot: Path,
+    library_paths: tuple[Path, ...],
+    extra_ro_paths: tuple[Path, ...] = (),
+    exec_path: Path | None = None,
 ) -> str:
-    # Deny-default Seatbelt profile restricting untrusted Lean elaboration:
-    # - Denies network access
-    # - Read access to the runtime, pinned libraries, upstream modules and work dir
+    # Deny-default Seatbelt profile (dev-only tier on macOS; production uses Linux bwrap+cgroups):
+    # - Denies network access and process-fork (prevents fork bombs & setsid escape)
+    # - Allows exec ONLY for the resolved target binary
+    # - Read access to runtime, pinned libraries, upstream modules, read-only source, and work dir
     # - Allows writing ONLY inside `writable_dir` and `/dev/null`
     writable_real = writable_dir.resolve()
-    readable = (sysroot.resolve(), *library_paths, ro_deps_dir.resolve(), writable_real)
-    read_rules = " ".join(f"(subpath {_seatbelt_quote(path)})" for path in readable)
+    readable: list[Path] = [
+        sysroot.resolve(),
+        *(lib.resolve() for lib in library_paths),
+        ro_deps_dir.resolve(),
+        *(path.resolve() for path in extra_ro_paths),
+        writable_real,
+    ]
+    unique_readable: list[Path] = []
+    seen_readable: set[Path] = set()
+    for path in readable:
+        if path not in seen_readable:
+            seen_readable.add(path)
+            unique_readable.append(path)
+    read_rules = " ".join(f"(subpath {_seatbelt_quote(path)})" for path in unique_readable)
+    exec_rule = (
+        f"(allow process-exec (literal {_seatbelt_quote(exec_path)}))"
+        if exec_path is not None
+        else "(allow process-exec)"
+    )
     return "\n".join(
         (
             "(version 1)",
             "(deny default)",
             '(import "bsd.sb")',
             "(deny network*)",
-            "(allow process-exec process-fork)",
+            "(deny process-fork)",
+            exec_rule,
             f"(allow file-read* {read_rules})",
             f'(allow file-write* (subpath {_seatbelt_quote(writable_real)}) (literal "/dev/null"))',
         )
@@ -1744,7 +1911,8 @@ def _require_matching_toolchain(pinned: str, local_version: str) -> None:
     if normalized != local_version:
         raise _UnverifiableError(
             f"toolchain mismatch: artifact pins '{pinned}' (version {normalized}), "
-            f"local Lean is {local_version}"
+            f"local Lean is {local_version}",
+            failure_kind=FailureKind.TOOLCHAIN_MISMATCH,
         )
 
 
