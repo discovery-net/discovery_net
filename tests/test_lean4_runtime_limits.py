@@ -251,6 +251,172 @@ def test_v08_linux_cgroup_root_fails_closed_when_unavailable(tmp_path: Path) -> 
     assert exc_info.value.failure_kind is FailureKind.SANDBOX_UNAVAILABLE
 
 
+def _python_sandbox_spec(
+    ro_dir: Path,
+    rw_dir: Path,
+) -> tuple[str, SandboxPaths, dict[str, str]]:
+    python_exe = Path(sys.executable).resolve()
+    python_sysroot = Path(sys.base_prefix).resolve()
+    extra_ro = () if python_exe.is_relative_to(python_sysroot) else (python_exe.parent,)
+    paths = SandboxPaths(
+        writable_dir=rw_dir,
+        ro_deps_dir=ro_dir,
+        sysroot=python_sysroot,
+        extra_ro_paths=extra_ro,
+    )
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    ld_library_path = os.environ.get("LD_LIBRARY_PATH")
+    if ld_library_path:
+        env["LD_LIBRARY_PATH"] = ld_library_path
+    return str(python_exe), paths, env
+
+
+def _assert_linux_bwrap_isolation(
+    *,
+    python_exe: str,
+    sandbox_paths: SandboxPaths,
+    sandbox_env: dict[str, str],
+    cgroup_root: Path,
+    ro_dir: Path,
+    rw_dir: Path,
+    secret_file: Path,
+) -> None:
+    ro_file = ro_dir / "input.txt"
+    ro_file.write_text("allowed", encoding="utf-8")
+    isolation_script = (
+        "import os, pathlib, socket\n"
+        "assert os.getpid() <= 2, f'unexpected pid {os.getpid()}'\n"
+        f"assert pathlib.Path({str(ro_file)!r}).read_text() == 'allowed'\n"
+        f"assert not pathlib.Path({str(secret_file)!r}).exists(), 'host secret leaked'\n"
+        "try:\n"
+        f"    pathlib.Path({str(ro_dir / 'escape.txt')!r}).write_text('x')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('ro_deps_dir was writable')\n"
+        "sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "try:\n"
+        "    sock.connect(('192.0.2.1', 80))\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('network namespace was not isolated')\n"
+        "finally:\n"
+        "    sock.close()\n"
+        f"pathlib.Path({str(rw_dir / 'ok.txt')!r}).write_text('written')\n"
+        "print('isolated')\n"
+    )
+    args = wrap_with_os_sandbox(
+        (python_exe, "-c", isolation_script),
+        paths=sandbox_paths,
+        allow_unsandboxed=False,
+    )
+    out = run_lean_process(
+        ProcessRunRequest(
+            args=args,
+            cwd=rw_dir,
+            env=sandbox_env,
+            label="live linux sandbox isolation",
+            timeout_seconds=10.0,
+            deadline=None,
+            failure_is_unverifiable=True,
+            cgroup_root=cgroup_root,
+        )
+    )
+    assert "isolated" in out
+    assert (rw_dir / "ok.txt").read_text(encoding="utf-8") == "written"
+
+
+def _assert_linux_cgroup_memory_limit(
+    *,
+    python_exe: str,
+    sandbox_paths: SandboxPaths,
+    sandbox_env: dict[str, str],
+    cgroup_root: Path,
+    rw_dir: Path,
+) -> None:
+    oom_script = (
+        "buf = bytearray(128 * 1024 * 1024)\n"
+        "for offset in range(0, len(buf), 4096):\n"
+        "    buf[offset] = 1\n"
+        "print('unexpected_survival')\n"
+    )
+    oom_args = wrap_with_os_sandbox(
+        (python_exe, "-c", oom_script),
+        paths=sandbox_paths,
+        allow_unsandboxed=False,
+    )
+    with pytest.raises(UnverifiableError) as oom_exc:
+        run_lean_process(
+            ProcessRunRequest(
+                args=oom_args,
+                cwd=rw_dir,
+                env=sandbox_env,
+                label="live linux cgroup memory limit",
+                timeout_seconds=10.0,
+                deadline=None,
+                failure_is_unverifiable=True,
+                memory_max_bytes=48 * 1024 * 1024,
+                cgroup_root=cgroup_root,
+            )
+        )
+    assert oom_exc.value.failure_kind is FailureKind.OOM_KILL
+
+
+def _assert_linux_cgroup_pids_limit(
+    *,
+    python_exe: str,
+    sandbox_paths: SandboxPaths,
+    sandbox_env: dict[str, str],
+    cgroup_root: Path,
+    rw_dir: Path,
+) -> None:
+    pids_script = (
+        "import os, time\n"
+        "children = []\n"
+        "hit_limit = False\n"
+        "try:\n"
+        "    for _ in range(20):\n"
+        "        try:\n"
+        "            pid = os.fork()\n"
+        "        except OSError:\n"
+        "            hit_limit = True\n"
+        "            break\n"
+        "        if pid == 0:\n"
+        "            time.sleep(2)\n"
+        "            os._exit(0)\n"
+        "        children.append(pid)\n"
+        "finally:\n"
+        "    for pid in children:\n"
+        "        try:\n"
+        "            os.kill(pid, 9)\n"
+        "            os.waitpid(pid, 0)\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "assert hit_limit, f'expected pids.max limit, forked {len(children)}'\n"
+        "print('pids_enforced')\n"
+    )
+    pids_args = wrap_with_os_sandbox(
+        (python_exe, "-c", pids_script),
+        paths=sandbox_paths,
+        allow_unsandboxed=False,
+    )
+    pids_out = run_lean_process(
+        ProcessRunRequest(
+            args=pids_args,
+            cwd=rw_dir,
+            env=sandbox_env,
+            label="live linux cgroup pids limit",
+            timeout_seconds=10.0,
+            deadline=None,
+            failure_is_unverifiable=True,
+            max_pids=8,
+            cgroup_root=cgroup_root,
+        )
+    )
+    assert "pids_enforced" in pids_out
+
+
 def test_v08_live_linux_sandbox_and_cgroup_enforcement(tmp_path: Path) -> None:
     """V08: On Linux CI (when DISCOVERY_NET_REQUIRE_LINUX_SANDBOX=1), prove real bwrap + cgroup."""
     require_linux = os.environ.get("DISCOVERY_NET_REQUIRE_LINUX_SANDBOX") == "1"
@@ -268,21 +434,30 @@ def test_v08_live_linux_sandbox_and_cgroup_enforcement(tmp_path: Path) -> None:
     rw_dir = tmp_path / "rw"
     ro_dir.mkdir()
     rw_dir.mkdir()
-    args = wrap_with_os_sandbox(
-        (sys.executable, "-c", "import socket; s=socket.socket(); print('isolated')"),
-        paths=SandboxPaths(writable_dir=rw_dir, ro_deps_dir=ro_dir, sysroot=Path("/usr")),
-        allow_unsandboxed=False,
+    secret_file = tmp_path / "host_secret.txt"
+    secret_file.write_text("top-secret", encoding="utf-8")
+
+    python_exe, sandbox_paths, sandbox_env = _python_sandbox_spec(ro_dir, rw_dir)
+    _assert_linux_bwrap_isolation(
+        python_exe=python_exe,
+        sandbox_paths=sandbox_paths,
+        sandbox_env=sandbox_env,
+        cgroup_root=cgroup_root,
+        ro_dir=ro_dir,
+        rw_dir=rw_dir,
+        secret_file=secret_file,
     )
-    out = run_lean_process(
-        ProcessRunRequest(
-            args=args,
-            cwd=rw_dir,
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-            label="live linux sandbox smoke",
-            timeout_seconds=10.0,
-            deadline=None,
-            failure_is_unverifiable=True,
-            cgroup_root=cgroup_root,
-        )
+    _assert_linux_cgroup_memory_limit(
+        python_exe=python_exe,
+        sandbox_paths=sandbox_paths,
+        sandbox_env=sandbox_env,
+        cgroup_root=cgroup_root,
+        rw_dir=rw_dir,
     )
-    assert "isolated" in out
+    _assert_linux_cgroup_pids_limit(
+        python_exe=python_exe,
+        sandbox_paths=sandbox_paths,
+        sandbox_env=sandbox_env,
+        cgroup_root=cgroup_root,
+        rw_dir=rw_dir,
+    )
