@@ -15,8 +15,15 @@ MATHLIB_REVISIONS: Final = {"4.36.0": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
 
 @dataclass(frozen=True, slots=True)
 class MathlibInstallation:
-    libraries: tuple[Path, ...]
-    reserved_roots: frozenset[str]
+    libraries: tuple[Path, ...] = ()
+    reserved_roots: frozenset[str] = frozenset()
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.libraries)
+
+
+EMPTY_MATHLIB: Final = MathlibInstallation()
 
 
 def _check_revision(checkout: Path, expected: str) -> None:
@@ -31,6 +38,14 @@ def _check_revision(checkout: Path, expected: str) -> None:
     if diff.returncode == 1:
         raise ValueError(f"tracked files differ from the pinned revision in {checkout}")
     diff.check_returncode()
+
+
+def _collect_library_roots(library: Path, roots: set[str]) -> None:
+    if library.resolve(strict=True) != library:
+        raise ValueError(f"expected a local Mathlib build directory: {library}")
+    for entry in library.iterdir():
+        if entry.is_dir() or entry.suffix == ".olean":
+            roots.add(entry.stem.casefold())
 
 
 def load_mathlib(root: Path, lean_version: str) -> MathlibInstallation:
@@ -56,9 +71,5 @@ def load_mathlib(root: Path, lean_version: str) -> MathlibInstallation:
             libraries.append(library)
     roots: set[str] = set()
     for library in libraries:
-        if library.resolve(strict=True) != library:
-            raise ValueError(f"expected a local Mathlib build directory: {library}")
-        for entry in library.iterdir():
-            if entry.is_dir() or entry.suffix == ".olean":
-                roots.add(entry.stem.casefold())
+        _collect_library_roots(library, roots)
     return MathlibInstallation(tuple(libraries), frozenset(roots))

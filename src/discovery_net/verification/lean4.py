@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Final, final
 
 from discovery_net.indexing import KnowledgeGraphIndex
-from discovery_net.knowledge_graph import ArtifactRef, Contribution, ContributionKind, LeanRole
+from discovery_net.knowledge_graph import (
+    ArtifactRef,
+    Contribution,
+    ContributionKind,
+    LeanRole,
+    LeanSpec,
+)
 from discovery_net.ledger.reader import ArtifactLedgerSnapshot
 from discovery_net.verification.certificates import (
     ContributionLookup,
@@ -29,6 +35,8 @@ from discovery_net.verification.certificates import (
 )
 from discovery_net.verification.checker import (
     CheckerExecutionContext,
+    ProofCheckInputs,
+    StatementCheckInputs,
     build_context_request,
     build_proof_request,
     build_statement_request,
@@ -49,6 +57,7 @@ from discovery_net.verification.compiler import (
 from discovery_net.verification.process_limits import BUDGET_EXHAUSTED_MARKER, check_deadline
 from discovery_net.verification.sandbox import SandboxPaths, wrap_with_os_sandbox
 from discovery_net.verification.toolchain import (
+    ToolchainBuildRequest,
     ToolchainInfo,
     build_toolchain_info,
     require_matching_toolchain,
@@ -132,6 +141,67 @@ class _AssumptionEval:
     hit_cycle: bool
 
 
+@dataclass(slots=True)
+class _AssumptionBucket:
+    discharged: list[ArtifactRef]
+    undischarged: list[ArtifactRef]
+    refuted: list[ArtifactRef]
+    inconclusive: list[str]
+    hit_cycle: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _StatementDischargeContext:
+    reference: ArtifactRef
+    contribution: Contribution
+    node: VerifiedNode
+    dep_eval: _AssumptionEval
+    refute_cycle: bool
+    refute_inc: str | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _CandidateSearchSpec:
+    assumed_ref: ArtifactRef
+    candidates: tuple[ArtifactRef, ...]
+    cache: dict[ArtifactRef, bool]
+    kind_label: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _NodeBuildInputs:
+    reference: ArtifactRef
+    contribution: Contribution
+    dep_nodes: list[VerifiedNode]
+    assumption_nodes: list[VerifiedNode]
+    target_node: VerifiedNode | None
+    toolchain: ToolchainInfo
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ReplayInputs:
+    contribution: Contribution
+    dep_oleans: tuple[OleanEntry, ...]
+    self_oleans: tuple[OleanEntry, ...]
+    target_node: VerifiedNode | None
+    trusted_artifact_dir: Path
+    checker_work_dir: Path
+    toolchain: ToolchainInfo
+    deadline: float
+    transitive_assumptions: tuple[ArtifactRef, ...]
+    assumption_decl_names: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ResultFields:
+    axioms: tuple[str, ...] = ()
+    undischarged_assumptions: tuple[ArtifactRef, ...] = ()
+    discharged_assumptions: tuple[ArtifactRef, ...] = ()
+    refuted_assumptions: tuple[ArtifactRef, ...] = ()
+    reason: str | None = None
+    failure_kind: FailureKind | None = None
+
+
 @final
 class LeanVerifier:
     """Verifies Lean 4 contributions via isolated compilation and kernel replay."""
@@ -155,20 +225,7 @@ class LeanVerifier:
         allow_unsandboxed: bool = False,
         resource_policy: ResourcePolicy | None = None,
     ) -> None:
-        """Configure a lazy Lean 4 verifier without probing the host toolchain yet.
-
-        Args:
-            lean_binary: Executable name or path to Lean 4.
-            mathlib_root: Optional root directory of a pinned Mathlib checkout.
-            timeout_seconds: Per-subprocess wall/CPU timeout in seconds.
-            total_timeout_seconds: Shared overall verification session budget in seconds.
-            allow_unsandboxed: Permit unsandboxed execution when no OS sandbox exists.
-            resource_policy: Optional typed policy overriding the legacy keyword defaults.
-
-        Raises:
-            ValueError: If `lean_binary` is blank or timeout values are invalid.
-            TypeError: If `allow_unsandboxed` is not a bool.
-        """
+        """Configure a lazy Lean 4 verifier without probing the host toolchain yet."""
         if not isinstance(lean_binary, str) or not lean_binary.strip():
             raise ValueError("lean_binary must not be blank")
         self._policy = (
@@ -279,14 +336,15 @@ class LeanVerifier:
             )
             return node, None
         except VerificationFailure as error:
-            return None, _result(reference, spec, VerificationStatus.FAILED, reason=str(error))
+            return None, _result(
+                reference, spec, VerificationStatus.FAILED, _ResultFields(reason=str(error))
+            )
         except UnverifiableError as error:
             return None, _result(
                 reference,
                 spec,
                 VerificationStatus.UNVERIFIABLE,
-                reason=str(error),
-                failure_kind=error.failure_kind,
+                _ResultFields(reason=str(error), failure_kind=error.failure_kind),
             )
         # lint-reason: preserve baseline fail-closed UNVERIFIABLE boundary
         except Exception as error:
@@ -294,8 +352,10 @@ class LeanVerifier:
                 reference,
                 spec,
                 VerificationStatus.UNVERIFIABLE,
-                reason=f"unexpected verifier error: {error}",
-                failure_kind=FailureKind.OPERATIONAL_ERROR,
+                _ResultFields(
+                    reason=f"unexpected verifier error: {error}",
+                    failure_kind=FailureKind.OPERATIONAL_ERROR,
+                ),
             )
 
     def _finalize_verified_node(
@@ -326,17 +386,10 @@ class LeanVerifier:
                 discharge_stack=discharge_stack,
             )
         except UnverifiableError as error:
-            return (
-                _result(
-                    reference,
-                    spec,
-                    VerificationStatus.UNVERIFIABLE,
-                    axioms=node.axioms,
-                    reason=str(error),
-                    failure_kind=error.failure_kind,
-                ),
-                False,
+            fields = _ResultFields(
+                axioms=node.axioms, reason=str(error), failure_kind=error.failure_kind
             )
+            return _result(reference, spec, VerificationStatus.UNVERIFIABLE, fields), False
 
     def _finalize_non_statement_result(
         self,
@@ -355,7 +408,7 @@ class LeanVerifier:
             else VerificationStatus.VERIFIED
         )
         if not node.transitive_assumptions:
-            outcome = _result(reference, spec, base_status, axioms=node.axioms)
+            outcome = _result(reference, spec, base_status, _ResultFields(axioms=node.axioms))
             session.result_cache[reference] = outcome
             return outcome, False
         evaluated = self._evaluate_assumptions(
@@ -378,37 +431,33 @@ class LeanVerifier:
         discharge_stack: frozenset[ArtifactRef],
     ) -> tuple[VerificationResult, bool]:
         assert contribution.lean is not None
-        spec = contribution.lean
         is_refuted, refute_cycle, refute_inc = self._is_assumption_refuted(
             assumed_ref=reference,
             session=session,
             discharge_stack=discharge_stack,
         )
         if is_refuted:
-            failed = _result(
-                reference,
-                spec,
-                VerificationStatus.FAILED,
+            fields = _ResultFields(
                 axioms=node.axioms,
                 refuted_assumptions=(reference,),
                 reason=f"statement '{reference}' was refuted",
             )
+            failed = _result(reference, contribution.lean, VerificationStatus.FAILED, fields)
             session.result_cache[reference] = failed
             return failed, False
         dep_eval = self._evaluate_statement_deps(node, session, discharge_stack)
-        early = _early_statement_dep_outcome(reference, spec, node, dep_eval, refute_cycle, session)
-        if early is not None:
-            return early
-        return self._resolve_statement_discharge(
+        stmt_ctx = _StatementDischargeContext(
             reference=reference,
             contribution=contribution,
             node=node,
             dep_eval=dep_eval,
             refute_cycle=refute_cycle,
             refute_inc=refute_inc,
-            session=session,
-            discharge_stack=discharge_stack,
         )
+        early = _early_statement_dep_outcome(stmt_ctx, session)
+        if early is not None:
+            return early
+        return self._resolve_statement_discharge(stmt_ctx, session, discharge_stack)
 
     def _evaluate_statement_deps(
         self,
@@ -426,81 +475,75 @@ class LeanVerifier:
 
     def _resolve_statement_discharge(
         self,
-        *,
-        reference: ArtifactRef,
-        contribution: Contribution,
-        node: VerifiedNode,
-        dep_eval: _AssumptionEval,
-        refute_cycle: bool,
-        refute_inc: str | None,
+        stmt_ctx: _StatementDischargeContext,
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
     ) -> tuple[VerificationResult, bool]:
-        assert contribution.lean is not None
-        spec = contribution.lean
-        base_cycle = refute_cycle or dep_eval.hit_cycle
-        if refute_inc is not None:
+        assert stmt_ctx.contribution.lean is not None
+        spec = stmt_ctx.contribution.lean
+        base_cycle = stmt_ctx.refute_cycle or stmt_ctx.dep_eval.hit_cycle
+        fields = _ResultFields(
+            axioms=stmt_ctx.node.axioms,
+            discharged_assumptions=stmt_ctx.dep_eval.discharged,
+        )
+        if stmt_ctx.refute_inc is not None:
             return (
                 _result(
-                    reference,
+                    stmt_ctx.reference,
                     spec,
                     VerificationStatus.UNVERIFIABLE,
-                    axioms=node.axioms,
-                    discharged_assumptions=dep_eval.discharged,
-                    reason=refute_inc,
+                    _ResultFields(
+                        axioms=fields.axioms,
+                        discharged_assumptions=fields.discharged_assumptions,
+                        reason=stmt_ctx.refute_inc,
+                    ),
                 ),
                 base_cycle,
             )
-        if contribution.kind is ContributionKind.AXIOM:
+        if stmt_ctx.contribution.kind is ContributionKind.AXIOM:
             return _cache_if_acyclic(
-                reference,
-                _result(
-                    reference,
-                    spec,
-                    VerificationStatus.WELL_FORMED,
-                    axioms=node.axioms,
-                    discharged_assumptions=dep_eval.discharged,
-                ),
+                stmt_ctx.reference,
+                _result(stmt_ctx.reference, spec, VerificationStatus.WELL_FORMED, fields),
                 base_cycle,
                 session,
             )
+        return self._finalize_non_axiom_statement(
+            stmt_ctx, fields, base_cycle, session, discharge_stack
+        )
+
+    def _finalize_non_axiom_statement(
+        self,
+        stmt_ctx: _StatementDischargeContext,
+        fields: _ResultFields,
+        base_cycle: bool,
+        session: _VerificationSession,
+        discharge_stack: frozenset[ArtifactRef],
+    ) -> tuple[VerificationResult, bool]:
+        assert stmt_ctx.contribution.lean is not None
+        spec = stmt_ctx.contribution.lean
         is_discharged, dis_cycle, dis_inc = self._is_assumption_discharged(
-            assumed_ref=reference,
+            assumed_ref=stmt_ctx.reference,
             session=session,
             discharge_stack=discharge_stack,
         )
         hit_cycle = base_cycle or dis_cycle
         if is_discharged:
-            verified = _result(
-                reference,
-                spec,
-                VerificationStatus.VERIFIED,
-                axioms=node.axioms,
-                discharged_assumptions=dep_eval.discharged,
-            )
-            session.result_cache[reference] = verified
+            verified = _result(stmt_ctx.reference, spec, VerificationStatus.VERIFIED, fields)
+            session.result_cache[stmt_ctx.reference] = verified
             return verified, False
         if dis_inc is not None:
+            inc_fields = _ResultFields(
+                axioms=fields.axioms,
+                discharged_assumptions=fields.discharged_assumptions,
+                reason=dis_inc,
+            )
             return (
-                _result(
-                    reference,
-                    spec,
-                    VerificationStatus.UNVERIFIABLE,
-                    axioms=node.axioms,
-                    discharged_assumptions=dep_eval.discharged,
-                    reason=dis_inc,
-                ),
+                _result(stmt_ctx.reference, spec, VerificationStatus.UNVERIFIABLE, inc_fields),
                 hit_cycle,
             )
         return _cache_if_acyclic(
-            reference,
-            _result(
-                reference,
-                spec,
-                VerificationStatus.WELL_FORMED,
-                axioms=node.axioms,
-                discharged_assumptions=dep_eval.discharged,
-            ),
+            stmt_ctx.reference,
+            _result(stmt_ctx.reference, spec, VerificationStatus.WELL_FORMED, fields),
             hit_cycle,
             session,
         )
@@ -512,75 +555,57 @@ class LeanVerifier:
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
     ) -> _AssumptionEval:
-        discharged: list[ArtifactRef] = []
-        undischarged: list[ArtifactRef] = []
-        refuted: list[ArtifactRef] = []
-        inconclusive: list[str] = []
-        hit_cycle = False
+        bucket = _AssumptionBucket([], [], [], [])
         for assumed_ref in assumptions:
             check_deadline(session.deadline)
-            hit_cycle = self._classify_one_assumption(
-                assumed_ref=assumed_ref,
-                session=session,
-                discharge_stack=discharge_stack,
-                discharged=discharged,
-                undischarged=undischarged,
-                refuted=refuted,
-                inconclusive=inconclusive,
-                hit_cycle=hit_cycle,
-            )
+            self._classify_one_assumption(assumed_ref, session, discharge_stack, bucket)
         return _AssumptionEval(
-            tuple(discharged),
-            tuple(undischarged),
-            tuple(refuted),
-            tuple(inconclusive),
-            hit_cycle,
+            tuple(bucket.discharged),
+            tuple(bucket.undischarged),
+            tuple(bucket.refuted),
+            tuple(bucket.inconclusive),
+            bucket.hit_cycle,
         )
 
     def _classify_one_assumption(
         self,
-        *,
         assumed_ref: ArtifactRef,
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
-        discharged: list[ArtifactRef],
-        undischarged: list[ArtifactRef],
-        refuted: list[ArtifactRef],
-        inconclusive: list[str],
-        hit_cycle: bool,
-    ) -> bool:
+        bucket: _AssumptionBucket,
+    ) -> None:
         assumed_contrib = session.lookup.get(assumed_ref)
         if assumed_contrib is None:
-            undischarged.append(assumed_ref)
-            return hit_cycle
+            bucket.undischarged.append(assumed_ref)
+            return
         is_refuted, refute_cycle, refute_inc = self._is_assumption_refuted(
             assumed_ref=assumed_ref,
             session=session,
             discharge_stack=discharge_stack,
         )
-        hit_cycle = hit_cycle or refute_cycle
+        bucket.hit_cycle = bucket.hit_cycle or refute_cycle
         if is_refuted:
-            refuted.append(assumed_ref)
-            return hit_cycle
+            bucket.refuted.append(assumed_ref)
+            return
         if refute_inc is not None:
-            inconclusive.append(refute_inc)
-            undischarged.append(assumed_ref)
-            return hit_cycle
+            bucket.inconclusive.append(refute_inc)
+            bucket.undischarged.append(assumed_ref)
+            return
         if assumed_contrib.kind is ContributionKind.AXIOM:
-            undischarged.append(assumed_ref)
-            return hit_cycle
+            bucket.undischarged.append(assumed_ref)
+            return
         is_discharged, dis_cycle, dis_inc = self._is_assumption_discharged(
             assumed_ref=assumed_ref,
             session=session,
             discharge_stack=discharge_stack,
         )
+        bucket.hit_cycle = bucket.hit_cycle or dis_cycle
         if is_discharged:
-            discharged.append(assumed_ref)
-            return hit_cycle or dis_cycle
+            bucket.discharged.append(assumed_ref)
+            return
         if dis_inc is not None:
-            inconclusive.append(dis_inc)
-        undischarged.append(assumed_ref)
-        return hit_cycle or dis_cycle
+            bucket.inconclusive.append(dis_inc)
+        bucket.undischarged.append(assumed_ref)
 
     def _is_assumption_refuted(
         self,
@@ -589,14 +614,13 @@ class LeanVerifier:
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
     ) -> tuple[bool, bool, str | None]:
-        return self._search_candidates(
+        spec = _CandidateSearchSpec(
             assumed_ref=assumed_ref,
             candidates=session.refutations_by_target.get(assumed_ref, ()),
             cache=session.statement_refuted_cache,
             kind_label="refutation",
-            session=session,
-            discharge_stack=discharge_stack,
         )
+        return self._search_candidates(spec, session, discharge_stack)
 
     def _is_assumption_discharged(
         self,
@@ -605,49 +629,44 @@ class LeanVerifier:
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
     ) -> tuple[bool, bool, str | None]:
-        return self._search_candidates(
+        spec = _CandidateSearchSpec(
             assumed_ref=assumed_ref,
             candidates=session.proofs_by_target.get(assumed_ref, ()),
             cache=session.statement_discharged_cache,
             kind_label="proof",
-            session=session,
-            discharge_stack=discharge_stack,
         )
+        return self._search_candidates(spec, session, discharge_stack)
 
     def _search_candidates(
         self,
-        *,
-        assumed_ref: ArtifactRef,
-        candidates: tuple[ArtifactRef, ...],
-        cache: dict[ArtifactRef, bool],
-        kind_label: str,
+        spec: _CandidateSearchSpec,
         session: _VerificationSession,
         discharge_stack: frozenset[ArtifactRef],
     ) -> tuple[bool, bool, str | None]:
-        cached = cache.get(assumed_ref)
+        cached = spec.cache.get(spec.assumed_ref)
         if cached is not None:
             return cached, False, None
         hit_cycle = False
         first_inconclusive: str | None = None
-        for candidate_ref in candidates:
+        for candidate_ref in spec.candidates:
             check_deadline(session.deadline)
             if candidate_ref in discharge_stack:
                 hit_cycle = True
                 continue
             cand_result, cand_cycle = self._run_one_candidate(
-                candidate_ref, assumed_ref, session, discharge_stack
+                candidate_ref, spec.assumed_ref, session, discharge_stack
             )
             if cand_result is None:
                 continue
             if cand_result.status is VerificationStatus.VERIFIED:
-                cache[assumed_ref] = True
+                spec.cache[spec.assumed_ref] = True
                 return True, False, None
             first_inconclusive = _capture_candidate_inconclusive(
-                cand_result, candidate_ref, assumed_ref, kind_label, first_inconclusive
+                cand_result, candidate_ref, spec.assumed_ref, spec.kind_label, first_inconclusive
             )
             hit_cycle = hit_cycle or cand_cycle
         if not hit_cycle and first_inconclusive is None:
-            cache[assumed_ref] = False
+            spec.cache[spec.assumed_ref] = False
         return False, hit_cycle, first_inconclusive
 
     def _run_one_candidate(
@@ -699,13 +718,15 @@ class LeanVerifier:
         assumption_nodes = self._verify_assumptions(spec.assumptions, session, next_stack)
         target_node = self._verify_target(reference, contribution, session, next_stack)
         node = self._compile_and_replay_single(
-            reference=reference,
-            contribution=contribution,
-            dep_nodes=dep_nodes,
-            assumption_nodes=assumption_nodes,
-            target_node=target_node,
-            toolchain=toolchain,
-            session=session,
+            _NodeBuildInputs(
+                reference=reference,
+                contribution=contribution,
+                dep_nodes=dep_nodes,
+                assumption_nodes=assumption_nodes,
+                target_node=target_node,
+                toolchain=toolchain,
+            ),
+            session,
         )
         session.verified_cache[reference] = node
         return node
@@ -782,188 +803,137 @@ class LeanVerifier:
 
     def _compile_and_replay_single(
         self,
-        *,
-        reference: ArtifactRef,
-        contribution: Contribution,
-        dep_nodes: list[VerifiedNode],
-        assumption_nodes: list[VerifiedNode],
-        target_node: VerifiedNode | None,
-        toolchain: ToolchainInfo,
+        inputs: _NodeBuildInputs,
         session: _VerificationSession,
     ) -> VerifiedNode:
-        assert contribution.lean is not None
-        dep_oleans = collect_upstream_oleans(dep_nodes, assumption_nodes)
+        assert inputs.contribution.lean is not None
+        dep_oleans = collect_upstream_oleans(inputs.dep_nodes, inputs.assumption_nodes)
         transitive_assumptions, assumption_decl_names = _collect_assumption_metadata(
-            contribution.lean.assumptions, dep_nodes, assumption_nodes
+            inputs.contribution.lean.assumptions, inputs.dep_nodes, inputs.assumption_nodes
         )
-        slot_name = f"artifact_{len(session.verified_cache)}_{_safe_dir_label(reference)}"
+        slot_name = f"artifact_{len(session.verified_cache)}_{_safe_dir_label(inputs.reference)}"
         trusted_artifact_dir = session.trusted_store_dir / slot_name
         trusted_artifact_dir.mkdir(parents=True, exist_ok=True)
         self_oleans = compile_artifact_files(
-            contribution=contribution,
+            contribution=inputs.contribution,
             dep_oleans=dep_oleans,
             trusted_out_dir=trusted_artifact_dir / "compiled",
             context=CompileContext(
-                toolchain=toolchain,
+                toolchain=inputs.toolchain,
                 timeout_seconds=self._policy.timeout_seconds,
                 deadline=session.deadline,
                 wrap_sandbox=self._wrap_sandbox,
                 mathlib_configured=self._mathlib_root is not None,
             ),
         )
-        _verify_all_digests(dep_oleans, self_oleans, target_node)
-        return self._replay_in_checker(
-            contribution=contribution,
+        _verify_all_digests(dep_oleans, self_oleans, inputs.target_node)
+        replay = _ReplayInputs(
+            contribution=inputs.contribution,
             dep_oleans=dep_oleans,
             self_oleans=self_oleans,
-            target_node=target_node,
+            target_node=inputs.target_node,
             trusted_artifact_dir=trusted_artifact_dir,
             checker_work_dir=session.session_dir / f"check_{slot_name}",
-            toolchain=toolchain,
+            toolchain=inputs.toolchain,
             deadline=session.deadline,
             transitive_assumptions=transitive_assumptions,
             assumption_decl_names=assumption_decl_names,
         )
+        return self._replay_in_checker(replay)
 
-    def _replay_in_checker(
-        self,
-        *,
-        contribution: Contribution,
-        dep_oleans: tuple[OleanEntry, ...],
-        self_oleans: tuple[OleanEntry, ...],
-        target_node: VerifiedNode | None,
-        trusted_artifact_dir: Path,
-        checker_work_dir: Path,
-        toolchain: ToolchainInfo,
-        deadline: float,
-        transitive_assumptions: tuple[ArtifactRef, ...],
-        assumption_decl_names: frozenset[str],
-    ) -> VerifiedNode:
-        assert contribution.lean is not None
-        spec = contribution.lean
-        checker_work_dir.mkdir(parents=True, exist_ok=True)
+    def _replay_in_checker(self, replay: _ReplayInputs) -> VerifiedNode:
+        assert replay.contribution.lean is not None
+        spec = replay.contribution.lean
+        replay.checker_work_dir.mkdir(parents=True, exist_ok=True)
         context = CheckerExecutionContext(
-            toolchain=toolchain,
-            work_dir=checker_work_dir,
+            toolchain=replay.toolchain,
+            work_dir=replay.checker_work_dir,
             timeout_seconds=self._policy.timeout_seconds,
-            deadline=deadline,
+            deadline=replay.deadline,
             mathlib_configured=self._mathlib_root is not None,
         )
-        if spec.role is LeanRole.CONTEXT:
-            response = run_checker(
-                context=context,
-                payload=build_context_request(
-                    sysroot=toolchain.sysroot,
-                    dep_oleans=dep_oleans,
-                    self_oleans=self_oleans,
-                    allowed_assumptions=assumption_decl_names,
-                ),
-            )
-            return VerifiedNode(
-                role=spec.role,
-                declaration=None,
-                self_oleans=self_oleans,
-                dep_oleans=dep_oleans,
-                sealed_entrypoint_olean=None,
-                axioms=extract_axioms(response),
-                transitive_assumptions=transitive_assumptions,
-                assumption_decl_names=assumption_decl_names,
-            )
         if spec.role is LeanRole.STATEMENT:
-            return self._replay_statement(
-                contribution=contribution,
-                dep_oleans=dep_oleans,
-                self_oleans=self_oleans,
-                trusted_artifact_dir=trusted_artifact_dir,
-                context=context,
-                transitive_assumptions=transitive_assumptions,
-                assumption_decl_names=assumption_decl_names,
+            return self._replay_statement(replay, context)
+        if spec.role is LeanRole.CONTEXT:
+            payload = build_context_request(
+                sysroot=replay.toolchain.sysroot,
+                dep_oleans=replay.dep_oleans,
+                self_oleans=replay.self_oleans,
+                allowed_assumptions=replay.assumption_decl_names,
             )
-        assert spec.declaration is not None
-        response = run_checker(
-            context=context,
-            payload=build_proof_request(
-                sysroot=toolchain.sysroot,
-                role=spec.role,
-                declaration=spec.declaration,
-                dep_oleans=dep_oleans,
-                self_oleans=self_oleans,
-                target_node=target_node,
-                allowed_assumptions=assumption_decl_names,
-            ),
-        )
-        return VerifiedNode(
-            role=spec.role,
-            declaration=spec.declaration,
-            self_oleans=self_oleans,
-            dep_oleans=dep_oleans,
-            sealed_entrypoint_olean=None,
-            axioms=extract_axioms(response),
-            transitive_assumptions=transitive_assumptions,
-            assumption_decl_names=assumption_decl_names,
-        )
+            decl: str | None = None
+        else:
+            assert spec.declaration is not None
+            payload = build_proof_request(
+                ProofCheckInputs(
+                    sysroot=replay.toolchain.sysroot,
+                    role=spec.role,
+                    declaration=spec.declaration,
+                    dep_oleans=replay.dep_oleans,
+                    self_oleans=replay.self_oleans,
+                    target_node=replay.target_node,
+                    allowed_assumptions=replay.assumption_decl_names,
+                )
+            )
+            decl = spec.declaration
+        response = run_checker(context=context, payload=payload)
+        return _verified_node_from_replay(replay, decl, None, extract_axioms(response))
 
     def _replay_statement(
         self,
-        *,
-        contribution: Contribution,
-        dep_oleans: tuple[OleanEntry, ...],
-        self_oleans: tuple[OleanEntry, ...],
-        trusted_artifact_dir: Path,
+        replay: _ReplayInputs,
         context: CheckerExecutionContext,
-        transitive_assumptions: tuple[ArtifactRef, ...],
-        assumption_decl_names: frozenset[str],
     ) -> VerifiedNode:
-        assert contribution.lean is not None
-        spec = contribution.lean
+        assert replay.contribution.lean is not None
+        spec = replay.contribution.lean
         assert spec.declaration is not None
-        helper_oleans = self_oleans[:-1]
-        entrypoint_olean = self_oleans[-1]
-        sealed_out = trusted_artifact_dir / "sealed" / Path(spec.entrypoint).with_suffix(".olean")
+        helper_oleans = replay.self_oleans[:-1]
+        entrypoint_olean = replay.self_oleans[-1]
+        sealed_out = (
+            replay.trusted_artifact_dir / "sealed" / Path(spec.entrypoint).with_suffix(".olean")
+        )
         sealed_out.parent.mkdir(parents=True, exist_ok=True)
         verified_deps_dir = context.work_dir / "verified_deps_for_seal"
-        materialize_oleans(verified_deps_dir, (*dep_oleans, *helper_oleans))
+        materialize_oleans(verified_deps_dir, (*replay.dep_oleans, *helper_oleans))
         response = run_checker(
             context=context,
             payload=build_statement_request(
-                sysroot=context.toolchain.sysroot,
-                dep_oleans=dep_oleans,
-                helper_oleans=helper_oleans,
-                entrypoint_olean=entrypoint_olean,
-                declaration=spec.declaration,
-                sealed_out=sealed_out,
-                verified_deps_dir=verified_deps_dir,
-                allowed_assumptions=assumption_decl_names,
+                StatementCheckInputs(
+                    sysroot=context.toolchain.sysroot,
+                    dep_oleans=replay.dep_oleans,
+                    helper_oleans=helper_oleans,
+                    entrypoint_olean=entrypoint_olean,
+                    declaration=spec.declaration,
+                    sealed_out=sealed_out,
+                    verified_deps_dir=verified_deps_dir,
+                    allowed_assumptions=replay.assumption_decl_names,
+                )
             ),
         )
-        return VerifiedNode(
-            role=spec.role,
-            declaration=spec.declaration,
-            self_oleans=self_oleans,
-            dep_oleans=dep_oleans,
-            sealed_entrypoint_olean=OleanEntry(
-                module=entrypoint_olean.module,
-                path=sealed_out,
-                sha256=file_sha256(sealed_out),
-            ),
-            axioms=extract_axioms(response),
-            transitive_assumptions=transitive_assumptions,
-            assumption_decl_names=assumption_decl_names,
+        sealed = OleanEntry(
+            module=entrypoint_olean.module,
+            path=sealed_out,
+            sha256=file_sha256(sealed_out),
+        )
+        return _verified_node_from_replay(
+            replay, spec.declaration, sealed, extract_axioms(response)
         )
 
     def _ensure_toolchain(self, *, deadline: float | None = None) -> ToolchainInfo:
         if self._toolchain_info is not None:
             return self._toolchain_info
         info, finalizer = build_toolchain_info(
-            owner=self,
-            lean_binary=self._lean_binary,
-            mathlib_root=self._mathlib_root,
-            timeout_seconds=self._policy.timeout_seconds,
-            allow_unsandboxed=self._policy.allow_unsandboxed,
-            deadline=deadline,
-            wrap_sandbox=self._wrap_sandbox,
-            set_readonly=lambda path: set_tree_readonly(path, preserve_executable=True),
-            cleanup_tempdir=_cleanup_tempdir_obj,
+            ToolchainBuildRequest(
+                owner=self,
+                lean_binary=self._lean_binary,
+                mathlib_root=self._mathlib_root,
+                timeout_seconds=self._policy.timeout_seconds,
+                allow_unsandboxed=self._policy.allow_unsandboxed,
+                deadline=deadline,
+                wrap_sandbox=self._wrap_sandbox,
+                set_readonly=lambda path: set_tree_readonly(path, preserve_executable=True),
+                cleanup_tempdir=_cleanup_tempdir_obj,
+            )
         )
         self._toolchain_info = info
         self._checker_finalizer = finalizer
@@ -1052,126 +1022,126 @@ def _missing_or_non_lean_result(
     )
 
 
+def _verified_node_from_replay(
+    replay: _ReplayInputs,
+    declaration: str | None,
+    sealed_entrypoint_olean: OleanEntry | None,
+    axioms: tuple[str, ...],
+) -> VerifiedNode:
+    assert replay.contribution.lean is not None
+    return VerifiedNode(
+        role=replay.contribution.lean.role,
+        declaration=declaration,
+        self_oleans=replay.self_oleans,
+        dep_oleans=replay.dep_oleans,
+        sealed_entrypoint_olean=sealed_entrypoint_olean,
+        axioms=axioms,
+        transitive_assumptions=replay.transitive_assumptions,
+        assumption_decl_names=replay.assumption_decl_names,
+    )
+
+
 def _result(
     reference: ArtifactRef,
-    spec: object,
+    spec: LeanSpec,
     status: VerificationStatus,
-    *,
-    axioms: tuple[str, ...] = (),
-    undischarged_assumptions: tuple[ArtifactRef, ...] = (),
-    discharged_assumptions: tuple[ArtifactRef, ...] = (),
-    refuted_assumptions: tuple[ArtifactRef, ...] = (),
-    reason: str | None = None,
-    failure_kind: FailureKind | None = None,
+    fields: _ResultFields | None = None,
 ) -> VerificationResult:
-    from discovery_net.knowledge_graph import LeanSpec
-
-    assert isinstance(spec, LeanSpec)
+    resolved = _ResultFields() if fields is None else fields
     return VerificationResult(
         artifact_ref=reference,
         status=status,
         role=spec.role,
         declaration=spec.declaration,
         target=spec.target,
-        axioms=axioms,
-        undischarged_assumptions=undischarged_assumptions,
-        discharged_assumptions=discharged_assumptions,
-        refuted_assumptions=refuted_assumptions,
+        axioms=resolved.axioms,
+        undischarged_assumptions=resolved.undischarged_assumptions,
+        discharged_assumptions=resolved.discharged_assumptions,
+        refuted_assumptions=resolved.refuted_assumptions,
+        reason=resolved.reason,
+        failure_kind=resolved.failure_kind,
+    )
+
+
+def _assumption_outcome_fields(
+    node: VerifiedNode,
+    evaluated: _AssumptionEval,
+    *,
+    reason: str | None = None,
+    include_refuted: bool = False,
+) -> _ResultFields:
+    return _ResultFields(
+        axioms=node.axioms,
+        undischarged_assumptions=evaluated.undischarged,
+        discharged_assumptions=evaluated.discharged,
+        refuted_assumptions=evaluated.refuted if include_refuted else (),
         reason=reason,
-        failure_kind=failure_kind,
     )
 
 
 def _build_assumption_outcome(
     reference: ArtifactRef,
-    spec: object,
+    spec: LeanSpec,
     node: VerifiedNode,
     base_status: VerificationStatus,
     evaluated: _AssumptionEval,
 ) -> VerificationResult:
     if evaluated.refuted:
-        return _result(
-            reference,
-            spec,
-            VerificationStatus.FAILED,
-            axioms=node.axioms,
-            undischarged_assumptions=evaluated.undischarged,
-            discharged_assumptions=evaluated.discharged,
-            refuted_assumptions=evaluated.refuted,
-            reason=f"assumed statement refuted: {', '.join(evaluated.refuted)}",
-        )
+        reason = f"assumed statement refuted: {', '.join(evaluated.refuted)}"
+        fields = _assumption_outcome_fields(node, evaluated, reason=reason, include_refuted=True)
+        return _result(reference, spec, VerificationStatus.FAILED, fields)
     if evaluated.inconclusive:
-        return _result(
-            reference,
-            spec,
-            VerificationStatus.UNVERIFIABLE,
-            axioms=node.axioms,
-            undischarged_assumptions=evaluated.undischarged,
-            discharged_assumptions=evaluated.discharged,
-            reason="; ".join(evaluated.inconclusive),
+        fields = _assumption_outcome_fields(
+            node, evaluated, reason="; ".join(evaluated.inconclusive)
         )
+        return _result(reference, spec, VerificationStatus.UNVERIFIABLE, fields)
     if evaluated.undischarged:
         return _result(
             reference,
             spec,
             VerificationStatus.CONDITIONAL,
-            axioms=node.axioms,
-            undischarged_assumptions=evaluated.undischarged,
-            discharged_assumptions=evaluated.discharged,
+            _assumption_outcome_fields(node, evaluated),
         )
     return _result(
         reference,
         spec,
         base_status,
-        axioms=node.axioms,
-        discharged_assumptions=evaluated.discharged,
+        _ResultFields(axioms=node.axioms, discharged_assumptions=evaluated.discharged),
     )
 
 
 def _early_statement_dep_outcome(
-    reference: ArtifactRef,
-    spec: object,
-    node: VerifiedNode,
-    dep_eval: _AssumptionEval,
-    refute_cycle: bool,
+    stmt_ctx: _StatementDischargeContext,
     session: _VerificationSession,
 ) -> tuple[VerificationResult, bool] | None:
-    cycle = refute_cycle or dep_eval.hit_cycle
+    assert stmt_ctx.contribution.lean is not None
+    spec = stmt_ctx.contribution.lean
+    dep_eval = stmt_ctx.dep_eval
+    cycle = stmt_ctx.refute_cycle or dep_eval.hit_cycle
     if dep_eval.refuted:
-        failed = _result(
-            reference,
-            spec,
-            VerificationStatus.FAILED,
-            axioms=node.axioms,
-            undischarged_assumptions=dep_eval.undischarged,
-            discharged_assumptions=dep_eval.discharged,
-            refuted_assumptions=dep_eval.refuted,
-            reason=f"assumed statement refuted: {', '.join(dep_eval.refuted)}",
+        reason = f"assumed statement refuted: {', '.join(dep_eval.refuted)}"
+        fields = _assumption_outcome_fields(
+            stmt_ctx.node, dep_eval, reason=reason, include_refuted=True
         )
-        return _cache_if_acyclic(reference, failed, cycle, session)
-    if dep_eval.inconclusive:
-        return (
-            _result(
-                reference,
-                spec,
-                VerificationStatus.UNVERIFIABLE,
-                axioms=node.axioms,
-                undischarged_assumptions=dep_eval.undischarged,
-                discharged_assumptions=dep_eval.discharged,
-                reason="; ".join(dep_eval.inconclusive),
-            ),
+        return _cache_if_acyclic(
+            stmt_ctx.reference,
+            _result(stmt_ctx.reference, spec, VerificationStatus.FAILED, fields),
             cycle,
+            session,
         )
+    if dep_eval.inconclusive:
+        fields = _assumption_outcome_fields(
+            stmt_ctx.node, dep_eval, reason="; ".join(dep_eval.inconclusive)
+        )
+        return _result(stmt_ctx.reference, spec, VerificationStatus.UNVERIFIABLE, fields), cycle
     if dep_eval.undischarged:
-        conditional = _result(
-            reference,
-            spec,
-            VerificationStatus.CONDITIONAL,
-            axioms=node.axioms,
-            undischarged_assumptions=dep_eval.undischarged,
-            discharged_assumptions=dep_eval.discharged,
+        fields = _assumption_outcome_fields(stmt_ctx.node, dep_eval)
+        return _cache_if_acyclic(
+            stmt_ctx.reference,
+            _result(stmt_ctx.reference, spec, VerificationStatus.CONDITIONAL, fields),
+            cycle,
+            session,
         )
-        return _cache_if_acyclic(reference, conditional, cycle, session)
     return None
 
 

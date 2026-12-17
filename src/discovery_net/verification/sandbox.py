@@ -73,24 +73,27 @@ def wrap_with_os_sandbox(
     )
 
 
+_LINUX_BWRAP_BASE_ARGS: Final[tuple[str, ...]] = (
+    "bwrap",
+    "--unshare-net",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--new-session",
+    "--cap-drop",
+    "ALL",
+    "--die-with-parent",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+    "--tmpfs",
+    "/tmp",
+)
+
+
 def _linux_bwrap_args(args: tuple[str, ...], paths: SandboxPaths) -> tuple[str, ...]:
-    bwrap_args: list[str] = [
-        "bwrap",
-        "--unshare-net",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--new-session",
-        "--cap-drop",
-        "ALL",
-        "--die-with-parent",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-    ]
+    bwrap_args = list(_LINUX_BWRAP_BASE_ARGS)
     for system_path in _LINUX_BWRAP_SYSTEM_RO_PATHS:
         _append_system_mount(bwrap_args, system_path)
     for library in paths.library_paths:

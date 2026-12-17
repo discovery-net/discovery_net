@@ -1,4 +1,4 @@
-# Provides the command-line interface to a local Discovery Net node.
+"""Provides the command-line interface to a local Discovery Net node."""
 
 from __future__ import annotations
 

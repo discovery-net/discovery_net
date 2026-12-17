@@ -16,7 +16,7 @@ from discovery_net.verification._checker_source import (
     CHECKER_RUNNER_SOURCE,
     load_checker_lean_source,
 )
-from discovery_net.verification._mathlib import MathlibInstallation, load_mathlib
+from discovery_net.verification._mathlib import EMPTY_MATHLIB, MathlibInstallation, load_mathlib
 from discovery_net.verification.certificates import (
     FailureKind,
     UnverifiableError,
@@ -45,12 +45,37 @@ class ToolchainInfo:
     checker_dir: Path
     checker_runner: Path
     checker_executable: Path | None
-    mathlib: MathlibInstallation | None
+    mathlib: MathlibInstallation
 
     @property
     def library_paths(self) -> tuple[Path, ...]:
         """Return pinned Mathlib `.olean` search directories, if configured."""
-        return self.mathlib.libraries if self.mathlib else ()
+        return self.mathlib.libraries
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ToolchainBuildRequest:
+    """Parameters needed to discover Lean/Mathlib and compile the trusted checker."""
+
+    owner: object
+    lean_binary: str
+    mathlib_root: Path | None
+    timeout_seconds: float
+    allow_unsandboxed: bool
+    deadline: float | None
+    wrap_sandbox: SandboxWrapper
+    set_readonly: Callable[[Path], None]
+    cleanup_tempdir: Callable[[tempfile.TemporaryDirectory[str]], None]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _CheckerBuildSpec:
+    checker_dir: Path
+    lean_exe: str
+    sysroot: Path
+    libdir: Path
+    build_timeout: float
+    deadline: float | None
 
 
 def normalize_toolchain_version(toolchain: str) -> str:
@@ -138,55 +163,42 @@ def probe_os_sandbox(
 
 
 def build_toolchain_info(
-    *,
-    owner: object,
-    lean_binary: str,
-    mathlib_root: Path | None,
-    timeout_seconds: float,
-    allow_unsandboxed: bool,
-    deadline: float | None,
-    wrap_sandbox: SandboxWrapper,
-    set_readonly: Callable[[Path], None],
-    cleanup_tempdir: Callable[[tempfile.TemporaryDirectory[str]], None],
+    request: ToolchainBuildRequest,
 ) -> tuple[ToolchainInfo, weakref.finalize[[tempfile.TemporaryDirectory[str]], object]]:
     """Discover Lean/Mathlib, probe the sandbox, and compile the trusted checker."""
-    version, sysroot, libdir, lean_exe = _discover_local_lean(lean_binary)
-    mathlib = _load_optional_mathlib(mathlib_root, version)
-    if not allow_unsandboxed:
+    version, sysroot, libdir, lean_exe = _discover_local_lean(request.lean_binary)
+    mathlib = _load_optional_mathlib(request.mathlib_root, version)
+    if not request.allow_unsandboxed:
         probe_os_sandbox(
             lean_exe=lean_exe,
             sysroot=sysroot,
             libdir=libdir,
-            deadline=deadline,
-            wrap_sandbox=wrap_sandbox,
+            deadline=request.deadline,
+            wrap_sandbox=request.wrap_sandbox,
         )
     tempdir = tempfile.TemporaryDirectory(prefix="discovery_net_checker_")
     checker_dir = Path(tempdir.name).resolve()
-    try:
-        checker_runner, checker_exe = _compile_checker_tree(
-            checker_dir=checker_dir,
-            lean_exe=lean_exe,
-            sysroot=sysroot,
-            libdir=libdir,
-            build_timeout=max(timeout_seconds, 60.0),
-            deadline=deadline,
-        )
-    except Exception:
-        cleanup_tempdir(tempdir)
-        raise
-    set_readonly(checker_dir)
-    finalizer = weakref.finalize(owner, cleanup_tempdir, tempdir)
-    info = ToolchainInfo(
-        version=version,
+    spec = _CheckerBuildSpec(
+        checker_dir=checker_dir,
+        lean_exe=lean_exe,
         sysroot=sysroot,
         libdir=libdir,
-        lean_exe=lean_exe,
-        checker_dir=checker_dir,
-        checker_runner=checker_runner,
-        checker_executable=checker_exe,
-        mathlib=mathlib,
+        build_timeout=max(request.timeout_seconds, 60.0),
+        deadline=request.deadline,
     )
-    return info, finalizer
+    try:
+        checker_runner, checker_exe = _compile_checker_tree(spec)
+    except Exception:
+        request.cleanup_tempdir(tempdir)
+        raise
+    request.set_readonly(checker_dir)
+    finalizer = weakref.finalize(request.owner, request.cleanup_tempdir, tempdir)
+    return (
+        ToolchainInfo(
+            version, sysroot, libdir, lean_exe, checker_dir, checker_runner, checker_exe, mathlib
+        ),
+        finalizer,
+    )
 
 
 def _discover_local_lean(lean_binary: str) -> tuple[str, Path, Path, str]:
@@ -208,9 +220,9 @@ def _discover_local_lean(lean_binary: str) -> tuple[str, Path, Path, str]:
 def _load_optional_mathlib(
     mathlib_root: Path | None,
     version: str,
-) -> MathlibInstallation | None:
+) -> MathlibInstallation:
     if mathlib_root is None:
-        return None
+        return EMPTY_MATHLIB
     try:
         return load_mathlib(mathlib_root, version)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -220,99 +232,73 @@ def _load_optional_mathlib(
         ) from error
 
 
-def _compile_checker_tree(
-    *,
-    checker_dir: Path,
-    lean_exe: str,
-    sysroot: Path,
-    libdir: Path,
-    build_timeout: float,
-    deadline: float | None,
-) -> tuple[Path, Path | None]:
-    checker_src = checker_dir / CHECKER_MODULE_PATH
+def _compile_checker_tree(spec: _CheckerBuildSpec) -> tuple[Path, Path | None]:
+    checker_src = spec.checker_dir / CHECKER_MODULE_PATH
     checker_src.parent.mkdir(parents=True, exist_ok=True)
     checker_source = load_checker_lean_source()
     checker_src.write_text(checker_source, encoding="utf-8")
-    checker_runner = checker_dir / "RunChecker.lean"
+    checker_runner = spec.checker_dir / "RunChecker.lean"
     checker_runner.write_text(CHECKER_RUNNER_SOURCE, encoding="utf-8")
-    home_dir = checker_dir / "home"
+    home_dir = spec.checker_dir / "home"
     home_dir.mkdir(parents=True, exist_ok=True)
-    clean_env = clean_subprocess_env(lean_path=str(libdir), home_dir=home_dir)
-
-    checker_exe = _try_build_native_checker(
-        checker_dir=checker_dir,
-        checker_source=checker_source,
-        lean_exe=lean_exe,
-        sysroot=sysroot,
-        clean_env=clean_env,
-        build_timeout=build_timeout,
-        deadline=deadline,
-    )
+    clean_env = clean_subprocess_env(lean_path=str(spec.libdir), home_dir=home_dir)
+    checker_exe = _try_build_native_checker(spec, checker_source, clean_env)
     if checker_exe is None:
-        run_lean_process(
-            ProcessRunRequest(
-                args=(
-                    lean_exe,
-                    f"--root={checker_dir}",
-                    "-o",
-                    str(checker_src.with_suffix(".olean")),
-                    str(checker_src),
-                ),
-                cwd=checker_dir,
-                env=clean_env,
-                label="building trusted kernel checker",
-                timeout_seconds=build_timeout,
-                deadline=deadline,
-                failure_is_unverifiable=True,
-            )
+        olean_args = (
+            spec.lean_exe,
+            f"--root={spec.checker_dir}",
+            "-o",
+            str(checker_src.with_suffix(".olean")),
+            str(checker_src),
         )
+        _run_checker_build_step(spec, olean_args, clean_env, "building trusted kernel checker")
     return checker_runner, checker_exe
 
 
 def _try_build_native_checker(
-    *,
-    checker_dir: Path,
+    spec: _CheckerBuildSpec,
     checker_source: str,
-    lean_exe: str,
-    sysroot: Path,
     clean_env: dict[str, str],
-    build_timeout: float,
-    deadline: float | None,
 ) -> Path | None:
-    leanc_path = sysroot / "bin" / "leanc"
+    leanc_path = spec.sysroot / "bin" / "leanc"
     if not leanc_path.is_file():
         return None
-    native_src = checker_dir / "DiscoveryVerify" / "NativeMain.lean"
+    native_src = spec.checker_dir / "DiscoveryVerify" / "NativeMain.lean"
     native_src.write_text(
         f"{checker_source}\n"
         "def main (args : List String) : IO Unit := DiscoveryVerify.runChecker args\n",
         encoding="utf-8",
     )
-    c_file = checker_dir / "Checker.c"
-    exe_path = checker_dir / "discovery_verify_checker"
+    c_file = spec.checker_dir / "Checker.c"
+    exe_path = spec.checker_dir / "discovery_verify_checker"
+    emit_args = (spec.lean_exe, f"--root={spec.checker_dir}", "-c", str(c_file), str(native_src))
+    link_args = (str(leanc_path), "-O2", "-o", str(exe_path), str(c_file), "-lleanshared")
     try:
-        run_lean_process(
-            ProcessRunRequest(
-                args=(lean_exe, f"--root={checker_dir}", "-c", str(c_file), str(native_src)),
-                cwd=checker_dir,
-                env=clean_env,
-                label="emitting trusted kernel checker C code",
-                timeout_seconds=build_timeout,
-                deadline=deadline,
-                failure_is_unverifiable=True,
-            )
+        _run_checker_build_step(
+            spec, emit_args, clean_env, "emitting trusted kernel checker C code"
         )
-        run_lean_process(
-            ProcessRunRequest(
-                args=(str(leanc_path), "-O2", "-o", str(exe_path), str(c_file), "-lleanshared"),
-                cwd=checker_dir,
-                env=clean_env,
-                label="compiling trusted kernel checker binary",
-                timeout_seconds=build_timeout,
-                deadline=deadline,
-                failure_is_unverifiable=True,
-            )
+        _run_checker_build_step(
+            spec, link_args, clean_env, "compiling trusted kernel checker binary"
         )
         return exe_path
     except (VerificationFailure, UnverifiableError):
         return None
+
+
+def _run_checker_build_step(
+    spec: _CheckerBuildSpec,
+    args: tuple[str, ...],
+    clean_env: dict[str, str],
+    label: str,
+) -> None:
+    run_lean_process(
+        ProcessRunRequest(
+            args=args,
+            cwd=spec.checker_dir,
+            env=clean_env,
+            label=label,
+            timeout_seconds=spec.build_timeout,
+            deadline=spec.deadline,
+            failure_is_unverifiable=True,
+        )
+    )

@@ -10,6 +10,7 @@ import stat
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from typing import Final
 
@@ -33,6 +34,13 @@ _IMPORT_LINE_RE: Final = re.compile(
     r"^\s*(?:(?:public|private)\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z0-9_.]+)"
 )
 _OLEAN_MODULE_SIDECAR_SUFFIXES: Final[tuple[str, ...]] = (".server", ".private")
+
+
+class _VisitState(Enum):
+    UNVISITED = auto()
+    VISITING = auto()
+    VISITED = auto()
+
 
 type SandboxWrapper = Callable[[tuple[str, ...], SandboxPaths], tuple[str, ...]]
 
@@ -65,19 +73,19 @@ def order_artifact_lean_files(
 ) -> tuple[str, ...]:
     """Return a deterministic topological compile order placing `entrypoint` last."""
     deps = _intra_artifact_dependencies(lean_files, entrypoint)
-    state: dict[str, int] = {}
+    state: dict[str, _VisitState] = {}
     order: list[str] = []
 
     def visit(path: str) -> None:
-        current = state.get(path, 0)
-        if current == 1:
+        current = state.get(path, _VisitState.UNVISITED)
+        if current is _VisitState.VISITING:
             raise VerificationFailure(f"cyclic intra-artifact Lean import involving '{path}'")
-        if current == 2:
+        if current is _VisitState.VISITED:
             return
-        state[path] = 1
+        state[path] = _VisitState.VISITING
         for dep_path in deps[path]:
             visit(dep_path)
-        state[path] = 2
+        state[path] = _VisitState.VISITED
         order.append(path)
 
     for source_file in lean_files:
@@ -169,6 +177,15 @@ def _prepare_compile_dirs(
     return dirs
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _FileCompileEnv:
+    dirs: _CompileDirs
+    trusted_out_dir: Path
+    clean_env: dict[str, str]
+    sandbox_paths: SandboxPaths
+    context: CompileContext
+
+
 def _compile_ordered_paths(
     *,
     ordered_paths: tuple[str, ...],
@@ -182,41 +199,28 @@ def _compile_ordered_paths(
         dirs.ro_deps_dir,
         dirs.out_dir,
     )
-    clean_env = clean_subprocess_env(
-        lean_path=os.pathsep.join(map(str, search_dirs)),
-        home_dir=dirs.home_dir,
-        tmp_dir=dirs.tmp_dir,
+    file_env = _FileCompileEnv(
+        dirs=dirs,
+        trusted_out_dir=trusted_out_dir,
+        clean_env=clean_subprocess_env(
+            lean_path=os.pathsep.join(map(str, search_dirs)),
+            home_dir=dirs.home_dir,
+            tmp_dir=dirs.tmp_dir,
+        ),
+        sandbox_paths=SandboxPaths(
+            writable_dir=dirs.work_dir,
+            ro_deps_dir=dirs.ro_deps_dir,
+            sysroot=context.toolchain.sysroot,
+            library_paths=context.toolchain.library_paths,
+        ),
+        context=context,
     )
-    sandbox_paths = SandboxPaths(
-        writable_dir=dirs.work_dir,
-        ro_deps_dir=dirs.ro_deps_dir,
-        sysroot=context.toolchain.sysroot,
-        library_paths=context.toolchain.library_paths,
-    )
-    compiled: list[OleanEntry] = []
-    for rel_path in ordered_paths:
-        compiled.append(
-            _compile_single_file(
-                rel_path=rel_path,
-                dirs=dirs,
-                trusted_out_dir=trusted_out_dir,
-                clean_env=clean_env,
-                sandbox_paths=sandbox_paths,
-                context=context,
-            )
-        )
-    return tuple(compiled)
+    return tuple(_compile_single_file(rel_path, file_env) for rel_path in ordered_paths)
 
 
-def _compile_single_file(
-    *,
-    rel_path: str,
-    dirs: _CompileDirs,
-    trusted_out_dir: Path,
-    clean_env: dict[str, str],
-    sandbox_paths: SandboxPaths,
-    context: CompileContext,
-) -> OleanEntry:
+def _compile_single_file(rel_path: str, file_env: _FileCompileEnv) -> OleanEntry:
+    dirs = file_env.dirs
+    context = file_env.context
     src_file = dirs.src_dir / rel_path
     out_olean = dirs.out_dir / Path(rel_path).with_suffix(".olean")
     out_olean.parent.mkdir(parents=True, exist_ok=True)
@@ -231,12 +235,11 @@ def _compile_single_file(
         str(out_olean),
         str(src_file),
     )
-    sandboxed_args = context.wrap_sandbox(raw_args, sandbox_paths)
     run_lean_process(
         ProcessRunRequest(
-            args=sandboxed_args,
+            args=context.wrap_sandbox(raw_args, file_env.sandbox_paths),
             cwd=dirs.src_dir,
-            env=clean_env,
+            env=file_env.clean_env,
             label=f"compiling '{rel_path}'",
             timeout_seconds=context.timeout_seconds,
             deadline=context.deadline,
@@ -248,7 +251,7 @@ def _compile_single_file(
         rel_path=rel_path,
         out_olean=out_olean,
         out_dir=dirs.out_dir,
-        trusted_out_dir=trusted_out_dir,
+        trusted_out_dir=file_env.trusted_out_dir,
     )
 
 
@@ -338,14 +341,13 @@ def _push_oleans(
 ) -> None:
     for entry in entries:
         existing = seen.get(entry.module)
-        if existing is not None:
-            if existing != entry.path:
-                raise VerificationFailure(
-                    f"conflicting compiled modules for '{entry.module}' in dependency closure"
-                )
-            continue
-        seen[entry.module] = entry.path
-        ordered.append(entry)
+        if existing is not None and existing != entry.path:
+            raise VerificationFailure(
+                f"conflicting compiled modules for '{entry.module}' in dependency closure"
+            )
+        if existing is None:
+            seen[entry.module] = entry.path
+            ordered.append(entry)
 
 
 def materialize_oleans(target_dir: Path, entries: tuple[OleanEntry, ...]) -> None:
@@ -419,24 +421,24 @@ def _open_regular_nofollow(src: Path, rel_path: str) -> int:
     return fd
 
 
-def _stream_fd_to_dest(fd: int, dst: Path, rel_path: str) -> tuple[int, str]:
+def _copy_open_streams(fd: int, dst: Path) -> tuple[int, str]:
     hasher = hashlib.sha256()
     total_bytes = 0
+    with os.fdopen(fd, "rb") as reader, dst.open("wb") as writer:
+        for chunk in iter(lambda: reader.read(65536), b""):
+            hasher.update(chunk)
+            writer.write(chunk)
+            total_bytes += len(chunk)
+    return total_bytes, hasher.hexdigest()
+
+
+def _stream_fd_to_dest(fd: int, dst: Path, rel_path: str) -> tuple[int, str]:
     try:
-        with os.fdopen(fd, "rb") as reader, dst.open("wb") as writer:
-            fd = -1
-            for chunk in iter(lambda: reader.read(65536), b""):
-                hasher.update(chunk)
-                writer.write(chunk)
-                total_bytes += len(chunk)
+        return _copy_open_streams(fd, dst)
     except OSError as error:
         raise VerificationFailure(
             f"failed copying compiled olean for '{rel_path}': {error}"
         ) from error
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    return total_bytes, hasher.hexdigest()
 
 
 def set_tree_readonly(root: Path, *, preserve_executable: bool = False) -> None:

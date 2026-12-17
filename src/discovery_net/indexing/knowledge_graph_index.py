@@ -1,4 +1,4 @@
-# Projects committed artifacts into an in-memory knowledge graph.
+"""Projects committed artifacts into an in-memory knowledge graph."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-# Defines deterministic transitions over the node-local artifact ledger.
+"""Defines deterministic transitions over the node-local artifact ledger."""
 
 from __future__ import annotations
 
@@ -26,8 +26,6 @@ from discovery_net.wire import (
 
 _LEDGER_HASH_DOMAIN: Final = b"discovery-net:artifact-ledger:\x00"
 _EMPTY_LEDGER_HASH: Final = sha256(_LEDGER_HASH_DOMAIN).digest()
-_MAX_INT64: Final = (1 << 63) - 1
-_MAX_UINT64: Final = (1 << 64) - 1
 _EMPTY_TARGETS: Final[frozenset[ArtifactRef]] = frozenset()
 
 
@@ -202,11 +200,6 @@ def _record_acyclic_envelope(
         acyclic_targets.setdefault((source_ref, RelationKind.USES_CONTEXT), set()).update(
             decoded.lean.dependencies
         )
-
-
-def _require_integer(value: int, field_name: str) -> None:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise TypeError(f"{field_name} must be an integer")
 
 
 def _position(entry: ArtifactLedgerEntry) -> tuple[int, int]:

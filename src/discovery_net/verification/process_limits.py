@@ -89,6 +89,15 @@ def _cpu_rlimit_preexec(cpu_limit: int) -> Callable[[], None] | None:
     return _apply
 
 
+@dataclass(frozen=True, slots=True)
+class _ProcessOutcome:
+    stdout: str
+    stderr: str
+    returncode: int
+    cpu_limit: int
+    clamped: bool
+
+
 def run_lean_process(
     request: ProcessRunRequest,
     *,
@@ -106,12 +115,8 @@ def run_lean_process(
     if returncode == 0:
         return stdout
     _raise_nonzero_exit(
-        request=request,
-        stdout=stdout,
-        stderr=stderr,
-        returncode=returncode,
-        cpu_limit=cpu_limit,
-        clamped=clamped,
+        request,
+        _ProcessOutcome(stdout, stderr, returncode, cpu_limit, clamped),
     )
     return stdout  # pragma: no cover - unreachable
 
@@ -157,33 +162,25 @@ def _execute_popen(
             kill_process_group(proc)
 
 
-def _raise_nonzero_exit(
-    *,
-    request: ProcessRunRequest,
-    stdout: str,
-    stderr: str,
-    returncode: int,
-    cpu_limit: int,
-    clamped: bool,
-) -> None:
+def _raise_nonzero_exit(request: ProcessRunRequest, outcome: _ProcessOutcome) -> None:
     sigxcpu = getattr(signal, "SIGXCPU", None)
-    if isinstance(sigxcpu, int) and returncode in {-sigxcpu, 128 + sigxcpu}:
-        if clamped:
+    if isinstance(sigxcpu, int) and outcome.returncode in {-sigxcpu, 128 + sigxcpu}:
+        if outcome.clamped:
             raise UnverifiableError(
                 f"{BUDGET_EXHAUSTED_MARKER} while {request.label}",
                 failure_kind=FailureKind.BUDGET_EXHAUSTED,
             )
         raise UnverifiableError(
-            f"Lean process timed out (CPU limit {cpu_limit}s) while {request.label}",
+            f"Lean process timed out (CPU limit {outcome.cpu_limit}s) while {request.label}",
             failure_kind=FailureKind.TIMEOUT,
         )
-    details = (stderr or stdout).strip()
+    details = (outcome.stderr or outcome.stdout).strip()
     if not request.mathlib_configured and "unknown module prefix 'Mathlib'" in details:
         raise UnverifiableError(
             "Mathlib is unavailable. Pass --mathlib-root with a trusted pinned build.",
             failure_kind=FailureKind.MATHLIB_UNAVAILABLE,
         )
-    snippet = details[:600] if details else f"exit code {returncode}"
+    snippet = details[:600] if details else f"exit code {outcome.returncode}"
     if request.failure_is_unverifiable:
         raise UnverifiableError(f"Lean checker error while {request.label}: {snippet}")
     raise VerificationFailure(f"Lean failed while {request.label}: {snippet}")

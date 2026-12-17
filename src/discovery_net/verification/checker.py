@@ -51,59 +51,67 @@ def build_context_request(
     }
 
 
-def build_statement_request(
-    *,
-    sysroot: Path,
-    dep_oleans: tuple[OleanEntry, ...],
-    helper_oleans: tuple[OleanEntry, ...],
-    entrypoint_olean: OleanEntry,
-    declaration: str,
-    sealed_out: Path,
-    verified_deps_dir: Path,
-    allowed_assumptions: frozenset[str],
-) -> dict[str, object]:
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StatementCheckInputs:
+    """Inputs required to build a statement verify-and-seal checker request."""
+
+    sysroot: Path
+    dep_oleans: tuple[OleanEntry, ...]
+    helper_oleans: tuple[OleanEntry, ...]
+    entrypoint_olean: OleanEntry
+    declaration: str
+    sealed_out: Path
+    verified_deps_dir: Path
+    allowed_assumptions: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProofCheckInputs:
+    """Inputs required to build a proof or refutation checker request."""
+
+    sysroot: Path
+    role: LeanRole
+    declaration: str
+    dep_oleans: tuple[OleanEntry, ...]
+    self_oleans: tuple[OleanEntry, ...]
+    target_node: VerifiedNode | None
+    allowed_assumptions: frozenset[str]
+
+
+def build_statement_request(inputs: StatementCheckInputs) -> dict[str, object]:
     """Build the kernel checker payload for verifying and sealing a `STATEMENT`."""
     return {
         "command": "verify_and_seal_statement",
-        "sysroot": str(sysroot),
-        "dep_oleans": [entry.to_json() for entry in dep_oleans],
-        "helper_oleans": [entry.to_json() for entry in helper_oleans],
-        "entrypoint_olean": entrypoint_olean.to_json(),
-        "declaration": declaration,
-        "sealed_out_path": str(sealed_out),
-        "verified_olean_dirs": [str(verified_deps_dir)],
-        "allowed_assumptions": sorted(allowed_assumptions),
+        "sysroot": str(inputs.sysroot),
+        "dep_oleans": [entry.to_json() for entry in inputs.dep_oleans],
+        "helper_oleans": [entry.to_json() for entry in inputs.helper_oleans],
+        "entrypoint_olean": inputs.entrypoint_olean.to_json(),
+        "declaration": inputs.declaration,
+        "sealed_out_path": str(inputs.sealed_out),
+        "verified_olean_dirs": [str(inputs.verified_deps_dir)],
+        "allowed_assumptions": sorted(inputs.allowed_assumptions),
     }
 
 
-def build_proof_request(
-    *,
-    sysroot: Path,
-    role: LeanRole,
-    declaration: str,
-    dep_oleans: tuple[OleanEntry, ...],
-    self_oleans: tuple[OleanEntry, ...],
-    target_node: VerifiedNode | None,
-    allowed_assumptions: frozenset[str],
-) -> dict[str, object]:
+def build_proof_request(inputs: ProofCheckInputs) -> dict[str, object]:
     """Build the kernel checker payload for a `PROOF` or `REFUTATION`."""
-    mode = _proof_mode(role, target_node is not None)
+    mode = _proof_mode(inputs.role, inputs.target_node is not None)
     request: dict[str, object] = {
         "command": "verify_proof",
-        "sysroot": str(sysroot),
-        "dep_oleans": [entry.to_json() for entry in dep_oleans],
-        "self_oleans": [entry.to_json() for entry in self_oleans],
-        "declaration": declaration,
+        "sysroot": str(inputs.sysroot),
+        "dep_oleans": [entry.to_json() for entry in inputs.dep_oleans],
+        "self_oleans": [entry.to_json() for entry in inputs.self_oleans],
+        "declaration": inputs.declaration,
         "mode": mode,
-        "allowed_assumptions": sorted(allowed_assumptions),
+        "allowed_assumptions": sorted(inputs.allowed_assumptions),
     }
-    if target_node is not None:
-        if target_node.declaration is None:
+    if inputs.target_node is not None:
+        if inputs.target_node.declaration is None:
             raise VerificationFailure("target statement node has no declaration")
         request["target"] = {
-            "dep_oleans": [entry.to_json() for entry in target_node.dep_oleans],
-            "self_oleans": [entry.to_json() for entry in target_node.self_oleans],
-            "declaration": target_node.declaration,
+            "dep_oleans": [entry.to_json() for entry in inputs.target_node.dep_oleans],
+            "self_oleans": [entry.to_json() for entry in inputs.target_node.self_oleans],
+            "declaration": inputs.target_node.declaration,
         }
     return request
 
@@ -125,7 +133,7 @@ def run_checker(
     request_path = context.work_dir / "checker_request.json"
     response_path = context.work_dir / "checker_response.json"
     request_payload = dict(payload)
-    request_payload["mathlib"] = context.toolchain.mathlib is not None
+    request_payload["mathlib"] = context.toolchain.mathlib.is_configured
     request_payload["response_path"] = str(response_path)
     request_path.write_text(json.dumps(request_payload), encoding="utf-8")
 

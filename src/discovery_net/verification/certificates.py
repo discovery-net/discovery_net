@@ -145,13 +145,6 @@ def require_positive_float(value: object, name: str) -> float:
     return float(value)
 
 
-def require_positive_int(value: object, name: str) -> int:
-    """Validate and return a positive integer configuration value."""
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer")
-    return value
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResourcePolicy:
     """Explicit time and sandbox policy shared across verification entry points."""
