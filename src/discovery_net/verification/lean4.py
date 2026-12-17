@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 import tempfile
 import time
 import weakref
@@ -20,12 +21,15 @@ from .artifacts import (
     _set_tree_writable,
 )
 from .artifacts import _VerifiedNode as _VerifiedNode
+from .cache.certificates import CachePolicy, Store
+from .cache.reader import Scope
+from .cache.runtime import cached, snapshot
 from .candidates import Search, SearchBudget
 from .certificates import FailureKind, _VerificationFailure
 from .certificates import VerificationResult as VerificationResult
 from .certificates import VerificationStatus as VerificationStatus
 from .certificates import _UnverifiableError as _UnverifiableError
-from .closure import plan
+from .closure import Input, plan
 from .compiler import Runtime
 from .evaluation import evaluate
 from .local import Session, build, gather
@@ -50,9 +54,12 @@ class LeanVerifier:
         "_limits",
         "_mathlib_root",
         "_search",
+        "_store",
         "_timeout_seconds",
         "_toolchain_info",
         "_total_timeout_seconds",
+        "compilations",
+        "scope",
     )
 
     def __init__(
@@ -72,6 +79,8 @@ class LeanVerifier:
         checker_max_heartbeats: int = 200_000_000,
         cgroup_root: Path | None = None,
         limits: Limits | None = None,
+        cache_dir: Path | None = None,
+        cache_policy: CachePolicy | None = None,
         search_budget: SearchBudget | None = None,
     ) -> None:
         if not isinstance(lean_binary, str) or not lean_binary.strip():
@@ -92,6 +101,14 @@ class LeanVerifier:
             raise ValueError("total_timeout_seconds must be a finite positive number")
         if not isinstance(allow_unsandboxed, bool):
             raise TypeError("allow_unsandboxed must be a bool")
+        if cache_dir and cache_policy:
+            raise ValueError("choose either cache_dir or cache_policy")
+        policy = cache_policy or (CachePolicy(cache_dir) if cache_dir else None)
+        if policy and allow_unsandboxed:
+            raise ValueError("unsandboxed results cannot populate a trusted cache")
+        self._store = Store(policy) if policy else None
+        self.compilations = 0
+        self.scope: Scope | None = None
         self._limits = limits or Limits(
             memory_max_bytes,
             max_output_bytes,
@@ -170,28 +187,50 @@ class LeanVerifier:
             declaration=item.lean.declaration,
             status=VerificationStatus.UNVERIFIABLE,
         )
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Session(lookup, Path(tmp).resolve(), end)
+            (session.root / "trusted_oleans").mkdir()
+            try:
+                return self._session(session, base, hints)
+            except (OSError, sqlite3.Error) as error:
+                return replace(
+                    base,
+                    reason=f"verification storage failure ({type(error).__name__})",
+                    failure_kind=FailureKind.OPERATIONAL_ERROR,
+                    search_complete=False,
+                )
+
+    def _session(
+        self,
+        session: Session,
+        base: VerificationResult,
+        hints: Mapping[ArtifactRef, ArtifactRef] | None,
+    ) -> VerificationResult:
+        ref = base.artifact_ref
+        self.scope = None
         try:
-            with tempfile.TemporaryDirectory() as tmp:
-                session = Session(lookup, Path(tmp).resolve(), end)
-                (session.root / "trusted_oleans").mkdir()
-                node = self._compile_and_verify_node(reference=ref, session=session)
-                session.record(ref, node)
-                if hints is None:
-                    return replace(evaluate(ref, [session.evidence[ref]]), search_complete=False)
-                return self._resolve(ref, session, hints)
+            if self._store:
+                session.environment = self._ensure_toolchain(deadline=session.deadline).identity
+                self.scope = Scope(snapshot(session.lookup, session.guard), session.environment)
+            node = self._compile_and_verify_node(reference=ref, session=session)
+            session.record(ref, node)
+            if hints is None:
+                result = replace(evaluate(ref, [session.evidence[ref]]), search_complete=False)
+            else:
+                result = self._resolve(ref, session, hints)
         except _VerificationFailure as error:
-            return replace(base, status=VerificationStatus.FAILED, reason=str(error))
+            result = replace(base, status=VerificationStatus.FAILED, reason=str(error))
         except _UnverifiableError as error:
-            return replace(
+            result = replace(
                 base, reason=str(error), failure_kind=error.failure_kind, search_complete=False
             )
-        except OSError as error:
-            return replace(
-                base,
-                reason=f"verification I/O error ({error.errno})",
-                failure_kind=FailureKind.OPERATIONAL_ERROR,
-                search_complete=False,
+        if self._store and self.scope:
+            result = replace(result, environment=session.environment)
+            policy = repr(
+                (self._limits, self._timeout_seconds, self._total_timeout_seconds, self._budget)
             )
+            self._store.publish(self.scope, tuple(session.evidence.values()), result, policy)
+        return result
 
     def _resolve(
         self, ref: ArtifactRef, session: Session, hints: Mapping[ArtifactRef, ArtifactRef]
@@ -251,8 +290,27 @@ class LeanVerifier:
         runtime = self._runtime(tool, session.deadline)
         for node in plan(session.lookup, reference, version, reserved, self._limits, session.guard):
             if node.ref not in session.nodes:
-                session.record(node.ref, build(node, gather(node, session), session, runtime))
+                session.record(node.ref, self._build(session, node, runtime, node.ref == reference))
         return session.nodes[reference]
+
+    def _build(self, session: Session, node: Input, runtime: Runtime, leaf: bool) -> _VerifiedNode:
+        inputs = gather(node, session)
+
+        def compile_one() -> _VerifiedNode:
+            self.compilations += 1
+            return build(node, inputs, session, runtime)
+
+        if self._store:
+            return cached(
+                self._store,
+                session,
+                node,
+                inputs,
+                compile_one,
+                leaf,
+                self._limits.max_artifact_olean_bytes,
+            )
+        return compile_one()
 
     def _ensure_toolchain(self, *, deadline: float | None = None) -> _ToolchainInfo:
         if self._toolchain_info is None:
@@ -262,7 +320,8 @@ class LeanVerifier:
                     self._lean_binary,
                     self._mathlib_root,
                     Path(temp.name).resolve(),
-                    deadline or time.monotonic() + self._total_timeout_seconds,
+                    deadline or time.monotonic() + 180,
+                    self._store,
                 )
                 self._checker_finalizer = weakref.finalize(self, _cleanup_tempdir_obj, temp)
             except BaseException:

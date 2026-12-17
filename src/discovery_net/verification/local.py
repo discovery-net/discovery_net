@@ -31,6 +31,7 @@ class Session:
     nodes: dict[Ref, _VerifiedNode] = field(default_factory=dict)
     evidence: dict[Ref, Certificate] = field(default_factory=dict)
     environment: str = "session"
+    keys: dict[Ref, str] = field(default_factory=dict)
 
     def guard(self) -> None:
         if time.monotonic() >= self.deadline:

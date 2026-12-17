@@ -7,7 +7,10 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from .cache.certificates import Store
 
 from discovery_net.verification._checker_source import (
     CHECKER_MODULE_PATH,
@@ -37,6 +40,7 @@ class _ToolchainInfo:
     checker_runner: Path
     checker_executable: Path | None
     mathlib: MathlibInstallation | None
+    identity: str
 
     @property
     def library_paths(self) -> tuple[Path, ...]:
@@ -86,7 +90,9 @@ def build(root: Path, sysroot: Path, lib: Path, binary: str, end: float) -> Path
     return root / "checker"
 
 
-def discover(binary: str, mathlib_root: Path | None, root: Path, end: float) -> _ToolchainInfo:
+def discover(
+    binary: str, mathlib_root: Path | None, root: Path, end: float, store: Store | None = None
+) -> _ToolchainInfo:
     version_out = query(binary, "--version", end)
     match = _LEAN_VERSION_RE.search(version_out)
     if not match:
@@ -99,10 +105,19 @@ def discover(binary: str, mathlib_root: Path | None, root: Path, end: float) -> 
     sysroot = Path(query(binary, "--print-prefix", end)).resolve()
     lib = Path(query(binary, "--print-libdir", end)).resolve()
     exe = str(sysroot / "bin/lean")
-    checker = build(root, sysroot, lib, exe, end)
+    from .cache import runtime
+
+    identity = runtime.fingerprint(version_out, lib, exe, mathlib)
+
+    def compile_checker() -> Path | None:
+        return build(root, sysroot, lib, exe, end)
+
+    checker = (
+        runtime.checker(store, identity, root, end, compile_checker) if store else compile_checker()
+    )
     _set_tree_readonly(root, preserve_executable=True)
     return _ToolchainInfo(
-        version, sysroot, lib, exe, root, root / "RunChecker.lean", checker, mathlib
+        version, sysroot, lib, exe, root, root / "RunChecker.lean", checker, mathlib, identity
     )
 
 
