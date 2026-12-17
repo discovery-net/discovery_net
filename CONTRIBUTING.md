@@ -66,14 +66,34 @@ Every bug report or technical proposal must state two fields in the issue body (
 
 ## 5. Pull Request Expectations
 
-Before marking a PR ready for review:
+Before opening or updating a PR, humans and agents should follow these steps.
 
 - Link the motivating issue or RFC (if one exists) and summarize the behavior change.
-- Run the local checks and report exactly what was run (and any skipped integration/Docker checks):
+- Install the development dependencies with `python -m pip install -e '.[dev]'` and run the following checks from the repository root.
   ```bash
-  ruff check .
-  ruff format --check .
-  mypy src tests
-  pytest -q --ignore=tests/integration
+  make lint
+  mypy src tests tools
+  pytest -q --ignore=tests/integration --ignore=tests/docker \
+    --ignore=tests/test_lean4_verifier.py --ignore=tests/test_lean4_sandbox_dos.py \
+    -k "not test_cli_verify and not test_mathlib"
   ```
+- Run the relevant focused tests for any affected Lean, integration or Docker paths. Report the commands, results, remaining warnings and any skipped suites.
 - Call out any `breaking-change` wire, enum, CLI, or operator-upgrade impact and update `CHANGELOG.md` under `[Unreleased]`.
+
+### Python lint policy
+
+`make lint` checks whole changed Python files, including stubs, staged edits, unstaged edits and non-ignored new files. It skips deleted files, symlinks and generated CometBFT bindings. A change to a legacy file can surface existing findings in it. Keep unrelated cleanup separate.
+
+Use a current target ref. Without an override the runner looks for `upstream/main`, `origin/main`, then `main` locally. For stacked PRs or forks, run `make lint LINT_BASE=<target-ref-or-sha>`. CI compares against the PR base or the previous main commit. Type checks and the fast unit suite stay project-wide.
+
+| Standard | Enforcement on changed files |
+|---|---|
+| Function length | DN001 warns above 40 lines from `def` through the last statement, including the signature. |
+| Control flow | PLR1702 warns above two nested blocks. Prefer a guard clause or a focused helper. |
+| Complexity and branches | C901 blocks complexity above 10. PLR0912 blocks more than 12 branches per function. |
+| Exception handling | DN003 requires a `# lint-reason: <why recovery is safe>` comment on or immediately above a broad catch or suppression. Prefer specific exceptions. Handlers ending in a raise are exempt. |
+| Public documentation | D100, D104 and D419 require nonempty public module and package docstrings. Describe the module's responsibility. |
+| Early returns | RET505–RET508 reject unnecessary `else` branches after a return, raise, continue or break. |
+| Configuration | DN002 requires a specific type for parameters named or ending in `config`, `cfg`, `settings` or `options` as a separate word. PLR0913 flags more than five parameters for review. Group related settings into a typed object such as a dataclass. |
+
+Review warnings and explain any that remain. Lint cannot decide which settings belong together or whether an exception rationale is sound. `make lint-all` applies the same policy to the whole checkout, including legacy debt. Direct Ruff commands alone skip the repository-specific checks. Scheduled, manual and release jobs retain the existing full-repository Ruff and formatting checks.
