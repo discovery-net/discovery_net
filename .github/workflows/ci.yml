@@ -178,7 +178,7 @@ jobs:
             profile bwrap /usr/bin/bwrap flags=(unconfined) {
               userns,
             }
-            EOF
+          EOF
             sudo apparmor_parser -r /etc/apparmor.d/bwrap
           fi
           bwrap --unshare-net --unshare-pid --size 16777216 --tmpfs /tmp --ro-bind / / true

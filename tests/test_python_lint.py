@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tools.dead_code import check_unused
 from tools.lint import lint, python_files
 from tools.python_policy import check_source, diagnostics
 
@@ -29,7 +30,8 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def test_python_files_uses_branch_point_and_working_tree(checkout: Path) -> None:
+@pytest.mark.usefixtures("checkout")
+def test_python_files_uses_branch_point_and_working_tree() -> None:
     _git("branch", "topic")
     Path("upstream.py").touch()
     _git("add", ".")
@@ -57,12 +59,14 @@ def test_python_files_uses_branch_point_and_working_tree(checkout: Path) -> None
     assert Path("untouched.py") in python_files(None)
 
 
-def test_empty_diff_never_invokes_ruff_on_the_whole_tree(checkout: Path) -> None:
+@pytest.mark.usefixtures("checkout")
+def test_empty_diff_never_invokes_ruff_on_the_whole_tree() -> None:
     assert python_files("main") == []
     assert lint([]) == 0
 
 
-def test_invalid_revision_fails_instead_of_skipping_lint(checkout: Path) -> None:
+@pytest.mark.usefixtures("checkout")
+def test_invalid_revision_fails_instead_of_skipping_lint() -> None:
     with pytest.raises(subprocess.CalledProcessError):
         python_files("unknown-revision")
 
@@ -71,6 +75,11 @@ def test_invalid_revision_fails_instead_of_skipping_lint(checkout: Path) -> None
     ("source", "rule"),
     [
         ("x = 1\n", "D100"),
+        ("def f(x): return 1", "ARG001"),
+        ("class C:\n    def f(self, x): return 1", "ARG002"),
+        ("class C:\n    @classmethod\n    def f(cls, x): return 1", "ARG003"),
+        ("class C:\n    @staticmethod\n    def f(x): return 1", "ARG004"),
+        ("f = lambda x: 1", "ARG005"),
         (
             '"""Example."""\n\n\ndef f(a):\n'
             "    if a:\n        return 1\n    else:\n        return 0\n",
@@ -80,23 +89,21 @@ def test_invalid_revision_fails_instead_of_skipping_lint(checkout: Path) -> None
         ('"""Example."""\n\ndef f(x):\n' + "    if x:\n        return x\n" * 13, "PLR0912"),
     ],
 )
-def test_required_ruff_rules(
-    checkout: Path, capfd: pytest.CaptureFixture[str], source: str, rule: str
-) -> None:
+@pytest.mark.usefixtures("checkout")
+def test_required_ruff_rules(capfd: pytest.CaptureFixture[str], source: str, rule: str) -> None:
     path = Path("example.py")
     path.write_text(source)
     assert lint([path]) == 1
     assert rule in capfd.readouterr().out
 
 
-def test_advice_does_not_block_valid_code(
-    checkout: Path, capfd: pytest.CaptureFixture[str]
-) -> None:
+@pytest.mark.usefixtures("checkout")
+def test_advice_does_not_block_valid_code(capfd: pytest.CaptureFixture[str]) -> None:
     path = Path("example.py")
     path.write_text(
         '"""Example."""\n\n\ndef compute(a, b, c, d, e, f):\n'
         "    for item in a:\n        for value in item:\n            if value:\n"
-        "                print(value)\n"
+        "                print(value, b, c, d, e, f)\n"
     )
     assert lint([path]) == 0
     output = capfd.readouterr().out
@@ -157,13 +164,148 @@ def run(config: WorkerConfig):
     assert not list(diagnostics(source))
 
 
-def test_two_nested_blocks_are_within_the_target(
-    checkout: Path, capfd: pytest.CaptureFixture[str]
-) -> None:
+@pytest.mark.usefixtures("checkout")
+def test_two_nested_blocks_are_within_the_target(capfd: pytest.CaptureFixture[str]) -> None:
     path = Path("example.py")
     path.write_text(
         '"""Example."""\n\n\ndef compute(values):\n'
-        "    for value in values:\n        if value:\n            print(value)\n"
+        "    for value in values:\n        if value:\n            print(value)\n\n\ncompute([])\n"
     )
     assert lint([path]) == 0
     assert "warning" not in capfd.readouterr().out
+
+
+@pytest.mark.usefixtures("checkout")
+def test_changed_files_share_references_and_skip_other_files(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    Path("edited.py").write_text(
+        '"""Definitions."""\n\n\ndef _helper():\n    return 1\n'
+        "\n\ndef unreachable():\n    return 2\n"
+    )
+    Path("caller.py").write_text(
+        '"""Caller."""\n\nfrom edited import _helper\n\nprint(_helper())\n'
+    )
+    assert lint(python_files("main")) == 0
+    output = capfd.readouterr().out
+    assert "warning Vulture unused function 'unreachable'" in output
+    assert "_helper" not in output
+    assert "untouched.py" not in output
+    _git("add", "caller.py")
+    _git("commit", "-m", "Existing caller")
+    assert lint(python_files("main")) == 0
+    output = capfd.readouterr().out
+    assert "warning DN005" in output and "_helper" in output
+    assert "caller.py" not in output
+
+
+def test_framework_callbacks_are_registered(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "callbacks.py"
+    path.write_text(
+        "from pydantic import field_validator\n"
+        "class Model:\n"
+        '    @field_validator("name")\n'
+        "    @classmethod\n"
+        "    def _validate(cls, value):\n"
+        "        return value.strip()\n"
+    )
+    assert check_unused([path]) == 0
+    assert "_validate" not in capfd.readouterr().out
+
+
+def test_vulture_parse_error_blocks_lint(tmp_path: Path) -> None:
+    path = tmp_path / "broken.py"
+    path.write_text("def broken(:\n")
+    assert check_unused([path]) == 1
+
+
+_MEMBER_EXAMPLES = '''"""Examples."""
+
+import dataclasses
+from enum import StrEnum
+
+
+@dataclasses.dataclass(frozen=True)
+class Result:
+    ignored: int
+    count: int = 1
+
+    def _unused_method(self):
+        return self.count
+
+
+class Mode(StrEnum):
+    LIVE = "live"
+    LEGACY = "legacy"
+
+
+@dataclasses.dataclass
+class WorkerSettings:
+    deadline: int = 10
+    retries: int = 2
+
+
+print(Result(ignored=1).count, Mode.LIVE, WorkerSettings(deadline=5).retries)
+'''
+
+
+@pytest.mark.usefixtures("checkout")
+def test_unused_members_are_advisory_and_reads_are_respected(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    path = Path("field examples.py")
+    path.write_text(_MEMBER_EXAMPLES)
+    assert lint([path]) == 0
+    output = capfd.readouterr().out
+    for code, name in (
+        ("DN004", "Result.ignored"),
+        ("DN005", "_unused_method"),
+        ("DN006", "Mode.LEGACY"),
+        ("DN007", "WorkerSettings.deadline"),
+    ):
+        assert any(f"warning {code}" in line and name in line for line in output.splitlines())
+    assert "Result.count" not in output
+    assert "Mode.LIVE" not in output
+    assert "WorkerSettings.retries" not in output
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("verification/worker.py", "import discovery_net.inspector as ui"),
+        ("verification/cache/view.py", "from ... import entrypoints"),
+        ("verification/cache/view.py", "from ...node.runtime import process"),
+        ("node/store/reader.py", "from discovery_net import verification"),
+        ("ledger/reader.py", "from ..node.store import queries"),
+        ("knowledge_graph/models.py", "from discovery_net.wire import codec"),
+        ("wire/codec.py", "def f():\n    from ..verification import LeanVerifier"),
+    ],
+)
+def test_forbidden_imports(path: str, source: str) -> None:
+    findings = list(diagnostics(source, path=Path("src/discovery_net") / path))
+    assert len(findings) == 1
+    assert findings[0][1].startswith("DN008")
+
+
+@pytest.mark.usefixtures("checkout")
+def test_layer_violation_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
+    path = Path("src/discovery_net/verification/util.py")
+    path.parent.mkdir(parents=True)
+    path.write_text('"""Example."""\n\nfrom .. import inspector\n\nprint(inspector)\n')
+    assert lint([path]) == 1
+    assert "DN008" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("src/discovery_net/verification/util.py", "from .. import inspector_helpers"),
+        ("src/discovery_net/verification/util.py", "from ..ledger.reader import LedgerIdentity"),
+        ("src/discovery_net/entrypoints/cli.py", "from ..inspector import models"),
+        ("tests/verification/test_example.py", "import discovery_net.inspector"),
+    ],
+)
+def test_allowed_imports(path: str, source: str) -> None:
+    assert not list(diagnostics(source, path=Path(path)))
