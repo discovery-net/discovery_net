@@ -7,10 +7,14 @@ from enum import Enum, auto
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
-    validate_lean_module_path,
 )
 from discovery_net.verification._mathlib import EMPTY_MATHLIB, MathlibInstallation
-from discovery_net.verification.certificates import ContributionLookup, VerificationFailure
+from discovery_net.verification.artifacts import LeanModuleLayout
+from discovery_net.verification.certificates import (
+    ContributionLookup,
+    PipelineCounters,
+    VerificationFailure,
+)
 
 
 class _VisitState(Enum):
@@ -19,17 +23,13 @@ class _VisitState(Enum):
     VISITED = auto()
 
 
-def path_to_module(path: str) -> str:
-    """Convert a relative `.lean` file path into its Lean module name."""
-    return path[: -len(".lean")].replace("/", ".")
-
-
 def check_closure_invariants(
     root_ref: ArtifactRef,
     lookup: ContributionLookup,
     *,
     expected_toolchain: str,
     mathlib: MathlibInstallation = EMPTY_MATHLIB,
+    counters: PipelineCounters | None = None,
 ) -> None:
     """Validate cycles, toolchains, and module-path uniqueness iteratively over a closure."""
     state: dict[ArtifactRef, _VisitState] = {}
@@ -47,6 +47,8 @@ def check_closure_invariants(
         if node_state is _VisitState.VISITING:
             raise VerificationFailure(f"cyclic Lean dependency involving '{ref}'")
         state[ref] = _VisitState.VISITING
+        if counters is not None:
+            counters.closure_visits += 1
         stack.append((ref, True))
         contribution = _require_closure_contribution(ref, lookup, expected_toolchain)
         _register_module_paths(ref, contribution, seen_paths, mathlib)
@@ -105,11 +107,10 @@ def _validate_source_file(
     mathlib: MathlibInstallation,
 ) -> None:
     try:
-        validate_lean_module_path(rel_path)
+        layout = LeanModuleLayout.from_source_path(rel_path)
     except ValueError as error:
         raise VerificationFailure(str(error)) from error
-    root = path_to_module(rel_path).partition(".")[0]
-    if root.casefold() in mathlib.reserved_roots:
+    if layout.root_segment.casefold() in mathlib.reserved_roots:
         raise VerificationFailure(f"'{rel_path}' shadows a trusted Mathlib package")
     folded = rel_path.casefold()
     previous = seen_paths.get(folded)

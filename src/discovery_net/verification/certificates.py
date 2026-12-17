@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 
 from discovery_net.knowledge_graph import ArtifactRef, Contribution, LeanRole
+
+EVIDENCE_SCHEMA_VERSION: Final[int] = 1
+DEFAULT_COMPILER_FLAGS: Final[tuple[str, ...]] = (
+    "-D",
+    "autoImplicit=false",
+    "-D",
+    "relaxedAutoImplicit=false",
+)
 
 
 class VerificationStatus(StrEnum):
@@ -122,6 +132,98 @@ class OleanEntry:
         return self.size_bytes + sum(sidecar.size_bytes for sidecar in self.sidecars)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EvidenceIdentity:
+    """Semantic identity of what was verified, independent of execution layout or budgets.
+
+    Two verification attempts that run in different temporary directories or under
+    different timeout/retry budgets share the same `EvidenceIdentity` as long as their
+    signed mathematical inputs, pinned dependencies, Lean toolchain, Mathlib build,
+    checker implementation, and semantic compiler flags match.
+    """
+
+    schema_version: int = EVIDENCE_SCHEMA_VERSION
+    artifact_digest: str
+    toolchain_digest: str
+    mathlib_digest: str | None
+    checker_digest: str
+    compiler_flags: tuple[str, ...]
+    dependency_digests: tuple[str, ...]
+
+    def digest(self) -> str:
+        """Return a deterministic SHA-256 fingerprint of this evidence identity."""
+        canonical = json.dumps(
+            {
+                "schema_version": self.schema_version,
+                "artifact_digest": self.artifact_digest,
+                "toolchain_digest": self.toolchain_digest,
+                "mathlib_digest": self.mathlib_digest,
+                "checker_digest": self.checker_digest,
+                "compiler_flags": list(self.compiler_flags),
+                "dependency_digests": list(self.dependency_digests),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def contribution_evidence_digest(contribution: Contribution) -> str:
+    """Compute a deterministic digest of the signed inputs relevant to Lean verification."""
+    spec = contribution.lean
+    lean_payload: dict[str, object] | None = None
+    if spec is not None:
+        lean_payload = {
+            "role": spec.role.value,
+            "toolchain": spec.toolchain,
+            "entrypoint": spec.entrypoint,
+            "declaration": spec.declaration,
+            "target": spec.target,
+            "dependencies": list(spec.dependencies),
+            "assumptions": list(spec.assumptions),
+        }
+    files_payload = [
+        {
+            "path": source_file.path,
+            "sha256": hashlib.sha256(source_file.content.encode("utf-8")).hexdigest(),
+        }
+        for source_file in sorted(contribution.files, key=lambda item: item.path)
+    ]
+    canonical = json.dumps(
+        {
+            "kind": contribution.kind.value,
+            "lean": lean_payload,
+            "files": files_payload,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(slots=True)
+class PipelineCounters:
+    """Lightweight operation counters for testing and performance diagnostics."""
+
+    closure_visits: int = 0
+    session_cache_hits: int = 0
+    workspace_allocations: int = 0
+    compiler_invocations: int = 0
+    integrity_checks: int = 0
+    kernel_replays: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        """Return a snapshot mapping of every stage counter for assertions or logging."""
+        return {
+            "closure_visits": self.closure_visits,
+            "session_cache_hits": self.session_cache_hits,
+            "workspace_allocations": self.workspace_allocations,
+            "compiler_invocations": self.compiler_invocations,
+            "integrity_checks": self.integrity_checks,
+            "kernel_replays": self.kernel_replays,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedNode:
     """In-session compilation and kernel-replay record for one Lean artifact."""
@@ -134,6 +236,7 @@ class VerifiedNode:
     axioms: tuple[str, ...]
     transitive_assumptions: tuple[ArtifactRef, ...]
     assumption_decl_names: frozenset[str]
+    evidence_identity: EvidenceIdentity | None = None
 
 
 def require_positive_float(value: object, name: str) -> float:
