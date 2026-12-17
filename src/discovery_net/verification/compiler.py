@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from typing import Final
 
@@ -30,6 +31,12 @@ from .toolchain import _ToolchainInfo
 _IMPORT_LINE_RE: Final = re.compile(
     r"^\s*(?:(?:public|private)\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z0-9_.]+)"
 )
+
+
+class _VisitState(Enum):
+    UNVISITED = auto()
+    VISITING = auto()
+    VISITED = auto()
 
 
 def _path_to_module(path: str) -> str:
@@ -63,19 +70,19 @@ def _order_artifact_lean_files(
         deps[source_file.path] = local_deps
 
     # Topological sort with deterministic lexical tie-breaking, placing entrypoint last
-    state: dict[str, int] = {}
+    state: dict[str, _VisitState] = {}
     order: list[str] = []
 
     def visit(path: str) -> None:
-        current_state = state.get(path, 0)
-        if current_state == 1:
+        current_state = state.get(path, _VisitState.UNVISITED)
+        if current_state is _VisitState.VISITING:
             raise _VerificationFailure(f"cyclic intra-artifact Lean import involving '{path}'")
-        if current_state == 2:
+        if current_state is _VisitState.VISITED:
             return
-        state[path] = 1
+        state[path] = _VisitState.VISITING
         for dep_path in deps[path]:
             visit(dep_path)
-        state[path] = 2
+        state[path] = _VisitState.VISITED
         order.append(path)
 
     for source_file in lean_files:
@@ -173,6 +180,19 @@ class Runtime:
         )
         return _collect(rel, work, dest, self.limits)
 
+    def _stage_sources(self, src: Path, files: tuple[SourceFile, ...]) -> None:
+        mathlib_configured = bool(self.tool.mathlib.libraries)
+        for file in files:
+            path = src / file.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(file.content)
+            if not mathlib_configured and any(
+                i.split(".")[0] == "Mathlib" for i in _extract_imports(file.content)
+            ):
+                raise _UnverifiableError(
+                    "Mathlib unavailable. Pass --mathlib-root.", FailureKind.MATHLIB_UNAVAILABLE
+                )
+
     def compile(
         self, contribution: Contribution, deps: tuple[_OleanEntry, ...], dest: Path
     ) -> tuple[_OleanEntry, ...]:
@@ -186,16 +206,7 @@ class Runtime:
             dep = src.parent / "deps"
             dep.mkdir()
             _materialize_oleans(dep, deps)
-            for file in files:
-                path = src / file.path
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(file.content)
-                if not self.tool.mathlib and any(
-                    i.split(".")[0] == "Mathlib" for i in _extract_imports(file.content)
-                ):
-                    raise _UnverifiableError(
-                        "Mathlib unavailable. Pass --mathlib-root.", FailureKind.MATHLIB_UNAVAILABLE
-                    )
+            self._stage_sources(src, files)
             entries = []
             remaining = self.limits.max_artifact_olean_bytes
             for rel in ordered:

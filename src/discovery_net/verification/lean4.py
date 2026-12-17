@@ -284,7 +284,7 @@ class LeanVerifier:
         assert item and item.lean
         version = item.lean.toolchain
         _require_matching_toolchain(version, tool.version)
-        reserved = tool.mathlib.reserved_roots if tool.mathlib else frozenset()
+        reserved = tool.mathlib.reserved_roots
         runtime = self._runtime(tool, session.deadline)
         for node in plan(session.lookup, reference, version, reserved, self._limits, session.guard):
             if node.ref not in session.nodes:

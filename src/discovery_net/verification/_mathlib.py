@@ -15,8 +15,11 @@ MATHLIB_REVISIONS: Final = {"4.36.0": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
 
 @dataclass(frozen=True, slots=True)
 class MathlibInstallation:
-    libraries: tuple[Path, ...]
-    reserved_roots: frozenset[str]
+    libraries: tuple[Path, ...] = ()
+    reserved_roots: frozenset[str] = frozenset()
+
+
+EMPTY_MATHLIB: Final = MathlibInstallation()
 
 
 def _check_revision(checkout: Path, expected: str) -> None:

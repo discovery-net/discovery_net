@@ -43,7 +43,7 @@ def _hash_library_oleans(hasher: hashlib._Hash, lib_path: Path) -> None:
             hasher.update(str(item.relative_to(lib_path)).encode() + _file_sha256(item).encode())
 
 
-def fingerprint(version: str, lib: Path, exe: str, mathlib: MathlibInstallation | None) -> str:
+def fingerprint(version: str, lib: Path, exe: str, mathlib: MathlibInstallation) -> str:
     """Fingerprint trusted, operator-provisioned installations once per verifier."""
     h = hashlib.sha256()
     for x in (
@@ -56,9 +56,8 @@ def fingerprint(version: str, lib: Path, exe: str, mathlib: MathlibInstallation 
         load_checker_lean_source(),
     ):
         h.update(x.encode() + b"\0")
-    if mathlib:
-        for path in mathlib.libraries:
-            _hash_library_oleans(h, path)
+    for path in mathlib.libraries:
+        _hash_library_oleans(h, path)
     return h.hexdigest()
 
 

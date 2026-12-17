@@ -17,7 +17,7 @@ from discovery_net.verification._checker_source import (
     CHECKER_RUNNER_SOURCE,
     load_checker_lean_source,
 )
-from discovery_net.verification._mathlib import MathlibInstallation, load_mathlib
+from discovery_net.verification._mathlib import EMPTY_MATHLIB, MathlibInstallation, load_mathlib
 
 from .artifacts import (
     _clean_subprocess_env,
@@ -39,12 +39,12 @@ class _ToolchainInfo:
     checker_dir: Path
     checker_runner: Path
     checker_executable: Path | None
-    mathlib: MathlibInstallation | None
+    mathlib: MathlibInstallation
     identity: str
 
     @property
     def library_paths(self) -> tuple[Path, ...]:
-        return self.mathlib.libraries if self.mathlib else ()
+        return self.mathlib.libraries
 
 
 def query(binary: str, flag: str, end: float) -> str:
@@ -99,7 +99,7 @@ def discover(
         raise _UnverifiableError("could not parse Lean version")
     version = match.group(1)
     try:
-        mathlib = load_mathlib(mathlib_root, version) if mathlib_root else None
+        mathlib = load_mathlib(mathlib_root, version) if mathlib_root else EMPTY_MATHLIB
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise _UnverifiableError("Mathlib unavailable", FailureKind.MATHLIB_UNAVAILABLE) from error
     sysroot = Path(query(binary, "--print-prefix", end)).resolve()
