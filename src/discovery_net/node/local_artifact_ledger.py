@@ -15,10 +15,10 @@ from discovery_net.knowledge_graph import (
     ContributionRelation,
     RelationKind,
 )
+from discovery_net.ledger.reader import ArtifactLedgerEntry as ArtifactLedgerEntry
 from discovery_net.wire import (
     CodecError,
     SignedEnvelope,
-    SignedTransaction,
     artifact_ref,
     decode_payload,
     encode_transaction,
@@ -36,25 +36,6 @@ class AppendOutcome(StrEnum):
 
     ACCEPTED = "accepted"
     DUPLICATE = "duplicate"
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ArtifactLedgerEntry:
-    """An atomic transaction paired with its consensus-assigned block position."""
-
-    transaction: SignedTransaction
-    height: int
-    transaction_index: int
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.transaction, SignedTransaction):
-            raise TypeError("transaction must be a SignedTransaction")
-        _require_integer(self.height, "height")
-        if not 1 <= self.height <= _MAX_INT64:
-            raise ValueError("height must be between 1 and the maximum signed 64-bit integer")
-        _require_integer(self.transaction_index, "transaction_index")
-        if not 0 <= self.transaction_index <= _MAX_UINT64:
-            raise ValueError("transaction_index must be an unsigned 64-bit integer")
 
 
 class ArtifactLedgerLookup(Protocol):
