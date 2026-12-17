@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import time
 import weakref
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -29,6 +30,22 @@ from discovery_net.knowledge_graph import (
     validate_lean_module_path,
 )
 from discovery_net.node.store.artifact_ledger_store import ArtifactLedgerSnapshot
+from discovery_net.verification._cache import (
+    DEFAULT_MAX_BLOB_STORE_BYTES,
+    CachedOleanFile,
+    PersistentVerificationCache,
+    compute_checker_cache_key,
+    compute_env_key,
+    compute_resource_policy_hash,
+    mathlib_env_fingerprint,
+)
+from discovery_net.verification._certificates import (
+    GraphEvaluationState,
+    LocalArtifactCertificate,
+    LocalStatus,
+    collect_advisory_inconclusive,
+    compute_lfp_state,
+)
 from discovery_net.verification._checker_source import (
     CHECKER_MODULE_PATH,
     CHECKER_RUNNER_SOURCE,
@@ -61,6 +78,14 @@ _IMPORT_LINE_RE: Final = re.compile(
 _ALLOWED_DEPENDENCY_ROLES: Final = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
 _OLEAN_MODULE_SIDECAR_SUFFIXES: Final[tuple[str, ...]] = (".server", ".private")
 _BUDGET_EXHAUSTED_MARKER: Final = "overall verification time budget exhausted"
+_DEFAULT_MAX_CLOSURE_NODES: Final = 512
+_DEFAULT_MAX_CLOSURE_OLEAN_BYTES: Final = 512 * 1024 * 1024
+_DEFAULT_FAST_PROBE_TIMEOUT_SECONDS: Final = 5.0
+_LEAN_COMPILE_CLI_FLAGS: Final[tuple[str, ...]] = (
+    "--threads=1",
+    "-DautoImplicit=false",
+    "-DrelaxedAutoImplicit=false",
+)
 _LINUX_BWRAP_SYSTEM_RO_PATHS: Final[tuple[str, ...]] = (
     "/usr",
     "/lib",
@@ -98,8 +123,171 @@ class VerificationResult:
     undischarged_assumptions: tuple[ArtifactRef, ...] = ()
     discharged_assumptions: tuple[ArtifactRef, ...] = ()
     refuted_assumptions: tuple[ArtifactRef, ...] = ()
+    inconclusive_candidates: tuple[ArtifactRef, ...] = ()
     reason: str | None = None
     failure_kind: FailureKind | None = None
+
+
+def evaluate_certificates(
+    reference: ArtifactRef,
+    certificates: Mapping[ArtifactRef, LocalArtifactCertificate],
+    *,
+    state: GraphEvaluationState | None = None,
+) -> VerificationResult:
+    """Resolve global status for `reference` from per-artifact certificates in O(V + E)."""
+    cert = certificates.get(reference)
+    if cert is None:
+        return VerificationResult(
+            artifact_ref=reference,
+            status=VerificationStatus.FAILED,
+            reason=f"artifact '{reference}' was not found",
+        )
+    if cert.local_status is LocalStatus.FAILED:
+        return VerificationResult(
+            artifact_ref=reference,
+            status=VerificationStatus.FAILED,
+            role=cert.role,
+            declaration=cert.declaration,
+            target=cert.target,
+            axioms=cert.axioms,
+            reason=cert.reason,
+        )
+    if cert.local_status is LocalStatus.UNVERIFIABLE:
+        return VerificationResult(
+            artifact_ref=reference,
+            status=VerificationStatus.UNVERIFIABLE,
+            role=cert.role,
+            declaration=cert.declaration,
+            target=cert.target,
+            axioms=cert.axioms,
+            reason=cert.reason,
+            failure_kind=cert.failure_kind,
+        )
+
+    lfp = state if state is not None else compute_lfp_state(certificates)
+    advisory = collect_advisory_inconclusive(reference=reference, cert=cert, state=lfp)
+
+    discharged = tuple(a for a in cert.transitive_assumptions if a in lfp.discharged_statements)
+    refuted = tuple(a for a in cert.transitive_assumptions if a in lfp.refuted_statements)
+    undischarged = tuple(
+        a
+        for a in cert.transitive_assumptions
+        if a not in lfp.discharged_statements and a not in lfp.refuted_statements
+    )
+
+    if cert.role is LeanRole.STATEMENT:
+        if reference in lfp.refuted_statements:
+            return VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.FAILED,
+                role=cert.role,
+                declaration=cert.declaration,
+                target=cert.target,
+                axioms=cert.axioms,
+                refuted_assumptions=(reference,),
+                inconclusive_candidates=advisory,
+                reason=f"statement '{reference}' was refuted",
+            )
+        if refuted:
+            return VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.FAILED,
+                role=cert.role,
+                declaration=cert.declaration,
+                target=cert.target,
+                axioms=cert.axioms,
+                undischarged_assumptions=undischarged,
+                discharged_assumptions=discharged,
+                refuted_assumptions=refuted,
+                inconclusive_candidates=advisory,
+                reason=f"assumed statement refuted: {', '.join(refuted)}",
+            )
+        if undischarged:
+            return VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.CONDITIONAL,
+                role=cert.role,
+                declaration=cert.declaration,
+                target=cert.target,
+                axioms=cert.axioms,
+                undischarged_assumptions=undischarged,
+                discharged_assumptions=discharged,
+                inconclusive_candidates=advisory,
+            )
+        if cert.contribution_kind is ContributionKind.AXIOM:
+            return VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.WELL_FORMED,
+                role=cert.role,
+                declaration=cert.declaration,
+                target=cert.target,
+                axioms=cert.axioms,
+                discharged_assumptions=discharged,
+                inconclusive_candidates=advisory,
+            )
+        if reference in lfp.discharged_statements:
+            return VerificationResult(
+                artifact_ref=reference,
+                status=VerificationStatus.VERIFIED,
+                role=cert.role,
+                declaration=cert.declaration,
+                target=cert.target,
+                axioms=cert.axioms,
+                discharged_assumptions=discharged,
+                inconclusive_candidates=advisory,
+            )
+        return VerificationResult(
+            artifact_ref=reference,
+            status=VerificationStatus.WELL_FORMED,
+            role=cert.role,
+            declaration=cert.declaration,
+            target=cert.target,
+            axioms=cert.axioms,
+            discharged_assumptions=discharged,
+            inconclusive_candidates=advisory,
+        )
+
+    base_success = (
+        VerificationStatus.WELL_FORMED
+        if cert.role is LeanRole.CONTEXT
+        else VerificationStatus.VERIFIED
+    )
+    if refuted:
+        return VerificationResult(
+            artifact_ref=reference,
+            status=VerificationStatus.FAILED,
+            role=cert.role,
+            declaration=cert.declaration,
+            target=cert.target,
+            axioms=cert.axioms,
+            undischarged_assumptions=undischarged,
+            discharged_assumptions=discharged,
+            refuted_assumptions=refuted,
+            inconclusive_candidates=advisory,
+            reason=f"assumed statement refuted: {', '.join(refuted)}",
+        )
+    if undischarged:
+        return VerificationResult(
+            artifact_ref=reference,
+            status=VerificationStatus.CONDITIONAL,
+            role=cert.role,
+            declaration=cert.declaration,
+            target=cert.target,
+            axioms=cert.axioms,
+            undischarged_assumptions=undischarged,
+            discharged_assumptions=discharged,
+            inconclusive_candidates=advisory,
+        )
+    return VerificationResult(
+        artifact_ref=reference,
+        status=base_success,
+        role=cert.role,
+        declaration=cert.declaration,
+        target=cert.target,
+        axioms=cert.axioms,
+        discharged_assumptions=discharged,
+        inconclusive_candidates=advisory,
+    )
 
 
 class ContributionLookup(Protocol):
@@ -167,9 +355,14 @@ class _OleanEntry:
     path: Path
     sha256: str
     sidecars: tuple[tuple[str, Path, str], ...] = ()
+    size_bytes: int = 0
+    sidecar_sizes: tuple[int, ...] = ()
 
     def to_json(self) -> dict[str, str]:
         return {"module": self.module, "path": str(self.path)}
+
+    def total_bytes(self) -> int:
+        return self.size_bytes + sum(self.sidecar_sizes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +375,7 @@ class _VerifiedNode:
     axioms: tuple[str, ...]
     transitive_assumptions: tuple[ArtifactRef, ...]
     assumption_decl_names: frozenset[str]
+    env_key: str | None = None
 
 
 class _VerificationFailure(RuntimeError):
@@ -211,6 +405,8 @@ class _ToolchainInfo:
     checker_runner: Path
     checker_executable: Path | None
     mathlib: MathlibInstallation | None
+    checker_source_sha256: str
+    mathlib_fingerprint: str
 
     @property
     def library_paths(self) -> tuple[Path, ...]:
@@ -225,10 +421,10 @@ class _VerificationSession:
     deadline: float
     proofs_by_target: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
     refutations_by_target: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
+    dependency_referenced_refs: frozenset[ArtifactRef]
     verified_cache: dict[ArtifactRef, _VerifiedNode]
-    result_cache: dict[ArtifactRef, VerificationResult]
-    statement_discharged_cache: dict[ArtifactRef, bool]
-    statement_refuted_cache: dict[ArtifactRef, bool]
+    cert_cache: dict[ArtifactRef, LocalArtifactCertificate]
+    timeout_override: float | None = None
 
 
 @final
@@ -238,12 +434,16 @@ class LeanVerifier:
     __slots__ = (
         "__weakref__",
         "_allow_unsandboxed",
+        "_cache",
         "_cgroup_root",
         "_checker_finalizer",
         "_checker_max_heartbeats",
+        "_fast_probe_timeout_seconds",
         "_lean_binary",
         "_mathlib_root",
         "_max_artifact_olean_bytes",
+        "_max_closure_nodes",
+        "_max_closure_olean_bytes",
         "_max_olean_bytes",
         "_max_output_bytes",
         "_max_pids",
@@ -270,6 +470,11 @@ class LeanVerifier:
         max_pids: int = DEFAULT_MAX_PIDS,
         checker_max_heartbeats: int = DEFAULT_CHECKER_MAX_HEARTBEATS,
         cgroup_root: Path | None = None,
+        cache_dir: Path | None = None,
+        max_blob_store_bytes: int = DEFAULT_MAX_BLOB_STORE_BYTES,
+        max_closure_nodes: int = _DEFAULT_MAX_CLOSURE_NODES,
+        max_closure_olean_bytes: int = _DEFAULT_MAX_CLOSURE_OLEAN_BYTES,
+        fast_probe_timeout_seconds: float | None = _DEFAULT_FAST_PROBE_TIMEOUT_SECONDS,
     ) -> None:
         if not isinstance(lean_binary, str) or not lean_binary.strip():
             raise ValueError("lean_binary must not be blank")
@@ -287,6 +492,13 @@ class LeanVerifier:
             or total_timeout_seconds <= 0
         ):
             raise ValueError("total_timeout_seconds must be a finite positive number")
+        if fast_probe_timeout_seconds is not None and (
+            not isinstance(fast_probe_timeout_seconds, (int, float))
+            or isinstance(fast_probe_timeout_seconds, bool)
+            or not math.isfinite(fast_probe_timeout_seconds)
+            or fast_probe_timeout_seconds <= 0
+        ):
+            raise ValueError("fast_probe_timeout_seconds must be a finite positive number or None")
         if not isinstance(allow_unsandboxed, bool):
             raise TypeError("allow_unsandboxed must be a bool")
         for field_name, field_value in (
@@ -297,6 +509,8 @@ class LeanVerifier:
             ("max_tmpfs_bytes", max_tmpfs_bytes),
             ("max_pids", max_pids),
             ("checker_max_heartbeats", checker_max_heartbeats),
+            ("max_closure_nodes", max_closure_nodes),
+            ("max_closure_olean_bytes", max_closure_olean_bytes),
         ):
             if (
                 isinstance(field_value, bool)
@@ -308,6 +522,9 @@ class LeanVerifier:
         self._mathlib_root = mathlib_root
         self._timeout_seconds = float(timeout_seconds)
         self._total_timeout_seconds = float(total_timeout_seconds)
+        self._fast_probe_timeout_seconds = (
+            float(fast_probe_timeout_seconds) if fast_probe_timeout_seconds is not None else None
+        )
         self._allow_unsandboxed = allow_unsandboxed
         self._memory_max_bytes = memory_max_bytes
         self._max_output_bytes = max_output_bytes
@@ -316,13 +533,25 @@ class LeanVerifier:
         self._max_tmpfs_bytes = max_tmpfs_bytes
         self._max_pids = max_pids
         self._checker_max_heartbeats = checker_max_heartbeats
+        self._max_closure_nodes = max_closure_nodes
+        self._max_closure_olean_bytes = max_closure_olean_bytes
         self._cgroup_root = (
             cgroup_root if cgroup_root is not None else resolve_default_cgroup_root()
+        )
+        self._cache: PersistentVerificationCache | None = (
+            PersistentVerificationCache(cache_dir, max_blob_store_bytes=max_blob_store_bytes)
+            if cache_dir is not None
+            else None
         )
         self._toolchain_info: _ToolchainInfo | None = None
         self._checker_finalizer: (
             weakref.finalize[[tempfile.TemporaryDirectory[str]], LeanVerifier] | None
         ) = None
+
+    @property
+    def cache(self) -> PersistentVerificationCache | None:
+        """Return the configured persistent verification cache, if enabled."""
+        return self._cache
 
     def close(self) -> None:
         """Release any temporary files created for the compiled kernel checker."""
@@ -342,14 +571,52 @@ class LeanVerifier:
         """Return the version string of the configured local `lean` binary."""
         return self._ensure_toolchain().version
 
+    def verify_local(
+        self,
+        reference: ArtifactRef,
+        contributions: ContributionSource,
+        *,
+        timeout_override: float | None = None,
+    ) -> LocalArtifactCertificate:
+        """Verify ONLY `reference` and its pinned closure (zero candidate proof search)."""
+        lookup = _as_lookup(contributions)
+        dependency_referenced = _collect_dependency_referenced_refs(lookup)
+        effective_budget = (
+            min(self._total_timeout_seconds, timeout_override)
+            if timeout_override is not None
+            else self._total_timeout_seconds
+        )
+        deadline = time.monotonic() + effective_budget
+        with tempfile.TemporaryDirectory(prefix="discovery_net_verify_") as session_root:
+            session_dir = Path(session_root)
+            trusted_store_dir = session_dir / "trusted_oleans"
+            trusted_store_dir.mkdir(parents=True, exist_ok=True)
+            session = _VerificationSession(
+                lookup=lookup,
+                session_dir=session_dir,
+                trusted_store_dir=trusted_store_dir,
+                deadline=deadline,
+                proofs_by_target={},
+                refutations_by_target={},
+                dependency_referenced_refs=dependency_referenced,
+                verified_cache={},
+                cert_cache={},
+                timeout_override=timeout_override,
+            )
+            return self._certify_local_in_session(reference=reference, session=session)
+
     def verify(
         self,
         reference: ArtifactRef,
         contributions: ContributionSource,
+        *,
+        proof_hints: Mapping[ArtifactRef, ArtifactRef] | None = None,
     ) -> VerificationResult:
-        """Verify one Lean contribution and resolve any assumption discharges."""
+        """Verify one Lean contribution and resolve assumptions via O(V + E) LFP."""
         lookup = _as_lookup(contributions)
-        proofs_by_target, refutations_by_target = _index_candidates(lookup)
+        proofs_by_target, refutations_by_target, dependency_referenced = _index_graph_relations(
+            lookup
+        )
         deadline = time.monotonic() + self._total_timeout_seconds
         with tempfile.TemporaryDirectory(prefix="discovery_net_verify_") as session_root:
             session_dir = Path(session_root)
@@ -362,48 +629,58 @@ class LeanVerifier:
                 deadline=deadline,
                 proofs_by_target=proofs_by_target,
                 refutations_by_target=refutations_by_target,
+                dependency_referenced_refs=dependency_referenced,
                 verified_cache={},
-                result_cache={},
-                statement_discharged_cache={},
-                statement_refuted_cache={},
+                cert_cache={},
             )
-            result, _ = self._verify_with_discharge(
-                reference=reference,
-                session=session,
-                discharge_stack=frozenset(),
-            )
-            return result
+            root_cert = self._certify_local_in_session(reference=reference, session=session)
+            if root_cert.local_status is not LocalStatus.LOCALLY_VALID:
+                return evaluate_certificates(reference, session.cert_cache)
 
-    def _verify_with_discharge(
+            seed_targets: list[ArtifactRef] = []
+            if root_cert.role is LeanRole.STATEMENT:
+                seed_targets.append(reference)
+            seed_targets.extend(root_cert.transitive_assumptions)
+            if not seed_targets:
+                return evaluate_certificates(reference, session.cert_cache)
+
+            self._resolve_candidates_tiered(
+                seed_targets=tuple(seed_targets),
+                session=session,
+                proof_hints=proof_hints,
+            )
+            return evaluate_certificates(reference, session.cert_cache)
+
+    def _certify_local_in_session(
         self,
         *,
         reference: ArtifactRef,
         session: _VerificationSession,
-        discharge_stack: frozenset[ArtifactRef],
-    ) -> tuple[VerificationResult, bool]:
-        cached_result = session.result_cache.get(reference)
-        if cached_result is not None:
-            return cached_result, False
+        force_retry: bool = False,
+    ) -> LocalArtifactCertificate:
+        if not force_retry:
+            cached_cert = session.cert_cache.get(reference)
+            if cached_cert is not None:
+                return cached_cert
 
         contribution = session.lookup.get(reference)
         if contribution is None:
-            return (
-                VerificationResult(
-                    artifact_ref=reference,
-                    status=VerificationStatus.FAILED,
-                    reason=f"artifact '{reference}' was not found",
-                ),
-                False,
+            missing = LocalArtifactCertificate(
+                artifact_ref=reference,
+                local_status=LocalStatus.FAILED,
+                reason=f"artifact '{reference}' was not found",
             )
+            session.cert_cache[reference] = missing
+            return missing
         if contribution.lean is None:
-            return (
-                VerificationResult(
-                    artifact_ref=reference,
-                    status=VerificationStatus.FAILED,
-                    reason=f"artifact '{reference}' does not declare a LeanSpec",
-                ),
-                False,
+            non_lean = LocalArtifactCertificate(
+                artifact_ref=reference,
+                local_status=LocalStatus.FAILED,
+                contribution_kind=contribution.kind,
+                reason=f"artifact '{reference}' does not declare a LeanSpec",
             )
+            session.cert_cache[reference] = non_lean
+            return non_lean
         spec = contribution.lean
 
         try:
@@ -413,471 +690,186 @@ class LeanVerifier:
                 stack=frozenset(),
             )
         except _VerificationFailure as error:
-            failed = VerificationResult(
+            failed = LocalArtifactCertificate(
                 artifact_ref=reference,
-                status=VerificationStatus.FAILED,
+                local_status=LocalStatus.FAILED,
+                contribution_kind=contribution.kind,
                 role=spec.role,
                 declaration=spec.declaration,
                 target=spec.target,
                 reason=str(error),
             )
-            session.result_cache[reference] = failed
-            return failed, False
+            session.cert_cache[reference] = failed
+            return failed
         except _UnverifiableError as error:
-            unverifiable = VerificationResult(
+            kind = error.failure_kind
+            if _BUDGET_EXHAUSTED_MARKER in str(error):
+                kind = FailureKind.BUDGET_EXHAUSTED
+            elif kind is FailureKind.OPERATIONAL_ERROR and "timed out" in str(error).lower():
+                kind = FailureKind.TIMEOUT
+            unverifiable = LocalArtifactCertificate(
                 artifact_ref=reference,
-                status=VerificationStatus.UNVERIFIABLE,
+                local_status=LocalStatus.UNVERIFIABLE,
+                contribution_kind=contribution.kind,
                 role=spec.role,
                 declaration=spec.declaration,
                 target=spec.target,
                 reason=str(error),
-                failure_kind=error.failure_kind,
+                failure_kind=kind,
             )
-            session.result_cache[reference] = unverifiable
-            return unverifiable, False
+            session.cert_cache[reference] = unverifiable
+            return unverifiable
         except Exception as error:
-            unverifiable = VerificationResult(
+            unverifiable = LocalArtifactCertificate(
                 artifact_ref=reference,
-                status=VerificationStatus.UNVERIFIABLE,
+                local_status=LocalStatus.UNVERIFIABLE,
+                contribution_kind=contribution.kind,
                 role=spec.role,
                 declaration=spec.declaration,
                 target=spec.target,
                 reason=f"unexpected verifier error: {error}",
                 failure_kind=FailureKind.OPERATIONAL_ERROR,
             )
-            session.result_cache[reference] = unverifiable
-            return unverifiable, False
+            session.cert_cache[reference] = unverifiable
+            return unverifiable
 
-        next_stack = discharge_stack | {reference}
-
-        try:
-            if spec.role is LeanRole.STATEMENT:
-                return self._finalize_statement_result(
-                    reference=reference,
-                    contribution=contribution,
-                    node=node,
-                    session=session,
-                    discharge_stack=next_stack,
-                )
-
-            base_success_status = (
-                VerificationStatus.WELL_FORMED
-                if spec.role is LeanRole.CONTEXT
-                else VerificationStatus.VERIFIED
-            )
-
-            if not node.transitive_assumptions:
-                outcome = VerificationResult(
-                    artifact_ref=reference,
-                    status=base_success_status,
-                    role=spec.role,
-                    declaration=spec.declaration,
-                    target=spec.target,
-                    axioms=node.axioms,
-                )
-                session.result_cache[reference] = outcome
-                return outcome, False
-
-            discharged, undischarged, refuted, inconclusive_reasons, hit_cycle = (
-                self._evaluate_assumptions(
-                    assumptions=node.transitive_assumptions,
-                    session=session,
-                    discharge_stack=next_stack,
-                )
-            )
-        except _UnverifiableError as error:
-            unverifiable = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.UNVERIFIABLE,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                reason=str(error),
-                failure_kind=error.failure_kind,
-            )
-            return unverifiable, False
-
-        if refuted:
-            outcome = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.FAILED,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                undischarged_assumptions=undischarged,
-                discharged_assumptions=discharged,
-                refuted_assumptions=refuted,
-                reason=f"assumed statement refuted: {', '.join(refuted)}",
-            )
-        elif inconclusive_reasons:
-            outcome = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.UNVERIFIABLE,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                undischarged_assumptions=undischarged,
-                discharged_assumptions=discharged,
-                reason="; ".join(inconclusive_reasons),
-            )
-        elif undischarged:
-            outcome = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.CONDITIONAL,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                undischarged_assumptions=undischarged,
-                discharged_assumptions=discharged,
-            )
-        else:
-            outcome = VerificationResult(
-                artifact_ref=reference,
-                status=base_success_status,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                discharged_assumptions=discharged,
-            )
-
-        if outcome.status in {VerificationStatus.VERIFIED, VerificationStatus.WELL_FORMED} or (
-            outcome.status is not VerificationStatus.UNVERIFIABLE and not hit_cycle
-        ):
-            session.result_cache[reference] = outcome
-        return outcome, hit_cycle
-
-    def _evaluate_assumptions(
-        self,
-        *,
-        assumptions: tuple[ArtifactRef, ...],
-        session: _VerificationSession,
-        discharge_stack: frozenset[ArtifactRef],
-    ) -> tuple[
-        tuple[ArtifactRef, ...],
-        tuple[ArtifactRef, ...],
-        tuple[ArtifactRef, ...],
-        tuple[str, ...],
-        bool,
-    ]:
-        discharged: list[ArtifactRef] = []
-        undischarged: list[ArtifactRef] = []
-        refuted: list[ArtifactRef] = []
-        inconclusive_reasons: list[str] = []
-        hit_cycle = False
-
-        for assumed_ref in assumptions:
-            _check_session_deadline(session)
-            assumed_contrib = session.lookup.get(assumed_ref)
-            if assumed_contrib is None:
-                undischarged.append(assumed_ref)
-                continue
-
-            is_refuted, refute_cycle, refute_inconclusive = self._is_assumption_refuted(
-                assumed_ref=assumed_ref,
-                session=session,
-                discharge_stack=discharge_stack,
-            )
-            hit_cycle = hit_cycle or refute_cycle
-            if is_refuted:
-                refuted.append(assumed_ref)
-                continue
-            if refute_inconclusive is not None:
-                inconclusive_reasons.append(refute_inconclusive)
-                undischarged.append(assumed_ref)
-                continue
-
-            if assumed_contrib.kind is ContributionKind.AXIOM:
-                undischarged.append(assumed_ref)
-                continue
-
-            is_discharged, discharge_cycle, discharge_inconclusive = self._is_assumption_discharged(
-                assumed_ref=assumed_ref,
-                session=session,
-                discharge_stack=discharge_stack,
-            )
-            hit_cycle = hit_cycle or discharge_cycle
-            if is_discharged:
-                discharged.append(assumed_ref)
-            else:
-                if discharge_inconclusive is not None:
-                    inconclusive_reasons.append(discharge_inconclusive)
-                undischarged.append(assumed_ref)
-
-        return (
-            tuple(discharged),
-            tuple(undischarged),
-            tuple(refuted),
-            tuple(inconclusive_reasons),
-            hit_cycle,
-        )
-
-    def _finalize_statement_result(
-        self,
-        *,
-        reference: ArtifactRef,
-        contribution: Contribution,
-        node: _VerifiedNode,
-        session: _VerificationSession,
-        discharge_stack: frozenset[ArtifactRef],
-    ) -> tuple[VerificationResult, bool]:
-        assert contribution.lean is not None
-        spec = contribution.lean
-        is_refuted, refute_cycle, refute_inconclusive = self._is_assumption_refuted(
-            assumed_ref=reference,
-            session=session,
-            discharge_stack=discharge_stack,
-        )
-        if is_refuted:
-            failed = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.FAILED,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                refuted_assumptions=(reference,),
-                reason=f"statement '{reference}' was refuted",
-            )
-            session.result_cache[reference] = failed
-            return failed, False
-
-        dep_discharged: tuple[ArtifactRef, ...] = ()
-        dep_undischarged: tuple[ArtifactRef, ...] = ()
-        dep_refuted: tuple[ArtifactRef, ...] = ()
-        dep_inconclusive: tuple[str, ...] = ()
-        dep_cycle = False
-        if node.transitive_assumptions:
-            (
-                dep_discharged,
-                dep_undischarged,
-                dep_refuted,
-                dep_inconclusive,
-                dep_cycle,
-            ) = self._evaluate_assumptions(
-                assumptions=node.transitive_assumptions,
-                session=session,
-                discharge_stack=discharge_stack,
-            )
-            if dep_refuted:
-                failed = VerificationResult(
-                    artifact_ref=reference,
-                    status=VerificationStatus.FAILED,
-                    role=spec.role,
-                    declaration=spec.declaration,
-                    target=spec.target,
-                    axioms=node.axioms,
-                    undischarged_assumptions=dep_undischarged,
-                    discharged_assumptions=dep_discharged,
-                    refuted_assumptions=dep_refuted,
-                    reason=f"assumed statement refuted: {', '.join(dep_refuted)}",
-                )
-                if not (refute_cycle or dep_cycle):
-                    session.result_cache[reference] = failed
-                return failed, refute_cycle or dep_cycle
-            if dep_inconclusive:
-                return (
-                    VerificationResult(
-                        artifact_ref=reference,
-                        status=VerificationStatus.UNVERIFIABLE,
-                        role=spec.role,
-                        declaration=spec.declaration,
-                        target=spec.target,
-                        axioms=node.axioms,
-                        undischarged_assumptions=dep_undischarged,
-                        discharged_assumptions=dep_discharged,
-                        reason="; ".join(dep_inconclusive),
-                    ),
-                    refute_cycle or dep_cycle,
-                )
-            if dep_undischarged:
-                conditional = VerificationResult(
-                    artifact_ref=reference,
-                    status=VerificationStatus.CONDITIONAL,
-                    role=spec.role,
-                    declaration=spec.declaration,
-                    target=spec.target,
-                    axioms=node.axioms,
-                    undischarged_assumptions=dep_undischarged,
-                    discharged_assumptions=dep_discharged,
-                )
-                if not (refute_cycle or dep_cycle):
-                    session.result_cache[reference] = conditional
-                return conditional, refute_cycle or dep_cycle
-
-        if refute_inconclusive is not None:
-            return (
-                VerificationResult(
-                    artifact_ref=reference,
-                    status=VerificationStatus.UNVERIFIABLE,
-                    role=spec.role,
-                    declaration=spec.declaration,
-                    target=spec.target,
-                    axioms=node.axioms,
-                    discharged_assumptions=dep_discharged,
-                    reason=refute_inconclusive,
-                ),
-                refute_cycle or dep_cycle,
-            )
-
-        if contribution.kind is ContributionKind.AXIOM:
-            well_formed = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.WELL_FORMED,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                discharged_assumptions=dep_discharged,
-            )
-            if not (refute_cycle or dep_cycle):
-                session.result_cache[reference] = well_formed
-            return well_formed, refute_cycle or dep_cycle
-
-        is_discharged, discharge_cycle, discharge_inconclusive = self._is_assumption_discharged(
-            assumed_ref=reference,
-            session=session,
-            discharge_stack=discharge_stack,
-        )
-        hit_cycle = refute_cycle or dep_cycle or discharge_cycle
-        if is_discharged:
-            verified = VerificationResult(
-                artifact_ref=reference,
-                status=VerificationStatus.VERIFIED,
-                role=spec.role,
-                declaration=spec.declaration,
-                target=spec.target,
-                axioms=node.axioms,
-                discharged_assumptions=dep_discharged,
-            )
-            session.result_cache[reference] = verified
-            return verified, False
-
-        if discharge_inconclusive is not None:
-            return (
-                VerificationResult(
-                    artifact_ref=reference,
-                    status=VerificationStatus.UNVERIFIABLE,
-                    role=spec.role,
-                    declaration=spec.declaration,
-                    target=spec.target,
-                    axioms=node.axioms,
-                    discharged_assumptions=dep_discharged,
-                    reason=discharge_inconclusive,
-                ),
-                hit_cycle,
-            )
-
-        well_formed = VerificationResult(
+        cert = LocalArtifactCertificate(
             artifact_ref=reference,
-            status=VerificationStatus.WELL_FORMED,
-            role=spec.role,
-            declaration=spec.declaration,
+            local_status=LocalStatus.LOCALLY_VALID,
+            contribution_kind=contribution.kind,
+            role=node.role,
+            declaration=node.declaration,
             target=spec.target,
             axioms=node.axioms,
-            discharged_assumptions=dep_discharged,
+            transitive_assumptions=node.transitive_assumptions,
+            env_key=node.env_key,
         )
-        if not hit_cycle:
-            session.result_cache[reference] = well_formed
-        return well_formed, hit_cycle
+        session.cert_cache[reference] = cert
+        return cert
 
-    def _is_assumption_refuted(
+    def _resolve_candidates_tiered(
         self,
         *,
-        assumed_ref: ArtifactRef,
+        seed_targets: tuple[ArtifactRef, ...],
         session: _VerificationSession,
-        discharge_stack: frozenset[ArtifactRef],
-    ) -> tuple[bool, bool, str | None]:
-        cached = session.statement_refuted_cache.get(assumed_ref)
-        if cached is not None:
-            return cached, False, None
+        proof_hints: Mapping[ArtifactRef, ArtifactRef] | None,
+    ) -> None:
+        """Schedule candidate proofs/refutations: Hints -> Fast-probe -> Full timeout."""
+        # Discover all candidate proofs and refutations reachable from seed targets iteratively.
+        discovered_targets: set[ArtifactRef] = set()
+        target_queue: deque[ArtifactRef] = deque()
+        for target in seed_targets:
+            if target not in discovered_targets:
+                discovered_targets.add(target)
+                target_queue.append(target)
 
-        hit_cycle = False
-        first_inconclusive: str | None = None
-        for candidate_ref in session.refutations_by_target.get(assumed_ref, ()):
-            _check_session_deadline(session)
-            if candidate_ref in discharge_stack:
-                hit_cycle = True
-                continue
-            try:
-                candidate_result, cand_cycle = self._verify_with_discharge(
-                    reference=candidate_ref,
-                    session=session,
-                    discharge_stack=discharge_stack | {assumed_ref},
+        ordered_refutations: list[ArtifactRef] = []
+        ordered_proofs: list[ArtifactRef] = []
+        seen_candidates: set[ArtifactRef] = set()
+        hinted_proofs: list[ArtifactRef] = []
+        hinted_set: set[ArtifactRef] = set()
+
+        while target_queue:
+            target = target_queue.popleft()
+            target_contrib = session.lookup.get(target)
+            if (
+                target_contrib is not None
+                and target_contrib.lean is not None
+                and target not in session.cert_cache
+            ):
+                session.cert_cache[target] = LocalArtifactCertificate(
+                    artifact_ref=target,
+                    local_status=LocalStatus.LOCALLY_VALID,
+                    contribution_kind=target_contrib.kind,
+                    role=target_contrib.lean.role,
+                    declaration=target_contrib.lean.declaration,
+                    target=target_contrib.lean.target,
+                    transitive_assumptions=target_contrib.lean.assumptions,
                 )
-            except _UnverifiableError:
-                raise
-            except Exception:
-                _check_session_deadline(session)
-                continue
-            if candidate_result.status is VerificationStatus.VERIFIED:
-                session.statement_refuted_cache[assumed_ref] = True
-                return True, False, None
-            _check_session_deadline(session)
-            if candidate_result.status is VerificationStatus.UNVERIFIABLE:
-                detail = candidate_result.reason or "unverifiable candidate refutation"
-                if _BUDGET_EXHAUSTED_MARKER in detail:
-                    raise _UnverifiableError(detail)
-                if first_inconclusive is None:
-                    first_inconclusive = (
-                        f"inconclusive refutation '{candidate_ref}' for '{assumed_ref}': {detail}"
+            if proof_hints is not None and target in proof_hints:
+                hint_ref = proof_hints[target]
+                if hint_ref not in hinted_set:
+                    hinted_set.add(hint_ref)
+                    hinted_proofs.append(hint_ref)
+                    seen_candidates.add(hint_ref)
+                    _enqueue_candidate_assumptions(
+                        hint_ref, session.lookup, discovered_targets, target_queue
                     )
-            hit_cycle = hit_cycle or cand_cycle
+            for ref_cand in session.refutations_by_target.get(target, ()):
+                if ref_cand not in seen_candidates:
+                    seen_candidates.add(ref_cand)
+                    ordered_refutations.append(ref_cand)
+                    _enqueue_candidate_assumptions(
+                        ref_cand, session.lookup, discovered_targets, target_queue
+                    )
+            is_axiom = target_contrib is not None and target_contrib.kind is ContributionKind.AXIOM
+            if not is_axiom:
+                for proof_cand in session.proofs_by_target.get(target, ()):
+                    if proof_cand not in seen_candidates:
+                        seen_candidates.add(proof_cand)
+                        ordered_proofs.append(proof_cand)
+                        _enqueue_candidate_assumptions(
+                            proof_cand, session.lookup, discovered_targets, target_queue
+                        )
 
-        if not hit_cycle and first_inconclusive is None:
-            session.statement_refuted_cache[assumed_ref] = False
-        return False, hit_cycle, first_inconclusive
+        # Tier 0: Explicit proof hints with full timeout.
+        for cand_ref in hinted_proofs:
+            if time.monotonic() >= session.deadline:
+                return
+            self._certify_local_in_session(reference=cand_ref, session=session)
 
-    def _is_assumption_discharged(
-        self,
-        *,
-        assumed_ref: ArtifactRef,
-        session: _VerificationSession,
-        discharge_stack: frozenset[ArtifactRef],
-    ) -> tuple[bool, bool, str | None]:
-        cached = session.statement_discharged_cache.get(assumed_ref)
-        if cached is not None:
-            return cached, False, None
+        # Tier 1: Fast-probe pass across refutations and proofs so cheap witnesses
+        # clear before slow spam consumes the overall budget.
+        use_fast_probe = (
+            self._fast_probe_timeout_seconds is not None
+            and self._fast_probe_timeout_seconds < self._timeout_seconds
+        )
+        slow_candidates: list[ArtifactRef] = []
+        tier1_order = (*ordered_refutations, *ordered_proofs)
 
-        hit_cycle = False
-        first_inconclusive: str | None = None
-        for candidate_ref in session.proofs_by_target.get(assumed_ref, ()):
-            _check_session_deadline(session)
-            if candidate_ref in discharge_stack:
-                hit_cycle = True
-                continue
-            try:
-                candidate_result, cand_cycle = self._verify_with_discharge(
-                    reference=candidate_ref,
+        prev_override = session.timeout_override
+        try:
+            if use_fast_probe:
+                session.timeout_override = self._fast_probe_timeout_seconds
+            for cand_ref in tier1_order:
+                if time.monotonic() >= session.deadline:
+                    return
+                cert = self._certify_local_in_session(reference=cand_ref, session=session)
+                if cert.failure_kind is FailureKind.BUDGET_EXHAUSTED:
+                    return
+                if use_fast_probe and cert.failure_kind is FailureKind.TIMEOUT:
+                    slow_candidates.append(cand_ref)
+
+            if not use_fast_probe or not slow_candidates:
+                return
+
+            # Tier 2: Full-timeout escalation only for candidates whose target is not yet settled.
+            session.timeout_override = prev_override
+            lfp_after_t1 = compute_lfp_state(session.cert_cache)
+            for cand_ref in slow_candidates:
+                if time.monotonic() >= session.deadline:
+                    return
+                cand_contrib = session.lookup.get(cand_ref)
+                if cand_contrib is None or cand_contrib.lean is None:
+                    continue
+                cand_target = cand_contrib.lean.target
+                if (
+                    cand_contrib.lean.role is LeanRole.PROOF
+                    and cand_target is not None
+                    and cand_target in lfp_after_t1.discharged_statements
+                ):
+                    continue
+                cert = self._certify_local_in_session(
+                    reference=cand_ref,
                     session=session,
-                    discharge_stack=discharge_stack | {assumed_ref},
+                    force_retry=True,
                 )
-            except _UnverifiableError:
-                raise
-            except Exception:
-                _check_session_deadline(session)
-                continue
-            if candidate_result.status is VerificationStatus.VERIFIED:
-                session.statement_discharged_cache[assumed_ref] = True
-                return True, False, None
-            _check_session_deadline(session)
-            if candidate_result.status is VerificationStatus.UNVERIFIABLE:
-                detail = candidate_result.reason or "unverifiable candidate proof"
-                if _BUDGET_EXHAUSTED_MARKER in detail:
-                    raise _UnverifiableError(detail)
-                if first_inconclusive is None:
-                    first_inconclusive = (
-                        f"inconclusive proof '{candidate_ref}' for '{assumed_ref}': {detail}"
-                    )
-            hit_cycle = hit_cycle or cand_cycle
-
-        if not hit_cycle and first_inconclusive is None:
-            session.statement_discharged_cache[assumed_ref] = False
-        return False, hit_cycle, first_inconclusive
+                if cert.failure_kind is FailureKind.BUDGET_EXHAUSTED:
+                    return
+                if cert.local_status is LocalStatus.LOCALLY_VALID:
+                    lfp_after_t1 = compute_lfp_state(session.cert_cache)
+        finally:
+            session.timeout_override = prev_override
 
     def _compile_and_verify_node(
         self,
@@ -885,9 +877,10 @@ class LeanVerifier:
         reference: ArtifactRef,
         session: _VerificationSession,
         stack: frozenset[ArtifactRef],
+        require_oleans: bool = False,
     ) -> _VerifiedNode:
         cached = session.verified_cache.get(reference)
-        if cached is not None:
+        if cached is not None and (not require_oleans or bool(cached.self_oleans)):
             return cached
 
         if reference in stack:
@@ -903,50 +896,50 @@ class LeanVerifier:
         toolchain = self._ensure_toolchain(deadline=session.deadline)
         _require_matching_toolchain(spec.toolchain, toolchain.version)
 
-        # Enforce unique `.lean` module paths and toolchain consistency across closure
-        self._check_closure_invariants(
-            reference, session.lookup, expected_toolchain=spec.toolchain, mathlib=toolchain.mathlib
+        # Single-pass iterative topological sort + closure invariant enforcement (O(V + E),
+        # immune to Python RecursionError on deep chains and bounded by max_closure_nodes).
+        closure_order = self._plan_closure_order(
+            reference,
+            session.lookup,
+            expected_toolchain=spec.toolchain,
+            mathlib=toolchain.mathlib,
+            outer_stack=stack,
         )
 
-        next_stack = stack | {reference}
-
-        # Verify transitive dependencies (CONTEXT or PROOF)
-        dep_nodes: list[_VerifiedNode] = []
-        for dep_ref in spec.dependencies:
-            dep_contrib = session.lookup.get(dep_ref)
-            if dep_contrib is None:
-                raise _VerificationFailure(f"missing dependency '{dep_ref}'")
-            if dep_contrib.lean is None or dep_contrib.lean.role not in _ALLOWED_DEPENDENCY_ROLES:
-                raise _VerificationFailure(
-                    f"dependency '{dep_ref}' must be a Lean context or proof artifact"
-                )
-            dep_nodes.append(
-                self._compile_and_verify_node(
-                    reference=dep_ref,
-                    session=session,
-                    stack=next_stack,
-                )
+        # Verify every node in topological order (leaves first, root last).
+        for idx, node_ref in enumerate(closure_order):
+            is_root = idx == len(closure_order) - 1
+            need_oleans = require_oleans or not is_root
+            existing = session.verified_cache.get(node_ref)
+            if existing is not None and (not need_oleans or bool(existing.self_oleans)):
+                continue
+            self._verify_single_node(
+                reference=node_ref,
+                session=session,
+                toolchain=toolchain,
+                outer_stack=stack | {reference},
+                need_oleans=need_oleans,
             )
 
-        # Verify & seal assumptions (STATEMENT)
-        assumption_nodes: list[_VerifiedNode] = []
-        for assumed_ref in spec.assumptions:
-            assumed_contrib = session.lookup.get(assumed_ref)
-            if assumed_contrib is None:
-                raise _VerificationFailure(f"missing assumption '{assumed_ref}'")
-            if assumed_contrib.lean is None or assumed_contrib.lean.role is not LeanRole.STATEMENT:
-                raise _VerificationFailure(
-                    f"assumption '{assumed_ref}' must be a Lean statement artifact"
-                )
-            assumption_nodes.append(
-                self._compile_and_verify_node(
-                    reference=assumed_ref,
-                    session=session,
-                    stack=next_stack,
-                )
-            )
+        return session.verified_cache[reference]
 
-        # Verify target statement independently (if present)
+    def _verify_single_node(
+        self,
+        *,
+        reference: ArtifactRef,
+        session: _VerificationSession,
+        toolchain: _ToolchainInfo,
+        outer_stack: frozenset[ArtifactRef],
+        need_oleans: bool,
+    ) -> _VerifiedNode:
+        contribution = session.lookup.get(reference)
+        assert contribution is not None and contribution.lean is not None
+        spec = contribution.lean
+
+        dep_nodes = [session.verified_cache[dep_ref] for dep_ref in spec.dependencies]
+        assumption_nodes = [session.verified_cache[a_ref] for a_ref in spec.assumptions]
+
+        # Verify target statement independently (if present) with full `.olean` materialization.
         target_node: _VerifiedNode | None = None
         if spec.target is not None:
             target_contrib = session.lookup.get(spec.target)
@@ -963,25 +956,330 @@ class LeanVerifier:
             target_node = self._compile_and_verify_node(
                 reference=spec.target,
                 session=session,
-                stack=next_stack,
+                stack=outer_stack | {reference},
+                require_oleans=True,
             )
 
         # Collect ordered upstream .olean files (deps first, then sealed assumptions)
         dep_oleans = _collect_upstream_oleans(dep_nodes, assumption_nodes)
+        upstream_bytes = sum(entry.total_bytes() for entry in dep_oleans)
+        if target_node is not None:
+            upstream_bytes += sum(entry.total_bytes() for entry in target_node.dep_oleans)
+            upstream_bytes += sum(entry.total_bytes() for entry in target_node.self_oleans)
+        if upstream_bytes > self._max_closure_olean_bytes:
+            raise _UnverifiableError(
+                f"upstream .olean closure for '{reference}' ({upstream_bytes} bytes) "
+                f"exceeds limit ({self._max_closure_olean_bytes} bytes)",
+                failure_kind=FailureKind.CLOSURE_LIMIT,
+            )
 
         # Track transitive assumptions & allowed assumption declaration names
         transitive_assumptions_set: set[ArtifactRef] = set(spec.assumptions)
         assumption_decl_names: set[str] = set()
+        upstream_env_keys: list[str] = []
         for dep_node in dep_nodes:
             transitive_assumptions_set.update(dep_node.transitive_assumptions)
             assumption_decl_names.update(dep_node.assumption_decl_names)
+            if dep_node.env_key is not None:
+                upstream_env_keys.append(dep_node.env_key)
         for assumption_node in assumption_nodes:
             transitive_assumptions_set.update(assumption_node.transitive_assumptions)
             assumption_decl_names.update(assumption_node.assumption_decl_names)
             if assumption_node.declaration is not None:
                 assumption_decl_names.add(assumption_node.declaration)
+            if assumption_node.env_key is not None:
+                upstream_env_keys.append(assumption_node.env_key)
+        if target_node is not None and target_node.env_key is not None:
+            upstream_env_keys.append(f"target:{target_node.env_key}")
 
-        # Compile this artifact in a separate throwaway directory (never exposing trusted store)
+        env_key = compute_env_key(
+            artifact_ref=reference,
+            lean_version=toolchain.version,
+            lean_cli_flags=_LEAN_COMPILE_CLI_FLAGS,
+            mathlib_fingerprint=toolchain.mathlib_fingerprint,
+            checker_source_sha256=toolchain.checker_source_sha256,
+            upstream_env_keys=tuple(upstream_env_keys),
+        )
+        effective_timeout = (
+            session.timeout_override
+            if session.timeout_override is not None
+            else self._timeout_seconds
+        )
+        policy_hash = compute_resource_policy_hash(
+            timeout_seconds=effective_timeout,
+            memory_max_bytes=self._memory_max_bytes,
+            max_output_bytes=self._max_output_bytes,
+            max_olean_bytes=self._max_olean_bytes,
+            max_artifact_olean_bytes=self._max_artifact_olean_bytes,
+            max_closure_nodes=self._max_closure_nodes,
+            max_closure_olean_bytes=self._max_closure_olean_bytes,
+            checker_max_heartbeats=self._checker_max_heartbeats,
+        )
+
+        # Persistent cache lookup (if enabled)
+        if self._cache is not None:
+            cached_node = self._try_load_from_persistent_cache(
+                env_key=env_key,
+                policy_hash=policy_hash,
+                spec=spec,
+                dep_oleans=dep_oleans,
+                transitive_assumptions=tuple(sorted(transitive_assumptions_set)),
+                assumption_decl_names=frozenset(assumption_decl_names),
+                need_oleans=need_oleans,
+            )
+            if cached_node is not None:
+                session.verified_cache[reference] = cached_node
+                return cached_node
+
+        # Cache miss: compile and kernel-check this artifact cleanly.
+        try:
+            node = self._compile_and_check_uncached(
+                reference=reference,
+                contribution=contribution,
+                dep_oleans=dep_oleans,
+                target_node=target_node,
+                transitive_assumptions=tuple(sorted(transitive_assumptions_set)),
+                assumption_decl_names=frozenset(assumption_decl_names),
+                env_key=env_key,
+                toolchain=toolchain,
+                session=session,
+            )
+        except _VerificationFailure as error:
+            if self._cache is not None:
+                with self._cache.single_flight_lock(env_key):
+                    self._cache.put_certificate(
+                        env_key=env_key,
+                        certificate=LocalArtifactCertificate(
+                            artifact_ref=reference,
+                            local_status=LocalStatus.FAILED,
+                            contribution_kind=contribution.kind,
+                            role=spec.role,
+                            declaration=spec.declaration,
+                            target=spec.target,
+                            reason=str(error),
+                            env_key=env_key,
+                        ),
+                    )
+            raise
+        except _UnverifiableError as error:
+            if self._cache is not None:
+                with self._cache.single_flight_lock(env_key):
+                    self._cache.put_negative(
+                        env_key=env_key,
+                        resource_policy_hash=policy_hash,
+                        artifact_ref=reference,
+                        contribution_kind=contribution.kind,
+                        role=spec.role,
+                        declaration=spec.declaration,
+                        target=spec.target,
+                        failure_kind=error.failure_kind,
+                        reason=str(error),
+                    )
+            raise
+
+        if self._cache is not None:
+            retain_blobs = (
+                spec.role in {LeanRole.CONTEXT, LeanRole.STATEMENT}
+                or reference in session.dependency_referenced_refs
+            )
+            pinned = spec.role in {LeanRole.CONTEXT, LeanRole.STATEMENT}
+            self._store_node_in_persistent_cache(
+                reference=reference,
+                contribution=contribution,
+                node=node,
+                env_key=env_key,
+                retain_blobs=retain_blobs,
+                pinned=pinned,
+            )
+
+        session.verified_cache[reference] = node
+        return node
+
+    def _try_load_from_persistent_cache(
+        self,
+        *,
+        env_key: str,
+        policy_hash: str,
+        spec: object,
+        dep_oleans: tuple[_OleanEntry, ...],
+        transitive_assumptions: tuple[ArtifactRef, ...],
+        assumption_decl_names: frozenset[str],
+        need_oleans: bool,
+    ) -> _VerifiedNode | None:
+        assert self._cache is not None
+        del spec
+        record = self._cache.get_certificate(env_key)
+        if record is not None:
+            cert = record.certificate
+            if cert.local_status is LocalStatus.FAILED:
+                raise _VerificationFailure(cert.reason or "cached verification failure")
+            if cert.local_status is LocalStatus.LOCALLY_VALID and cert.role is not None:
+                if not need_oleans:
+                    return _VerifiedNode(
+                        role=cert.role,
+                        declaration=cert.declaration,
+                        self_oleans=(),
+                        dep_oleans=dep_oleans,
+                        sealed_entrypoint_olean=None,
+                        axioms=cert.axioms,
+                        transitive_assumptions=transitive_assumptions,
+                        assumption_decl_names=assumption_decl_names,
+                        env_key=env_key,
+                    )
+                hydrated_self = self._hydrate_cached_oleans(record.self_oleans)
+                if hydrated_self is None:
+                    return None
+                hydrated_sealed: _OleanEntry | None = None
+                if cert.role is LeanRole.STATEMENT:
+                    if record.sealed_entrypoint_olean is None:
+                        return None
+                    sealed_list = self._hydrate_cached_oleans((record.sealed_entrypoint_olean,))
+                    if sealed_list is None:
+                        return None
+                    hydrated_sealed = sealed_list[0]
+                return _VerifiedNode(
+                    role=cert.role,
+                    declaration=cert.declaration,
+                    self_oleans=hydrated_self,
+                    dep_oleans=dep_oleans,
+                    sealed_entrypoint_olean=hydrated_sealed,
+                    axioms=cert.axioms,
+                    transitive_assumptions=transitive_assumptions,
+                    assumption_decl_names=assumption_decl_names,
+                    env_key=env_key,
+                )
+
+        neg = self._cache.get_negative(env_key=env_key, resource_policy_hash=policy_hash)
+        if neg is not None:
+            raise _UnverifiableError(
+                neg.reason or "cached resource limit failure",
+                failure_kind=neg.failure_kind or FailureKind.OPERATIONAL_ERROR,
+            )
+        return None
+
+    def _hydrate_cached_oleans(
+        self,
+        entries: tuple[CachedOleanFile, ...],
+    ) -> tuple[_OleanEntry, ...] | None:
+        assert self._cache is not None
+        if not entries:
+            return None
+        hydrated: list[_OleanEntry] = []
+        for item in entries:
+            blob_path = self._cache.get_verified_blob(item.sha256, max_bytes=self._max_olean_bytes)
+            if blob_path is None:
+                return None
+            sidecars: list[tuple[str, Path, str]] = []
+            sidecar_sizes: list[int] = []
+            for suffix, side_sha, side_size in item.sidecars:
+                side_path = self._cache.get_verified_blob(side_sha, max_bytes=self._max_olean_bytes)
+                if side_path is None:
+                    return None
+                sidecars.append((suffix, side_path, side_sha))
+                sidecar_sizes.append(side_size)
+            hydrated.append(
+                _OleanEntry(
+                    module=item.module,
+                    path=blob_path,
+                    sha256=item.sha256,
+                    sidecars=tuple(sidecars),
+                    size_bytes=item.size_bytes,
+                    sidecar_sizes=tuple(sidecar_sizes),
+                )
+            )
+        return tuple(hydrated)
+
+    def _store_node_in_persistent_cache(
+        self,
+        *,
+        reference: ArtifactRef,
+        contribution: Contribution,
+        node: _VerifiedNode,
+        env_key: str,
+        retain_blobs: bool,
+        pinned: bool,
+    ) -> None:
+        assert self._cache is not None and contribution.lean is not None
+        spec = contribution.lean
+        with self._cache.single_flight_lock(env_key):
+            cached_self: list[CachedOleanFile] = []
+            cached_sealed: CachedOleanFile | None = None
+            if retain_blobs:
+                for entry in node.self_oleans:
+                    self._cache.put_blob(
+                        entry.path,
+                        sha256=entry.sha256,
+                        size_bytes=entry.size_bytes,
+                        pinned=pinned,
+                    )
+                    side_manifest: list[tuple[str, str, int]] = []
+                    for idx, (suffix, side_path, side_sha) in enumerate(entry.sidecars):
+                        side_size = (
+                            entry.sidecar_sizes[idx]
+                            if idx < len(entry.sidecar_sizes)
+                            else side_path.stat().st_size
+                        )
+                        self._cache.put_blob(
+                            side_path,
+                            sha256=side_sha,
+                            size_bytes=side_size,
+                            pinned=pinned,
+                        )
+                        side_manifest.append((suffix, side_sha, side_size))
+                    cached_self.append(
+                        CachedOleanFile(
+                            module=entry.module,
+                            sha256=entry.sha256,
+                            size_bytes=entry.size_bytes,
+                            sidecars=tuple(side_manifest),
+                        )
+                    )
+                if node.sealed_entrypoint_olean is not None:
+                    sealed = node.sealed_entrypoint_olean
+                    self._cache.put_blob(
+                        sealed.path,
+                        sha256=sealed.sha256,
+                        size_bytes=sealed.size_bytes,
+                        pinned=True,
+                    )
+                    cached_sealed = CachedOleanFile(
+                        module=sealed.module,
+                        sha256=sealed.sha256,
+                        size_bytes=sealed.size_bytes,
+                    )
+
+            self._cache.put_certificate(
+                env_key=env_key,
+                certificate=LocalArtifactCertificate(
+                    artifact_ref=reference,
+                    local_status=LocalStatus.LOCALLY_VALID,
+                    contribution_kind=contribution.kind,
+                    role=node.role,
+                    declaration=node.declaration,
+                    target=spec.target,
+                    axioms=node.axioms,
+                    transitive_assumptions=node.transitive_assumptions,
+                    env_key=env_key,
+                ),
+                self_oleans=tuple(cached_self),
+                sealed_entrypoint_olean=cached_sealed,
+            )
+
+    def _compile_and_check_uncached(
+        self,
+        *,
+        reference: ArtifactRef,
+        contribution: Contribution,
+        dep_oleans: tuple[_OleanEntry, ...],
+        target_node: _VerifiedNode | None,
+        transitive_assumptions: tuple[ArtifactRef, ...],
+        assumption_decl_names: frozenset[str],
+        env_key: str,
+        toolchain: _ToolchainInfo,
+        session: _VerificationSession,
+    ) -> _VerifiedNode:
+        assert contribution.lean is not None
+        spec = contribution.lean
         slot_name = f"artifact_{len(session.verified_cache)}_{_safe_dir_label(reference)}"
         trusted_artifact_dir = session.trusted_store_dir / slot_name
         trusted_artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -991,6 +1289,7 @@ class LeanVerifier:
             trusted_out_dir=trusted_artifact_dir / "compiled",
             toolchain=toolchain,
             deadline=session.deadline,
+            timeout_override=session.timeout_override,
         )
 
         # Verify SHA-256 integrity of every upstream/target .olean before running trusted checker
@@ -1003,7 +1302,10 @@ class LeanVerifier:
         # Run trusted kernel checker inside the OS sandbox (never writing into trusted_store_dir)
         checker_work_dir = session.session_dir / f"check_{slot_name}"
         checker_work_dir.mkdir(parents=True, exist_ok=True)
-        checker_ro_paths = (session.trusted_store_dir,)
+        ro_paths_list: list[Path] = [session.trusted_store_dir]
+        if self._cache is not None:
+            ro_paths_list.append(self._cache.root_dir / "blobs")
+        checker_ro_paths = tuple(ro_paths_list)
 
         if spec.role is LeanRole.CONTEXT:
             response = self._run_checker(
@@ -1011,6 +1313,7 @@ class LeanVerifier:
                 work_dir=checker_work_dir,
                 ro_paths=checker_ro_paths,
                 deadline=session.deadline,
+                timeout_override=session.timeout_override,
                 payload={
                     "command": "verify_context",
                     "sysroot": str(toolchain.sysroot),
@@ -1019,17 +1322,19 @@ class LeanVerifier:
                     "allowed_assumptions": sorted(assumption_decl_names),
                 },
             )
-            node = _VerifiedNode(
+            return _VerifiedNode(
                 role=spec.role,
                 declaration=None,
                 self_oleans=self_oleans,
                 dep_oleans=dep_oleans,
                 sealed_entrypoint_olean=None,
                 axioms=_extract_axioms(response),
-                transitive_assumptions=tuple(sorted(transitive_assumptions_set)),
-                assumption_decl_names=frozenset(assumption_decl_names),
+                transitive_assumptions=transitive_assumptions,
+                assumption_decl_names=assumption_decl_names,
+                env_key=env_key,
             )
-        elif spec.role is LeanRole.STATEMENT:
+
+        if spec.role is LeanRole.STATEMENT:
             assert spec.declaration is not None
             helper_oleans = self_oleans[:-1]
             entrypoint_olean = self_oleans[-1]
@@ -1043,6 +1348,7 @@ class LeanVerifier:
                 work_dir=checker_work_dir,
                 ro_paths=checker_ro_paths,
                 deadline=session.deadline,
+                timeout_override=session.timeout_override,
                 payload={
                     "command": "verify_and_seal_statement",
                     "sysroot": str(toolchain.sysroot),
@@ -1057,7 +1363,7 @@ class LeanVerifier:
             )
             sealed_root = trusted_artifact_dir / "sealed"
             sealed_out = sealed_root / Path(spec.entrypoint).with_suffix(".olean")
-            sealed_sha256, _ = self._copy_untrusted_olean(
+            sealed_sha256, sealed_size = self._copy_untrusted_olean(
                 sealed_staging_out,
                 sealed_out,
                 root_dir=sealed_staging_root,
@@ -1065,7 +1371,7 @@ class LeanVerifier:
                 require_olean_magic=True,
                 remaining_artifact_bytes=self._max_olean_bytes,
             )
-            node = _VerifiedNode(
+            return _VerifiedNode(
                 role=spec.role,
                 declaration=spec.declaration,
                 self_oleans=self_oleans,
@@ -1074,83 +1380,104 @@ class LeanVerifier:
                     module=entrypoint_olean.module,
                     path=sealed_out,
                     sha256=sealed_sha256,
+                    size_bytes=sealed_size,
                 ),
                 axioms=_extract_axioms(response),
-                transitive_assumptions=tuple(sorted(transitive_assumptions_set)),
-                assumption_decl_names=frozenset(assumption_decl_names),
+                transitive_assumptions=transitive_assumptions,
+                assumption_decl_names=assumption_decl_names,
+                env_key=env_key,
             )
+
+        assert spec.declaration is not None
+        if spec.role is LeanRole.REFUTATION:
+            mode = "refutes"
+        elif spec.target is not None:
+            mode = "proves"
         else:
-            assert spec.declaration is not None
-            if spec.role is LeanRole.REFUTATION:
-                mode = "refutes"
-            elif spec.target is not None:
-                mode = "proves"
-            else:
-                mode = "standalone"
-            request: dict[str, object] = {
-                "command": "verify_proof",
-                "sysroot": str(toolchain.sysroot),
-                "dep_oleans": [entry.to_json() for entry in dep_oleans],
-                "self_oleans": [entry.to_json() for entry in self_oleans],
-                "declaration": spec.declaration,
-                "mode": mode,
-                "allowed_assumptions": sorted(assumption_decl_names),
+            mode = "standalone"
+        request: dict[str, object] = {
+            "command": "verify_proof",
+            "sysroot": str(toolchain.sysroot),
+            "dep_oleans": [entry.to_json() for entry in dep_oleans],
+            "self_oleans": [entry.to_json() for entry in self_oleans],
+            "declaration": spec.declaration,
+            "mode": mode,
+            "allowed_assumptions": sorted(assumption_decl_names),
+        }
+        if target_node is not None:
+            assert target_node.declaration is not None
+            request["target"] = {
+                "dep_oleans": [entry.to_json() for entry in target_node.dep_oleans],
+                "self_oleans": [entry.to_json() for entry in target_node.self_oleans],
+                "declaration": target_node.declaration,
             }
-            if target_node is not None:
-                assert target_node.declaration is not None
-                request["target"] = {
-                    "dep_oleans": [entry.to_json() for entry in target_node.dep_oleans],
-                    "self_oleans": [entry.to_json() for entry in target_node.self_oleans],
-                    "declaration": target_node.declaration,
-                }
-            response = self._run_checker(
-                toolchain=toolchain,
-                work_dir=checker_work_dir,
-                ro_paths=checker_ro_paths,
-                deadline=session.deadline,
-                payload=request,
-            )
-            node = _VerifiedNode(
-                role=spec.role,
-                declaration=spec.declaration,
-                self_oleans=self_oleans,
-                dep_oleans=dep_oleans,
-                sealed_entrypoint_olean=None,
-                axioms=_extract_axioms(response),
-                transitive_assumptions=tuple(sorted(transitive_assumptions_set)),
-                assumption_decl_names=frozenset(assumption_decl_names),
-            )
+        response = self._run_checker(
+            toolchain=toolchain,
+            work_dir=checker_work_dir,
+            ro_paths=checker_ro_paths,
+            deadline=session.deadline,
+            timeout_override=session.timeout_override,
+            payload=request,
+        )
+        return _VerifiedNode(
+            role=spec.role,
+            declaration=spec.declaration,
+            self_oleans=self_oleans,
+            dep_oleans=dep_oleans,
+            sealed_entrypoint_olean=None,
+            axioms=_extract_axioms(response),
+            transitive_assumptions=transitive_assumptions,
+            assumption_decl_names=assumption_decl_names,
+            env_key=env_key,
+        )
 
-        session.verified_cache[reference] = node
-        return node
-
-    def _check_closure_invariants(
+    def _plan_closure_order(
         self,
         root_ref: ArtifactRef,
         lookup: ContributionLookup,
         *,
         expected_toolchain: str,
         mathlib: MathlibInstallation | None,
-    ) -> None:
-        visited: set[ArtifactRef] = set()
+        outer_stack: frozenset[ArtifactRef],
+    ) -> tuple[ArtifactRef, ...]:
+        """Iteratively validate closure invariants and return topological build order."""
+        state: dict[ArtifactRef, int] = {}  # 0=unseen, 1=on-stack, 2=done
         seen_paths: dict[str, tuple[ArtifactRef, str]] = {}
+        order: list[ArtifactRef] = []
+        work_stack: list[tuple[ArtifactRef, bool]] = [(root_ref, False)]
 
-        def walk(ref: ArtifactRef, path_stack: frozenset[ArtifactRef]) -> None:
-            if ref in path_stack:
+        while work_stack:
+            ref, expanded = work_stack.pop()
+            if expanded:
+                state[ref] = 2
+                order.append(ref)
+                continue
+
+            cur_state = state.get(ref, 0)
+            if cur_state == 2:
+                continue
+            if cur_state == 1 or ref in outer_stack:
                 raise _VerificationFailure(f"cyclic Lean dependency involving '{ref}'")
-            if ref in visited:
-                return
-            visited.add(ref)
+
+            if len(state) >= self._max_closure_nodes:
+                raise _UnverifiableError(
+                    f"Lean dependency closure exceeded maximum node count "
+                    f"({self._max_closure_nodes})",
+                    failure_kind=FailureKind.CLOSURE_LIMIT,
+                )
+
             contribution = lookup.get(ref)
             if contribution is None:
                 raise _VerificationFailure(f"missing referenced artifact '{ref}'")
             if contribution.lean is None:
                 raise _VerificationFailure(f"referenced artifact '{ref}' has no LeanSpec")
-            if contribution.lean.toolchain != expected_toolchain:
+            spec = contribution.lean
+            if spec.toolchain != expected_toolchain:
                 raise _VerificationFailure(
-                    f"toolchain mismatch: '{ref}' pins '{contribution.lean.toolchain}', "
+                    f"toolchain mismatch: '{ref}' pins '{spec.toolchain}', "
                     f"expected '{expected_toolchain}'"
                 )
+
             for source_file in contribution.files:
                 if not source_file.path.endswith(".lean"):
                     continue
@@ -1173,11 +1500,40 @@ class LeanVerifier:
                     )
                 seen_paths[folded] = (ref, source_file.path)
 
-            next_stack = path_stack | {ref}
-            for upstream_ref in (*contribution.lean.dependencies, *contribution.lean.assumptions):
-                walk(upstream_ref, next_stack)
+            for dep_ref in spec.dependencies:
+                dep_contrib = lookup.get(dep_ref)
+                if dep_contrib is None:
+                    raise _VerificationFailure(f"missing dependency '{dep_ref}'")
+                if (
+                    dep_contrib.lean is None
+                    or dep_contrib.lean.role not in _ALLOWED_DEPENDENCY_ROLES
+                ):
+                    raise _VerificationFailure(
+                        f"dependency '{dep_ref}' must be a Lean context or proof artifact"
+                    )
+            for assumed_ref in spec.assumptions:
+                assumed_contrib = lookup.get(assumed_ref)
+                if assumed_contrib is None:
+                    raise _VerificationFailure(f"missing assumption '{assumed_ref}'")
+                if (
+                    assumed_contrib.lean is None
+                    or assumed_contrib.lean.role is not LeanRole.STATEMENT
+                ):
+                    raise _VerificationFailure(
+                        f"assumption '{assumed_ref}' must be a Lean statement artifact"
+                    )
 
-        walk(root_ref, frozenset())
+            state[ref] = 1
+            work_stack.append((ref, True))
+            upstreams = (*spec.dependencies, *spec.assumptions)
+            for upstream_ref in reversed(upstreams):
+                up_state = state.get(upstream_ref, 0)
+                if up_state == 1 or upstream_ref in outer_stack:
+                    raise _VerificationFailure(f"cyclic Lean dependency involving '{upstream_ref}'")
+                if up_state == 0:
+                    work_stack.append((upstream_ref, False))
+
+        return tuple(order)
 
     def _compile_artifact_files(
         self,
@@ -1187,6 +1543,7 @@ class LeanVerifier:
         trusted_out_dir: Path,
         toolchain: _ToolchainInfo,
         deadline: float,
+        timeout_override: float | None = None,
     ) -> tuple[_OleanEntry, ...]:
         assert contribution.lean is not None
         lean_files = tuple(f for f in contribution.files if f.path.endswith(".lean"))
@@ -1263,6 +1620,7 @@ class LeanVerifier:
                         label=f"compiling '{rel_path}'",
                         deadline=deadline,
                         failure_is_unverifiable=False,
+                        timeout_override=timeout_override,
                     )
                     trusted_olean = trusted_out_dir / Path(rel_path).with_suffix(".olean")
                     olean_sha256, olean_size = self._copy_untrusted_olean(
@@ -1275,6 +1633,7 @@ class LeanVerifier:
                     )
                     remaining_artifact_bytes -= olean_size
                     sidecars: list[tuple[str, Path, str]] = []
+                    sidecar_sizes: list[int] = []
                     for suffix in _OLEAN_MODULE_SIDECAR_SUFFIXES:
                         out_sidecar = out_olean.with_name(out_olean.name + suffix)
                         if out_sidecar.exists() or out_sidecar.is_symlink():
@@ -1289,12 +1648,15 @@ class LeanVerifier:
                             )
                             remaining_artifact_bytes -= sidecar_size
                             sidecars.append((suffix, trusted_sidecar, sidecar_sha256))
+                            sidecar_sizes.append(sidecar_size)
                     compiled.append(
                         _OleanEntry(
                             module=_path_to_module(rel_path),
                             path=trusted_olean,
                             sha256=olean_sha256,
                             sidecars=tuple(sidecars),
+                            size_bytes=olean_size,
+                            sidecar_sizes=tuple(sidecar_sizes),
                         )
                     )
                 return tuple(compiled)
@@ -1338,6 +1700,7 @@ class LeanVerifier:
         ro_paths: tuple[Path, ...],
         deadline: float,
         payload: dict[str, object],
+        timeout_override: float | None = None,
     ) -> dict[str, object]:
         resolved_work = work_dir.resolve()
         request_path = resolved_work / "checker_request.json"
@@ -1390,6 +1753,7 @@ class LeanVerifier:
             label="running kernel checker",
             deadline=deadline,
             failure_is_unverifiable=True,
+            timeout_override=timeout_override,
         )
         if not response_path.is_file():
             raise _UnverifiableError("kernel checker did not write a response file")
@@ -1451,88 +1815,86 @@ class LeanVerifier:
                 deadline=deadline,
             )
 
+        checker_source = load_checker_lean_source()
+        checker_source_sha256 = hashlib.sha256(checker_source.encode("utf-8")).hexdigest()
+        checker_runner_sha256 = hashlib.sha256(CHECKER_RUNNER_SOURCE.encode("utf-8")).hexdigest()
+        mathlib_fp = mathlib_env_fingerprint(version, mathlib)
+
+        leanc_path = sysroot / "bin" / "leanc"
+        build_mode = "native" if leanc_path.is_file() else "interpreted"
+
+        if self._cache is not None:
+            checker_key = compute_checker_cache_key(
+                lean_version=version,
+                checker_source_sha256=checker_source_sha256,
+                checker_runner_sha256=checker_runner_sha256,
+                build_mode=build_mode,
+            )
+            persistent_checker_dir = self._cache.checker_dir_for(checker_key)
+            with self._cache.single_flight_lock(f"checker_{checker_key}"):
+                ready_marker = persistent_checker_dir / ".ready"
+                if not ready_marker.is_file():
+                    staging_dir = Path(
+                        tempfile.mkdtemp(
+                            prefix="checker_stage_",
+                            dir=self._cache.root_dir / "checkers",
+                        )
+                    ).resolve()
+                    try:
+                        _, built_exe = self._build_checker_in_dir(
+                            checker_dir=staging_dir,
+                            checker_source=checker_source,
+                            lean_exe=lean_exe,
+                            libdir=libdir,
+                            leanc_path=leanc_path,
+                            deadline=deadline,
+                        )
+                        ready_marker_stage = staging_dir / ".ready"
+                        ready_marker_stage.write_text(
+                            "native" if built_exe is not None else "interpreted",
+                            encoding="ascii",
+                        )
+                        if persistent_checker_dir.exists():
+                            _set_tree_writable(persistent_checker_dir)
+                            shutil.rmtree(persistent_checker_dir)
+                        os.replace(staging_dir, persistent_checker_dir)
+                        _set_tree_readonly(persistent_checker_dir, preserve_executable=True)
+                    except Exception:
+                        _set_tree_writable(staging_dir)
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                        raise
+
+                mode_text = ready_marker.read_text(encoding="ascii").strip()
+                cached_exe = persistent_checker_dir / "discovery_verify_checker"
+                checker_executable: Path | None = (
+                    cached_exe if mode_text == "native" and cached_exe.is_file() else None
+                )
+                checker_runner = persistent_checker_dir / "RunChecker.lean"
+                self._toolchain_info = _ToolchainInfo(
+                    version=version,
+                    sysroot=sysroot,
+                    libdir=libdir,
+                    lean_exe=lean_exe,
+                    checker_dir=persistent_checker_dir,
+                    checker_runner=checker_runner,
+                    checker_executable=checker_executable,
+                    mathlib=mathlib,
+                    checker_source_sha256=checker_source_sha256,
+                    mathlib_fingerprint=mathlib_fp,
+                )
+                return self._toolchain_info
+
         tempdir = tempfile.TemporaryDirectory(prefix="discovery_net_checker_")
         checker_dir = Path(tempdir.name).resolve()
-        checker_src = checker_dir / CHECKER_MODULE_PATH
-        checker_src.parent.mkdir(parents=True, exist_ok=True)
-        checker_source = load_checker_lean_source()
-        checker_src.write_text(checker_source, encoding="utf-8")
-        checker_olean = checker_src.with_suffix(".olean")
-        checker_runner = checker_dir / "RunChecker.lean"
-        checker_runner.write_text(CHECKER_RUNNER_SOURCE, encoding="utf-8")
-
-        home_dir = checker_dir / "home"
-        home_dir.mkdir(parents=True, exist_ok=True)
-        clean_env = _clean_subprocess_env(lean_path=str(libdir), home_dir=home_dir)
-        checker_executable: Path | None = None
-        leanc_path = sysroot / "bin" / "leanc"
-        checker_build_timeout = max(self._timeout_seconds, 60.0)
         try:
-            if leanc_path.is_file():
-                native_src = checker_dir / "DiscoveryVerify" / "NativeMain.lean"
-                native_src.write_text(
-                    f"{checker_source}\n"
-                    "def main (args : List String) : IO Unit := DiscoveryVerify.runChecker args\n",
-                    encoding="utf-8",
-                )
-                c_file = checker_dir / "Checker.c"
-                exe_path = checker_dir / "discovery_verify_checker"
-                try:
-                    self._run_lean_process(
-                        args=(
-                            lean_exe,
-                            f"--root={checker_dir}",
-                            "-c",
-                            str(c_file),
-                            str(native_src),
-                        ),
-                        cwd=checker_dir,
-                        env=clean_env,
-                        label="emitting trusted kernel checker C code",
-                        deadline=deadline,
-                        failure_is_unverifiable=True,
-                        timeout_override=checker_build_timeout,
-                        is_trusted_build=True,
-                    )
-                    self._run_lean_process(
-                        args=(
-                            str(leanc_path),
-                            "-O2",
-                            "-o",
-                            str(exe_path),
-                            str(c_file),
-                            f"-Wl,-rpath,{libdir}",
-                            "-lleanshared",
-                        ),
-                        cwd=checker_dir,
-                        env=clean_env,
-                        label="compiling trusted kernel checker binary",
-                        deadline=deadline,
-                        failure_is_unverifiable=True,
-                        timeout_override=checker_build_timeout,
-                        is_trusted_build=True,
-                    )
-                    checker_executable = exe_path
-                except (_VerificationFailure, _UnverifiableError):
-                    checker_executable = None
-
-            if checker_executable is None:
-                self._run_lean_process(
-                    args=(
-                        lean_exe,
-                        f"--root={checker_dir}",
-                        "-o",
-                        str(checker_olean),
-                        str(checker_src),
-                    ),
-                    cwd=checker_dir,
-                    env=clean_env,
-                    label="building trusted kernel checker",
-                    deadline=deadline,
-                    failure_is_unverifiable=True,
-                    timeout_override=checker_build_timeout,
-                    is_trusted_build=True,
-                )
+            checker_runner, checker_executable = self._build_checker_in_dir(
+                checker_dir=checker_dir,
+                checker_source=checker_source,
+                lean_exe=lean_exe,
+                libdir=libdir,
+                leanc_path=leanc_path,
+                deadline=deadline,
+            )
         except Exception:
             _cleanup_tempdir_obj(tempdir)
             raise
@@ -1548,8 +1910,99 @@ class LeanVerifier:
             checker_runner=checker_runner,
             checker_executable=checker_executable,
             mathlib=mathlib,
+            checker_source_sha256=checker_source_sha256,
+            mathlib_fingerprint=mathlib_fp,
         )
         return self._toolchain_info
+
+    def _build_checker_in_dir(
+        self,
+        *,
+        checker_dir: Path,
+        checker_source: str,
+        lean_exe: str,
+        libdir: Path,
+        leanc_path: Path,
+        deadline: float | None,
+    ) -> tuple[Path, Path | None]:
+        checker_src = checker_dir / CHECKER_MODULE_PATH
+        checker_src.parent.mkdir(parents=True, exist_ok=True)
+        checker_src.write_text(checker_source, encoding="utf-8")
+        checker_olean = checker_src.with_suffix(".olean")
+        checker_runner = checker_dir / "RunChecker.lean"
+        checker_runner.write_text(CHECKER_RUNNER_SOURCE, encoding="utf-8")
+
+        home_dir = checker_dir / "home"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        clean_env = _clean_subprocess_env(lean_path=str(libdir), home_dir=home_dir)
+        checker_executable: Path | None = None
+        checker_build_timeout = max(self._timeout_seconds, 60.0)
+        if leanc_path.is_file():
+            native_src = checker_dir / "DiscoveryVerify" / "NativeMain.lean"
+            native_src.write_text(
+                f"{checker_source}\n"
+                "def main (args : List String) : IO Unit := DiscoveryVerify.runChecker args\n",
+                encoding="utf-8",
+            )
+            c_file = checker_dir / "Checker.c"
+            exe_path = checker_dir / "discovery_verify_checker"
+            try:
+                self._run_lean_process(
+                    args=(
+                        lean_exe,
+                        f"--root={checker_dir}",
+                        "-c",
+                        str(c_file),
+                        str(native_src),
+                    ),
+                    cwd=checker_dir,
+                    env=clean_env,
+                    label="emitting trusted kernel checker C code",
+                    deadline=deadline,
+                    failure_is_unverifiable=True,
+                    timeout_override=checker_build_timeout,
+                    is_trusted_build=True,
+                )
+                self._run_lean_process(
+                    args=(
+                        str(leanc_path),
+                        "-O2",
+                        "-o",
+                        str(exe_path),
+                        str(c_file),
+                        f"-Wl,-rpath,{libdir}",
+                        "-lleanshared",
+                    ),
+                    cwd=checker_dir,
+                    env=clean_env,
+                    label="compiling trusted kernel checker binary",
+                    deadline=deadline,
+                    failure_is_unverifiable=True,
+                    timeout_override=checker_build_timeout,
+                    is_trusted_build=True,
+                )
+                checker_executable = exe_path
+            except (_VerificationFailure, _UnverifiableError):
+                checker_executable = None
+
+        if checker_executable is None:
+            self._run_lean_process(
+                args=(
+                    lean_exe,
+                    f"--root={checker_dir}",
+                    "-o",
+                    str(checker_olean),
+                    str(checker_src),
+                ),
+                cwd=checker_dir,
+                env=clean_env,
+                label="building trusted kernel checker",
+                deadline=deadline,
+                failure_is_unverifiable=True,
+                timeout_override=checker_build_timeout,
+                is_trusted_build=True,
+            )
+        return checker_runner, checker_executable
 
     def _run_simple_lean_query(self, flags: tuple[str, ...]) -> str:
         try:
@@ -1711,13 +2164,21 @@ def _cleanup_tempdir_obj(tempdir: tempfile.TemporaryDirectory[str]) -> None:
     tempdir.cleanup()
 
 
-def _index_candidates(
+def _index_graph_relations(
     lookup: ContributionLookup,
-) -> tuple[dict[ArtifactRef, tuple[ArtifactRef, ...]], dict[ArtifactRef, tuple[ArtifactRef, ...]]]:
+) -> tuple[
+    dict[ArtifactRef, tuple[ArtifactRef, ...]],
+    dict[ArtifactRef, tuple[ArtifactRef, ...]],
+    frozenset[ArtifactRef],
+]:
     proofs: defaultdict[ArtifactRef, list[ArtifactRef]] = defaultdict(list)
     refutations: defaultdict[ArtifactRef, list[ArtifactRef]] = defaultdict(list)
+    dep_referenced: set[ArtifactRef] = set()
     for ref, contrib in lookup.all_contributions():
-        if contrib.lean is None or contrib.lean.target is None:
+        if contrib.lean is None:
+            continue
+        dep_referenced.update(contrib.lean.dependencies)
+        if contrib.lean.target is None:
             continue
         if contrib.lean.role is LeanRole.PROOF:
             proofs[contrib.lean.target].append(ref)
@@ -1726,7 +2187,44 @@ def _index_candidates(
     return (
         {target: tuple(refs) for target, refs in proofs.items()},
         {target: tuple(refs) for target, refs in refutations.items()},
+        frozenset(dep_referenced),
     )
+
+
+def _collect_dependency_referenced_refs(lookup: ContributionLookup) -> frozenset[ArtifactRef]:
+    refs: set[ArtifactRef] = set()
+    for _ref, contrib in lookup.all_contributions():
+        if contrib.lean is not None:
+            refs.update(contrib.lean.dependencies)
+    return frozenset(refs)
+
+
+def _enqueue_candidate_assumptions(
+    candidate_ref: ArtifactRef,
+    lookup: ContributionLookup,
+    discovered_targets: set[ArtifactRef],
+    target_queue: deque[ArtifactRef],
+) -> None:
+    """Iteratively enqueue assumptions reachable via candidate's dependencies & assumptions."""
+    seen: set[ArtifactRef] = set()
+    stack: list[ArtifactRef] = [candidate_ref]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        contrib = lookup.get(cur)
+        if contrib is None or contrib.lean is None:
+            continue
+        for assumption in contrib.lean.assumptions:
+            if assumption not in discovered_targets:
+                discovered_targets.add(assumption)
+                target_queue.append(assumption)
+            if assumption not in seen:
+                stack.append(assumption)
+        for dep in contrib.lean.dependencies:
+            if dep not in seen:
+                stack.append(dep)
 
 
 def _file_sha256(path: Path) -> str:

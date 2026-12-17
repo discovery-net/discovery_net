@@ -104,7 +104,9 @@ class _VerificationOutput(BaseModel):
     undischarged_assumptions: tuple[ArtifactRef, ...]
     discharged_assumptions: tuple[ArtifactRef, ...]
     refuted_assumptions: tuple[ArtifactRef, ...]
+    inconclusive_candidates: tuple[ArtifactRef, ...]
     reason: str | None
+    failure_kind: str | None
 
     @classmethod
     def from_result(cls, result: VerificationResult) -> _VerificationOutput:
@@ -118,7 +120,9 @@ class _VerificationOutput(BaseModel):
             undischarged_assumptions=result.undischarged_assumptions,
             discharged_assumptions=result.discharged_assumptions,
             refuted_assumptions=result.refuted_assumptions,
+            inconclusive_candidates=result.inconclusive_candidates,
             reason=result.reason,
+            failure_kind=str(result.failure_kind) if result.failure_kind is not None else None,
         )
 
 
@@ -218,13 +222,15 @@ def _graphql(arguments: argparse.Namespace) -> int:
 
 def _verify(arguments: argparse.Namespace) -> int:
     index = _load_index(arguments.ledger_path)
+    proof_hints = dict(arguments.proof_hints) if arguments.proof_hints else None
     with LeanVerifier(
         lean_binary=arguments.lean_binary,
         mathlib_root=arguments.mathlib_root,
         timeout_seconds=arguments.timeout_seconds,
         total_timeout_seconds=arguments.total_timeout_seconds,
+        cache_dir=arguments.cache_dir,
     ) as verifier:
-        result = verifier.verify(arguments.artifact_ref, index)
+        result = verifier.verify(arguments.artifact_ref, index, proof_hints=proof_hints)
     _write_output(_VerificationOutput.from_result(result))
     if arguments.require_verified:
         return 0 if result.status is VerificationStatus.VERIFIED else 1
@@ -580,6 +586,21 @@ def _argument_parser() -> argparse.ArgumentParser:
         help="overall wall-clock verification budget in seconds (default: 300.0)",
     )
     verify.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="directory for persistent local verification certificates and .olean cache",
+    )
+    verify.add_argument(
+        "--proof-hint",
+        dest="proof_hints",
+        action="append",
+        default=[],
+        type=_proof_hint_argument,
+        metavar="STATEMENT_REF=PROOF_REF",
+        help="prioritize a known proof artifact when discharging an open assumption (repeatable)",
+    )
+    verify.add_argument(
         "--require-verified",
         action="store_true",
         help="exit non-zero unless status is strictly 'verified' (rejecting 'well_formed')",
@@ -658,6 +679,16 @@ def _file_argument(value: str) -> tuple[str, Path]:
     if not separator or not target_path or not local_path:
         raise argparse.ArgumentTypeError("file must use TARGET_PATH=LOCAL_FILE")
     return target_path, Path(local_path)
+
+
+def _proof_hint_argument(value: str) -> tuple[ArtifactRef, ArtifactRef]:
+    statement_value, separator, proof_value = value.partition("=")
+    if not separator or not statement_value or not proof_value:
+        raise argparse.ArgumentTypeError("proof hint must use STATEMENT_REF=PROOF_REF")
+    try:
+        return parse_artifact_ref(statement_value), parse_artifact_ref(proof_value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def _load_private_key(path: Path) -> Ed25519PrivateKey:
