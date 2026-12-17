@@ -6,9 +6,19 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 
 from discovery_net.knowledge_graph import ArtifactRef, Contribution, LeanRole
+
+DEFAULT_MEMORY_MAX_BYTES: Final = 2 * 1024 * 1024 * 1024
+DEFAULT_MAX_OUTPUT_BYTES: Final = 1 * 1024 * 1024
+DEFAULT_MAX_OLEAN_BYTES: Final = 16 * 1024 * 1024
+DEFAULT_MAX_ARTIFACT_OLEAN_BYTES: Final = 32 * 1024 * 1024
+DEFAULT_MAX_TMPFS_BYTES: Final = 64 * 1024 * 1024
+DEFAULT_MAX_PIDS: Final = 32
+DEFAULT_MAX_CHECKER_RESPONSE_BYTES: Final = 1 * 1024 * 1024
+DEFAULT_CHECKER_MAX_HEARTBEATS: Final = 200_000_000
+DEFAULT_CHECKER_MAX_REC_DEPTH: Final = 1024
 
 
 class VerificationStatus(StrEnum):
@@ -154,10 +164,20 @@ def require_positive_int(value: object, name: str) -> int:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResourcePolicy:
-    """Explicit time and sandbox policy shared across verification entry points."""
+    """Explicit time, memory, I/O, kernel, and sandbox budgets for Lean execution."""
 
     timeout_seconds: float = 60.0
     total_timeout_seconds: float = 300.0
+    memory_max_bytes: int = DEFAULT_MEMORY_MAX_BYTES
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    max_olean_bytes: int = DEFAULT_MAX_OLEAN_BYTES
+    max_artifact_olean_bytes: int = DEFAULT_MAX_ARTIFACT_OLEAN_BYTES
+    max_tmpfs_bytes: int = DEFAULT_MAX_TMPFS_BYTES
+    max_pids: int = DEFAULT_MAX_PIDS
+    max_checker_response_bytes: int = DEFAULT_MAX_CHECKER_RESPONSE_BYTES
+    checker_max_heartbeats: int = DEFAULT_CHECKER_MAX_HEARTBEATS
+    checker_max_rec_depth: int = DEFAULT_CHECKER_MAX_REC_DEPTH
+    cgroup_root: Path | None = None
     allow_unsandboxed: bool = False
 
     def __post_init__(self) -> None:
@@ -171,5 +191,19 @@ class ResourcePolicy:
             "total_timeout_seconds",
             require_positive_float(self.total_timeout_seconds, "total_timeout_seconds"),
         )
+        for field_name in (
+            "memory_max_bytes",
+            "max_output_bytes",
+            "max_olean_bytes",
+            "max_artifact_olean_bytes",
+            "max_tmpfs_bytes",
+            "max_pids",
+            "max_checker_response_bytes",
+            "checker_max_heartbeats",
+            "checker_max_rec_depth",
+        ):
+            require_positive_int(getattr(self, field_name), field_name)
+        if self.cgroup_root is not None and not isinstance(self.cgroup_root, Path):
+            raise TypeError("cgroup_root must be a Path or None")
         if not isinstance(self.allow_unsandboxed, bool):
             raise TypeError("allow_unsandboxed must be a bool")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 import tempfile
 import weakref
 from collections.abc import Callable
@@ -19,6 +20,7 @@ from discovery_net.verification._checker_source import (
 from discovery_net.verification._mathlib import MathlibInstallation, load_mathlib
 from discovery_net.verification.certificates import (
     FailureKind,
+    ResourcePolicy,
     UnverifiableError,
     VerificationFailure,
 )
@@ -26,6 +28,7 @@ from discovery_net.verification.process_limits import (
     ProcessRunRequest,
     clean_subprocess_env,
     run_lean_process,
+    verify_linux_cgroup_root,
 )
 from discovery_net.verification.sandbox import SandboxPaths
 
@@ -105,10 +108,13 @@ def probe_os_sandbox(
     lean_exe: str,
     sysroot: Path,
     libdir: Path,
+    policy: ResourcePolicy,
     deadline: float | None,
     wrap_sandbox: SandboxWrapper,
 ) -> None:
-    """Verify the host OS sandbox can execute Lean before running untrusted code."""
+    """Verify OS sandbox and optional Linux cgroup v2 controls before untrusted runs."""
+    if sys.platform.startswith("linux") and policy.cgroup_root is not None:
+        verify_linux_cgroup_root(policy.cgroup_root)
     with tempfile.TemporaryDirectory(prefix="discovery_net_sandbox_probe_") as probe_root:
         root_path = Path(probe_root).resolve()
         ro_deps_dir = root_path / "ro_deps"
@@ -117,22 +123,26 @@ def probe_os_sandbox(
         tmp_dir = work_dir / "tmp"
         for directory in (ro_deps_dir, home_dir, tmp_dir):
             directory.mkdir(parents=True, exist_ok=True)
-        paths = SandboxPaths(writable_dir=work_dir, ro_deps_dir=ro_deps_dir, sysroot=sysroot)
-        sandboxed_args = wrap_sandbox((lean_exe, "--version"), paths)
-        clean_env = clean_subprocess_env(
-            lean_path=str(libdir),
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
+        paths = SandboxPaths(
+            writable_dir=work_dir,
+            ro_deps_dir=ro_deps_dir,
+            sysroot=sysroot,
+            max_tmpfs_bytes=policy.max_tmpfs_bytes,
         )
         run_lean_process(
             ProcessRunRequest(
-                args=sandboxed_args,
+                args=wrap_sandbox((lean_exe, "--version"), paths),
                 cwd=work_dir,
-                env=clean_env,
+                env=clean_subprocess_env(lean_path=str(libdir), home_dir=home_dir, tmp_dir=tmp_dir),
                 label="probing OS sandbox",
                 timeout_seconds=15.0,
                 deadline=deadline,
                 failure_is_unverifiable=True,
+                max_output_bytes=policy.max_output_bytes,
+                memory_max_bytes=policy.memory_max_bytes,
+                max_tmpfs_bytes=policy.max_tmpfs_bytes,
+                max_pids=policy.max_pids,
+                cgroup_root=policy.cgroup_root,
             )
         )
 
@@ -142,8 +152,7 @@ def build_toolchain_info(
     owner: object,
     lean_binary: str,
     mathlib_root: Path | None,
-    timeout_seconds: float,
-    allow_unsandboxed: bool,
+    policy: ResourcePolicy,
     deadline: float | None,
     wrap_sandbox: SandboxWrapper,
     set_readonly: Callable[[Path], None],
@@ -152,11 +161,12 @@ def build_toolchain_info(
     """Discover Lean/Mathlib, probe the sandbox, and compile the trusted checker."""
     version, sysroot, libdir, lean_exe = _discover_local_lean(lean_binary)
     mathlib = _load_optional_mathlib(mathlib_root, version)
-    if not allow_unsandboxed:
+    if not policy.allow_unsandboxed:
         probe_os_sandbox(
             lean_exe=lean_exe,
             sysroot=sysroot,
             libdir=libdir,
+            policy=policy,
             deadline=deadline,
             wrap_sandbox=wrap_sandbox,
         )
@@ -168,7 +178,7 @@ def build_toolchain_info(
             lean_exe=lean_exe,
             sysroot=sysroot,
             libdir=libdir,
-            build_timeout=max(timeout_seconds, 60.0),
+            build_timeout=max(policy.timeout_seconds, 60.0),
             deadline=deadline,
         )
     except Exception:
@@ -244,6 +254,7 @@ def _compile_checker_tree(
         checker_source=checker_source,
         lean_exe=lean_exe,
         sysroot=sysroot,
+        libdir=libdir,
         clean_env=clean_env,
         build_timeout=build_timeout,
         deadline=deadline,
@@ -275,6 +286,7 @@ def _try_build_native_checker(
     checker_source: str,
     lean_exe: str,
     sysroot: Path,
+    libdir: Path,
     clean_env: dict[str, str],
     build_timeout: float,
     deadline: float | None,
@@ -304,7 +316,15 @@ def _try_build_native_checker(
         )
         run_lean_process(
             ProcessRunRequest(
-                args=(str(leanc_path), "-O2", "-o", str(exe_path), str(c_file), "-lleanshared"),
+                args=(
+                    str(leanc_path),
+                    "-O2",
+                    f"-Wl,-rpath,{libdir}",
+                    "-o",
+                    str(exe_path),
+                    str(c_file),
+                    "-lleanshared",
+                ),
                 cwd=checker_dir,
                 env=clean_env,
                 label="compiling trusted kernel checker binary",

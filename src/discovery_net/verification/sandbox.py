@@ -1,4 +1,4 @@
-"""Platform-specific OS sandbox construction for untrusted Lean execution."""
+"""Platform-specific OS sandbox construction for Lean compilation and kernel replay."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from discovery_net.verification.certificates import FailureKind, UnverifiableError
+from discovery_net.verification.certificates import (
+    DEFAULT_MAX_TMPFS_BYTES,
+    FailureKind,
+    UnverifiableError,
+)
 
 _LINUX_BWRAP_SYSTEM_RO_PATHS: Final[tuple[str, ...]] = (
     "/usr",
@@ -28,12 +32,15 @@ _LINUX_BWRAP_SYSTEM_RO_PATHS: Final[tuple[str, ...]] = (
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SandboxPaths:
-    """Filesystem boundaries granted to one sandboxed Lean subprocess."""
+    """Filesystem and storage boundaries granted to one sandboxed Lean subprocess."""
 
     writable_dir: Path
     ro_deps_dir: Path
     sysroot: Path
     library_paths: tuple[Path, ...] = ()
+    extra_ro_paths: tuple[Path, ...] = ()
+    extra_rw_paths: tuple[Path, ...] = ()
+    max_tmpfs_bytes: int = DEFAULT_MAX_TMPFS_BYTES
 
 
 def wrap_with_os_sandbox(
@@ -45,6 +52,11 @@ def wrap_with_os_sandbox(
     which: Callable[[str], str | None] = shutil.which,
 ) -> tuple[str, ...]:
     """Wrap `args` in the host OS sandbox, failing closed unless explicitly opted out.
+
+    On Linux, uses bubblewrap (`bwrap`) with unshared network/pid/ipc/uts namespaces,
+    dropped capabilities, bounded `/tmp` tmpfs, and explicit read-only/writable binds.
+    On macOS (development profile), uses a deny-default Seatbelt profile denying network
+    and `process-fork` while permitting `process-exec` only for the resolved executable.
 
     Args:
         args: Command vector to execute inside the sandbox.
@@ -61,7 +73,8 @@ def wrap_with_os_sandbox(
     """
     active_platform = sys.platform if platform is None else platform
     if active_platform == "darwin" and which("sandbox-exec") is not None:
-        return ("sandbox-exec", "-p", macos_seatbelt_profile(paths), *args)
+        executable = _resolve_executable(args[0], which) if args else None
+        return ("sandbox-exec", "-p", macos_seatbelt_profile(paths, executable=executable), *args)
     if active_platform.startswith("linux") and which("bwrap") is not None:
         return _linux_bwrap_args(args, paths)
     if allow_unsandboxed:
@@ -71,6 +84,14 @@ def wrap_with_os_sandbox(
         "(install bubblewrap 'bwrap' on Linux or sandbox-exec on macOS)",
         failure_kind=FailureKind.SANDBOX_UNAVAILABLE,
     )
+
+
+def _resolve_executable(command: str, which: Callable[[str], str | None]) -> Path | None:
+    candidate = Path(command)
+    if candidate.is_absolute() or os.sep in command:
+        return candidate.resolve()
+    located = which(command)
+    return Path(located).resolve() if located is not None else None
 
 
 def _linux_bwrap_args(args: tuple[str, ...], paths: SandboxPaths) -> tuple[str, ...]:
@@ -88,32 +109,44 @@ def _linux_bwrap_args(args: tuple[str, ...], paths: SandboxPaths) -> tuple[str, 
         "/dev",
         "--proc",
         "/proc",
+        "--size",
+        str(paths.max_tmpfs_bytes),
         "--tmpfs",
         "/tmp",
     ]
     for system_path in _LINUX_BWRAP_SYSTEM_RO_PATHS:
         _append_system_mount(bwrap_args, system_path)
-    for library in paths.library_paths:
-        bwrap_args.extend(("--ro-bind", str(library), str(library)))
-    sysroot_real = str(paths.sysroot.resolve())
-    ro_deps_real = str(paths.ro_deps_dir.resolve())
-    writable_real = str(paths.writable_dir.resolve())
-    bwrap_args.extend(
-        (
-            "--ro-bind",
-            sysroot_real,
-            sysroot_real,
-            "--ro-bind",
-            ro_deps_real,
-            ro_deps_real,
-            "--bind",
-            writable_real,
-            writable_real,
-            "--",
-            *args,
-        )
-    )
+    _append_ro_binds(bwrap_args, paths)
+    _append_rw_binds(bwrap_args, paths)
+    bwrap_args.extend(("--", *args))
     return tuple(bwrap_args)
+
+
+def _append_ro_binds(bwrap_args: list[str], paths: SandboxPaths) -> None:
+    ro_paths = (
+        *paths.library_paths,
+        paths.sysroot.resolve(),
+        paths.ro_deps_dir.resolve(),
+        *(p.resolve() for p in paths.extra_ro_paths),
+    )
+    seen: set[str] = set()
+    for path in ro_paths:
+        text = str(path)
+        if text in seen:
+            continue
+        seen.add(text)
+        bwrap_args.extend(("--ro-bind", text, text))
+
+
+def _append_rw_binds(bwrap_args: list[str], paths: SandboxPaths) -> None:
+    rw_paths = (paths.writable_dir.resolve(), *(p.resolve() for p in paths.extra_rw_paths))
+    seen: set[str] = set()
+    for path in rw_paths:
+        text = str(path)
+        if text in seen:
+            continue
+        seen.add(text)
+        bwrap_args.extend(("--bind", text, text))
 
 
 def _append_system_mount(bwrap_args: list[str], system_path: str) -> None:
@@ -129,24 +162,32 @@ def _seatbelt_quote(path: Path) -> str:
     return f'"{escaped}"'
 
 
-def macos_seatbelt_profile(paths: SandboxPaths) -> str:
-    """Build a deny-default macOS Seatbelt profile for untrusted Lean elaboration."""
-    writable_real = paths.writable_dir.resolve()
+def macos_seatbelt_profile(paths: SandboxPaths, *, executable: Path | None = None) -> str:
+    """Build a deny-default macOS Seatbelt development profile for Lean execution."""
+    writable = (paths.writable_dir.resolve(), *(p.resolve() for p in paths.extra_rw_paths))
     readable = (
         paths.sysroot.resolve(),
         *paths.library_paths,
         paths.ro_deps_dir.resolve(),
-        writable_real,
+        *(p.resolve() for p in paths.extra_ro_paths),
+        *writable,
     )
     read_rules = " ".join(f"(subpath {_seatbelt_quote(path)})" for path in readable)
+    write_rules = " ".join(f"(subpath {_seatbelt_quote(path)})" for path in writable)
+    exec_rule = (
+        f"(allow process-exec (literal {_seatbelt_quote(executable)}))"
+        if executable is not None
+        else "(allow process-exec)"
+    )
     return "\n".join(
         (
             "(version 1)",
             "(deny default)",
             '(import "bsd.sb")',
             "(deny network*)",
-            "(allow process-exec process-fork)",
+            "(deny process-fork)",
+            exec_rule,
             f"(allow file-read* {read_rules})",
-            f'(allow file-write* (subpath {_seatbelt_quote(writable_real)}) (literal "/dev/null"))',
+            f'(allow file-write* {write_rules} (literal "/dev/null"))',
         )
     )

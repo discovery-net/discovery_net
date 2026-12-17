@@ -17,6 +17,15 @@ from discovery_net.indexing import KnowledgeGraphIndex
 from discovery_net.knowledge_graph import ArtifactRef, Contribution, ContributionKind, LeanRole
 from discovery_net.ledger.reader import ArtifactLedgerSnapshot
 from discovery_net.verification.certificates import (
+    DEFAULT_CHECKER_MAX_HEARTBEATS,
+    DEFAULT_CHECKER_MAX_REC_DEPTH,
+    DEFAULT_MAX_ARTIFACT_OLEAN_BYTES,
+    DEFAULT_MAX_CHECKER_RESPONSE_BYTES,
+    DEFAULT_MAX_OLEAN_BYTES,
+    DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_PIDS,
+    DEFAULT_MAX_TMPFS_BYTES,
+    DEFAULT_MEMORY_MAX_BYTES,
     ContributionLookup,
     FailureKind,
     OleanEntry,
@@ -46,7 +55,11 @@ from discovery_net.verification.compiler import (
     set_tree_writable,
     verify_olean_digests,
 )
-from discovery_net.verification.process_limits import BUDGET_EXHAUSTED_MARKER, check_deadline
+from discovery_net.verification.process_limits import (
+    BUDGET_EXHAUSTED_MARKER,
+    check_deadline,
+    resolve_default_cgroup_root,
+)
 from discovery_net.verification.sandbox import SandboxPaths, wrap_with_os_sandbox
 from discovery_net.verification.toolchain import (
     ToolchainInfo,
@@ -153,30 +166,38 @@ class LeanVerifier:
         timeout_seconds: float = 60.0,
         total_timeout_seconds: float = 300.0,
         allow_unsandboxed: bool = False,
+        memory_max_bytes: int = DEFAULT_MEMORY_MAX_BYTES,
+        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+        max_olean_bytes: int = DEFAULT_MAX_OLEAN_BYTES,
+        max_artifact_olean_bytes: int = DEFAULT_MAX_ARTIFACT_OLEAN_BYTES,
+        max_tmpfs_bytes: int = DEFAULT_MAX_TMPFS_BYTES,
+        max_pids: int = DEFAULT_MAX_PIDS,
+        max_checker_response_bytes: int = DEFAULT_MAX_CHECKER_RESPONSE_BYTES,
+        checker_max_heartbeats: int = DEFAULT_CHECKER_MAX_HEARTBEATS,
+        checker_max_rec_depth: int = DEFAULT_CHECKER_MAX_REC_DEPTH,
+        cgroup_root: Path | None = None,
         resource_policy: ResourcePolicy | None = None,
     ) -> None:
-        """Configure a lazy Lean 4 verifier without probing the host toolchain yet.
-
-        Args:
-            lean_binary: Executable name or path to Lean 4.
-            mathlib_root: Optional root directory of a pinned Mathlib checkout.
-            timeout_seconds: Per-subprocess wall/CPU timeout in seconds.
-            total_timeout_seconds: Shared overall verification session budget in seconds.
-            allow_unsandboxed: Permit unsandboxed execution when no OS sandbox exists.
-            resource_policy: Optional typed policy overriding the legacy keyword defaults.
-
-        Raises:
-            ValueError: If `lean_binary` is blank or timeout values are invalid.
-            TypeError: If `allow_unsandboxed` is not a bool.
-        """
+        """Configure a lazy Lean 4 verifier without probing the host toolchain yet."""
         if not isinstance(lean_binary, str) or not lean_binary.strip():
             raise ValueError("lean_binary must not be blank")
+        resolved_cgroup = cgroup_root if cgroup_root is not None else resolve_default_cgroup_root()
         self._policy = (
             resource_policy
             if resource_policy is not None
             else ResourcePolicy(
                 timeout_seconds=timeout_seconds,
                 total_timeout_seconds=total_timeout_seconds,
+                memory_max_bytes=memory_max_bytes,
+                max_output_bytes=max_output_bytes,
+                max_olean_bytes=max_olean_bytes,
+                max_artifact_olean_bytes=max_artifact_olean_bytes,
+                max_tmpfs_bytes=max_tmpfs_bytes,
+                max_pids=max_pids,
+                max_checker_response_bytes=max_checker_response_bytes,
+                checker_max_heartbeats=checker_max_heartbeats,
+                checker_max_rec_depth=checker_max_rec_depth,
+                cgroup_root=resolved_cgroup,
                 allow_unsandboxed=allow_unsandboxed,
             )
         )
@@ -805,7 +826,7 @@ class LeanVerifier:
             trusted_out_dir=trusted_artifact_dir / "compiled",
             context=CompileContext(
                 toolchain=toolchain,
-                timeout_seconds=self._policy.timeout_seconds,
+                policy=self._policy,
                 deadline=session.deadline,
                 wrap_sandbox=self._wrap_sandbox,
                 mathlib_configured=self._mathlib_root is not None,
@@ -818,6 +839,7 @@ class LeanVerifier:
             self_oleans=self_oleans,
             target_node=target_node,
             trusted_artifact_dir=trusted_artifact_dir,
+            trusted_store_dir=session.trusted_store_dir,
             checker_work_dir=session.session_dir / f"check_{slot_name}",
             toolchain=toolchain,
             deadline=session.deadline,
@@ -833,6 +855,7 @@ class LeanVerifier:
         self_oleans: tuple[OleanEntry, ...],
         target_node: VerifiedNode | None,
         trusted_artifact_dir: Path,
+        trusted_store_dir: Path,
         checker_work_dir: Path,
         toolchain: ToolchainInfo,
         deadline: float,
@@ -842,12 +865,19 @@ class LeanVerifier:
         assert contribution.lean is not None
         spec = contribution.lean
         checker_work_dir.mkdir(parents=True, exist_ok=True)
+        sealed_dir = trusted_artifact_dir / "sealed"
+        rw_dirs = (sealed_dir,) if spec.role is LeanRole.STATEMENT else ()
+        if spec.role is LeanRole.STATEMENT:
+            sealed_dir.mkdir(parents=True, exist_ok=True)
         context = CheckerExecutionContext(
             toolchain=toolchain,
             work_dir=checker_work_dir,
-            timeout_seconds=self._policy.timeout_seconds,
+            policy=self._policy,
             deadline=deadline,
+            wrap_sandbox=self._wrap_sandbox,
             mathlib_configured=self._mathlib_root is not None,
+            ro_input_dirs=(trusted_store_dir,),
+            rw_output_dirs=rw_dirs,
         )
         if spec.role is LeanRole.CONTEXT:
             response = run_checker(
@@ -958,8 +988,7 @@ class LeanVerifier:
             owner=self,
             lean_binary=self._lean_binary,
             mathlib_root=self._mathlib_root,
-            timeout_seconds=self._policy.timeout_seconds,
-            allow_unsandboxed=self._policy.allow_unsandboxed,
+            policy=self._policy,
             deadline=deadline,
             wrap_sandbox=self._wrap_sandbox,
             set_readonly=lambda path: set_tree_readonly(path, preserve_executable=True),
@@ -970,13 +999,12 @@ class LeanVerifier:
         return info
 
     def _wrap_sandbox(self, args: tuple[str, ...], paths: SandboxPaths) -> tuple[str, ...]:
-        return _wrap_with_os_sandbox(
+        return wrap_with_os_sandbox(
             args,
-            writable_dir=paths.writable_dir,
-            ro_deps_dir=paths.ro_deps_dir,
-            sysroot=paths.sysroot,
-            library_paths=paths.library_paths,
+            paths=paths,
             allow_unsandboxed=self._policy.allow_unsandboxed,
+            platform=sys.platform,
+            which=shutil.which,
         )
 
 
