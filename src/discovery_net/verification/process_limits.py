@@ -508,8 +508,12 @@ def _build_rlimit_preexec(
         return None
     res_mod = _resource
     fsize = request.max_tmpfs_bytes
+    # Lean reserves multi-GB virtual address space for thread stacks and arenas; physical RSS
+    # is enforced by cgroup v2 `memory.max` when delegated, with a higher virtual fallback.
     mem_limit = (
-        request.memory_max_bytes if (sys.platform.startswith("linux") and not use_cgroup) else None
+        max(request.memory_max_bytes * 4, 8 * 1024 * 1024 * 1024)
+        if (sys.platform.startswith("linux") and not use_cgroup)
+        else None
     )
 
     def _apply() -> None:

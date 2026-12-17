@@ -179,6 +179,7 @@ def build_toolchain_info(
             sysroot=sysroot,
             libdir=libdir,
             build_timeout=max(policy.timeout_seconds, 60.0),
+            cgroup_root=policy.cgroup_root,
             deadline=deadline,
         )
     except Exception:
@@ -237,6 +238,7 @@ def _compile_checker_tree(
     sysroot: Path,
     libdir: Path,
     build_timeout: float,
+    cgroup_root: Path | None,
     deadline: float | None,
 ) -> tuple[Path, Path | None]:
     checker_src = checker_dir / CHECKER_MODULE_PATH
@@ -257,6 +259,7 @@ def _compile_checker_tree(
         libdir=libdir,
         clean_env=clean_env,
         build_timeout=build_timeout,
+        cgroup_root=cgroup_root,
         deadline=deadline,
     )
     if checker_exe is None:
@@ -275,6 +278,7 @@ def _compile_checker_tree(
                 timeout_seconds=build_timeout,
                 deadline=deadline,
                 failure_is_unverifiable=True,
+                cgroup_root=cgroup_root,
             )
         )
     return checker_runner, checker_exe
@@ -289,6 +293,7 @@ def _try_build_native_checker(
     libdir: Path,
     clean_env: dict[str, str],
     build_timeout: float,
+    cgroup_root: Path | None,
     deadline: float | None,
 ) -> Path | None:
     leanc_path = sysroot / "bin" / "leanc"
@@ -312,6 +317,7 @@ def _try_build_native_checker(
                 timeout_seconds=build_timeout,
                 deadline=deadline,
                 failure_is_unverifiable=True,
+                cgroup_root=cgroup_root,
             )
         )
         run_lean_process(
@@ -331,6 +337,7 @@ def _try_build_native_checker(
                 timeout_seconds=build_timeout,
                 deadline=deadline,
                 failure_is_unverifiable=True,
+                cgroup_root=cgroup_root,
             )
         )
         return exe_path
