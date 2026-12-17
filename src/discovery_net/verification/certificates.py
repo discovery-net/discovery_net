@@ -1,14 +1,15 @@
-"""Immutable verification types, policies, error categories, and module descriptors."""
+"""Immutable verification types, policies, certificates, and error categories."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, Protocol
 
-from discovery_net.knowledge_graph import ArtifactRef, Contribution, LeanRole
+from discovery_net.knowledge_graph import ArtifactRef, Contribution, ContributionKind, LeanRole
 
 DEFAULT_MEMORY_MAX_BYTES: Final = 2 * 1024 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_BYTES: Final = 1 * 1024 * 1024
@@ -19,6 +20,11 @@ DEFAULT_MAX_PIDS: Final = 64
 DEFAULT_MAX_CHECKER_RESPONSE_BYTES: Final = 1 * 1024 * 1024
 DEFAULT_CHECKER_MAX_HEARTBEATS: Final = 200_000_000
 DEFAULT_CHECKER_MAX_REC_DEPTH: Final = 1024
+DEFAULT_MAX_CLOSURE_NODES: Final = 256
+DEFAULT_MAX_CLOSURE_OLEAN_BYTES: Final = 128 * 1024 * 1024
+DEFAULT_FAST_PROBE_TIMEOUT_SECONDS: Final = 5.0
+DEFAULT_MAX_CANDIDATES_PER_TARGET: Final = 64
+DEFAULT_MAX_SLOW_RETRIES: Final = 8
 
 
 class VerificationStatus(StrEnum):
@@ -27,6 +33,14 @@ class VerificationStatus(StrEnum):
     VERIFIED = "verified"
     WELL_FORMED = "well_formed"
     CONDITIONAL = "conditional"
+    FAILED = "failed"
+    UNVERIFIABLE = "unverifiable"
+
+
+class LocalStatus(StrEnum):
+    """Deterministic single-artifact Lean check status (pinned closure only)."""
+
+    LOCALLY_VALID = "locally_valid"
     FAILED = "failed"
     UNVERIFIABLE = "unverifiable"
 
@@ -51,6 +65,35 @@ class FailureKind(StrEnum):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class LocalArtifactCertificate:
+    """Immutable single-artifact evidence computed without candidate search."""
+
+    artifact_ref: ArtifactRef
+    local_status: LocalStatus
+    contribution_kind: ContributionKind | None = None
+    role: LeanRole | None = None
+    declaration: str | None = None
+    target: ArtifactRef | None = None
+    axioms: tuple[str, ...] = ()
+    transitive_assumptions: tuple[ArtifactRef, ...] = ()
+    reason: str | None = None
+    failure_kind: FailureKind | None = None
+    env_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class GraphEvaluationState:
+    """Deterministic fixed-point truth sets and witnesses derived from local certificates."""
+
+    discharged_statements: frozenset[ArtifactRef]
+    refuted_statements: frozenset[ArtifactRef]
+    conflicting_statements: frozenset[ArtifactRef]
+    supporting_proofs: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
+    supporting_refutations: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
+    inconclusive_by_target: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class VerificationResult:
     """Structured result of verifying a Lean contribution against committed artifacts."""
 
@@ -64,6 +107,9 @@ class VerificationResult:
     discharged_assumptions: tuple[ArtifactRef, ...] = ()
     refuted_assumptions: tuple[ArtifactRef, ...] = ()
     inconclusive_candidates: tuple[ArtifactRef, ...] = ()
+    supporting_witnesses: tuple[ArtifactRef, ...] = ()
+    conflicting_statements: tuple[ArtifactRef, ...] = ()
+    search_complete: bool = True
     reason: str | None = None
     failure_kind: FailureKind | None = None
 
@@ -144,6 +190,7 @@ class VerifiedNode:
     axioms: tuple[str, ...]
     transitive_assumptions: tuple[ArtifactRef, ...]
     assumption_decl_names: frozenset[str]
+    env_key: str | None = None
 
 
 def require_positive_float(value: object, name: str) -> float:
@@ -164,7 +211,7 @@ def require_positive_int(value: object, name: str) -> int:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResourcePolicy:
-    """Explicit time, memory, I/O, kernel, and sandbox budgets for Lean execution."""
+    """Explicit time, memory, I/O, closure, kernel, and sandbox budgets for Lean execution."""
 
     timeout_seconds: float = 60.0
     total_timeout_seconds: float = 300.0
@@ -177,6 +224,8 @@ class ResourcePolicy:
     max_checker_response_bytes: int = DEFAULT_MAX_CHECKER_RESPONSE_BYTES
     checker_max_heartbeats: int = DEFAULT_CHECKER_MAX_HEARTBEATS
     checker_max_rec_depth: int = DEFAULT_CHECKER_MAX_REC_DEPTH
+    max_closure_nodes: int = DEFAULT_MAX_CLOSURE_NODES
+    max_closure_olean_bytes: int = DEFAULT_MAX_CLOSURE_OLEAN_BYTES
     cgroup_root: Path | None = None
     allow_unsandboxed: bool = False
 
@@ -201,9 +250,35 @@ class ResourcePolicy:
             "max_checker_response_bytes",
             "checker_max_heartbeats",
             "checker_max_rec_depth",
+            "max_closure_nodes",
+            "max_closure_olean_bytes",
         ):
             require_positive_int(getattr(self, field_name), field_name)
         if self.cgroup_root is not None and not isinstance(self.cgroup_root, Path):
             raise TypeError("cgroup_root must be a Path or None")
         if not isinstance(self.allow_unsandboxed, bool):
             raise TypeError("allow_unsandboxed must be a bool")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CandidateSearchPolicy:
+    """Explicit fairness and bounded-escalation budgets for witness candidate search."""
+
+    fast_probe_timeout_seconds: float | None = DEFAULT_FAST_PROBE_TIMEOUT_SECONDS
+    max_candidates_per_target: int = DEFAULT_MAX_CANDIDATES_PER_TARGET
+    max_slow_retries: int = DEFAULT_MAX_SLOW_RETRIES
+
+    def __post_init__(self) -> None:
+        if self.fast_probe_timeout_seconds is not None:
+            object.__setattr__(
+                self,
+                "fast_probe_timeout_seconds",
+                require_positive_float(
+                    self.fast_probe_timeout_seconds, "fast_probe_timeout_seconds"
+                ),
+            )
+        require_positive_int(self.max_candidates_per_target, "max_candidates_per_target")
+        if isinstance(self.max_slow_retries, bool) or not isinstance(self.max_slow_retries, int):
+            raise ValueError("max_slow_retries must be a nonnegative integer")
+        if self.max_slow_retries < 0:
+            raise ValueError("max_slow_retries must be a nonnegative integer")

@@ -1770,7 +1770,7 @@ def test_review_10_statement_depending_on_conditional_and_refuted_proof(
     assert after_refute.refuted_assumptions == (base_stmt,)
 
 
-def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -> None:
+def test_review_11_inconclusive_candidate_refutation_is_advisory_and_non_poisoning() -> None:
     from unittest.mock import patch
 
     from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
@@ -1833,7 +1833,8 @@ def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -
         patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
     ):
         res = mock_verifier.verify(stmt, store)
-    assert res.status is VerificationStatus.UNVERIFIABLE
+    assert res.status is VerificationStatus.WELL_FORMED
+    assert slow_refute in res.inconclusive_candidates
 
 
 def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: Path) -> None:
@@ -2013,7 +2014,7 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
     assert priv_lean_res.reason is not None and "disallowed module" in priv_lean_res.reason
 
 
-def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
+def test_review_14_inconclusive_candidate_proof_is_advisory_and_non_poisoning() -> None:
     from unittest.mock import patch
 
     from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
@@ -2085,10 +2086,11 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
         stmt_res = mock_verifier.verify(stmt, store)
         down_res = mock_verifier.verify(downstream, store)
 
-    assert stmt_res.status is VerificationStatus.UNVERIFIABLE
-    assert stmt_res.reason is not None and "timed out after 60s" in stmt_res.reason
-    assert down_res.status is VerificationStatus.UNVERIFIABLE
-    assert down_res.reason is not None and "timed out after 60s" in down_res.reason
+    assert stmt_res.status is VerificationStatus.WELL_FORMED
+    assert timed_out_proof in stmt_res.inconclusive_candidates
+    assert down_res.status is VerificationStatus.CONDITIONAL
+    assert down_res.undischarged_assumptions == (stmt,)
+    assert timed_out_proof in down_res.inconclusive_candidates
 
     # Adding a second valid proof must still discharge S and unblock downstream!
     _register(
