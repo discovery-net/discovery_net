@@ -3,7 +3,6 @@
 from discovery_net.verification.lean4 import (
     ContributionLookup,
     ContributionSource,
-    FailureKind,
     LeanVerifier,
     VerificationResult,
     VerificationStatus,
@@ -12,7 +11,6 @@ from discovery_net.verification.lean4 import (
 __all__ = [
     "ContributionLookup",
     "ContributionSource",
-    "FailureKind",
     "LeanVerifier",
     "VerificationResult",
     "VerificationStatus",

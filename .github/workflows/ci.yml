@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
 
           INTEGRATION_RE='^(localnet/cometbft/|src/discovery_net/(node|wire|submission)/|tests/integration/|tests/runtime_test_support\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
-          LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|tests/test_lean4_.*\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
+          LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|tests/test_lean4_verifier\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
           GCP_RE='^(deploy/|localnet/|pyproject\.toml|\.github/workflows/ci\.yml)'
           DOCKER_RE='^(localnet/|deploy/|src/discovery_net/node/|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
 
@@ -109,7 +109,6 @@ jobs:
           --ignore=tests/integration
           --ignore=tests/docker
           --ignore=tests/test_lean4_verifier.py
-          --ignore=tests/test_lean4_sandbox_dos.py
           -k "not test_cli_verify and not test_mathlib"
 
   integration:
@@ -159,27 +158,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
-      - name: Ensure bubblewrap userns works under Ubuntu AppArmor
-        run: |
-          if ! bwrap --unshare-net --unshare-pid --ro-bind / / true 2>/dev/null; then
-            sudo tee /etc/apparmor.d/bwrap <<'EOF'
-            abi <abi/4.0>,
-            include <tunables/global>
-            profile bwrap /usr/bin/bwrap flags=(unconfined) {
-              userns,
-            }
-            EOF
-            sudo apparmor_parser -r /etc/apparmor.d/bwrap
-          fi
-          bwrap --unshare-net --unshare-pid --size 16777216 --tmpfs /tmp --ro-bind / / true
-      - name: Provision delegated cgroup v2 subtree for verifier tests
-        run: |
-          if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
-            sudo mkdir -p /sys/fs/cgroup/discovery-net-ci
-            echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true
-            echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/discovery-net-ci/cgroup.subtree_control || true
-            sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/discovery-net-ci
-          fi
       - name: Cache Elan & Lean 4.36.0
         id: elan-cache
         uses: actions/cache@v4
@@ -208,10 +186,7 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e '.[dev]' pytest-xdist
       - name: Run Lean 4 verifier tests in parallel
-        run: >-
-          DISCOVERY_NET_CGROUP_ROOT=/sys/fs/cgroup/discovery-net-ci
-          DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0"
-          pytest -n 2 tests/test_lean4_verifier.py tests/test_lean4_sandbox_dos.py
+        run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest -n 2 tests/test_lean4_verifier.py
       - name: Run CLI Lean & Mathlib verification tests
         run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest tests/test_cli.py -k "test_cli_verify or test_mathlib"
 
