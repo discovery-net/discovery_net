@@ -10,7 +10,6 @@
 ## Verification
 
 <!-- List the exact checks run and note any skipped suites (e.g., Docker/CometBFT integration tests). -->
-- [ ] `ruff check .`
-- [ ] `ruff format --check .`
-- [ ] `mypy src tests`
-- [ ] `pytest`
+- [ ] `make lint` against the PR base, with any retained warnings explained
+- [ ] `mypy src tests tools`
+- [ ] Fast unit suite and tests relevant to the change (list commands and skips)

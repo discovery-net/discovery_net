@@ -46,7 +46,7 @@ discovery-node = "discovery_net.node.process:main"
 dev = [
   "mypy>=1.15",
   "pytest>=8.3",
-  "ruff>=0.9",
+  "ruff>=0.17.7,<0.18",
   "types-grpcio>=1.83,<2",
   "types-protobuf>=7.35.1,<8",
 ]
@@ -64,6 +64,9 @@ exclude = [
   "/localnet",
   "/paper",
   "/tests",
+  "/tools",
+  "/AGENTS.md",
+  "/Makefile",
 ]
 
 [tool.pytest.ini_options]
@@ -74,12 +77,19 @@ markers = ["docker: live multi-container deployment tests"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-exclude = ["src/discovery_net/_cometbft"]
+extend-exclude = ["src/discovery_net/_cometbft"]
 
 [tool.ruff.lint]
 select = ["B", "E", "F", "I", "RUF", "SIM", "UP"]
 
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-branches = 12
+max-nested-blocks = 2
+
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src", "tests"]
+files = ["src", "tests", "tools"]
