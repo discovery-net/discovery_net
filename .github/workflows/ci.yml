@@ -191,9 +191,10 @@ jobs:
       - name: Run Lean 4 verifier and runtime limit tests in parallel
         env:
           DISCOVERY_NET_REQUIRE_LINUX_SANDBOX: "1"
-        run: >-
-          DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0"
-          pytest -n 2 -ra tests/test_lean4_verifier.py tests/test_lean4_runtime_limits.py
+        run: |
+          echo "$$" | sudo tee "$DISCOVERY_NET_RUNNER_CGROUP/cgroup.procs" >/dev/null
+          DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" \
+            pytest -n 2 -ra tests/test_lean4_verifier.py tests/test_lean4_runtime_limits.py
       - name: Run CLI Lean & Mathlib verification tests
         run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest tests/test_cli.py -k "test_cli_verify or test_mathlib"
 
