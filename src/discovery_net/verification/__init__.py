@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from .certificates import VerificationResult, VerificationStatus
+from .certificates import FailureKind, VerificationResult, VerificationStatus
 
 if TYPE_CHECKING:
     from .lean4 import LeanVerifier
@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ContributionLookup",
     "ContributionSource",
+    "FailureKind",
     "LeanVerifier",
     "VerificationResult",
     "VerificationStatus",

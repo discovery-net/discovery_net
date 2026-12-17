@@ -2,16 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
-import json
 import math
-import os
-import re
-import signal
-import subprocess
 import tempfile
 import time
-import types
 import weakref
 from collections import defaultdict
 from collections.abc import Mapping
@@ -26,22 +19,14 @@ from discovery_net.knowledge_graph import (
     LeanRole,
     validate_lean_module_path,
 )
-from discovery_net.verification._checker_source import (
-    CHECKER_MODULE_PATH,
-    CHECKER_RUNNER_SOURCE,
-    load_checker_lean_source,
-)
-from discovery_net.verification._mathlib import MathlibInstallation, load_mathlib
+from discovery_net.verification._mathlib import MathlibInstallation
 
 from .artifacts import (
-    _clean_subprocess_env,
     _collect_upstream_oleans,
-    _copy_regular_file_nofollow,
     _file_sha256,
     _materialize_oleans,
     _OleanEntry,
     _safe_dir_label,
-    _set_tree_readonly,
     _set_tree_writable,
     _verify_olean_digests,
 )
@@ -50,41 +35,18 @@ from .certificates import VerificationResult as VerificationResult
 from .certificates import VerificationStatus as VerificationStatus
 from .certificates import _UnverifiableError as _UnverifiableError
 from .certificates import _VerificationFailure
-from .compiler import _order_artifact_lean_files, _path_to_module
+from .checker import check
+from .compiler import Runtime, _path_to_module
 from .lookup import ContributionLookup as ContributionLookup
 from .lookup import ContributionSource as ContributionSource
 from .lookup import _as_lookup
+from .process_limits import Limits
 from .sandbox import _wrap_with_os_sandbox as _wrap_with_os_sandbox
-
-_resource: types.ModuleType | None
-try:
-    import resource as _resource_module
-except ImportError:  # pragma: no cover - Windows
-    _resource = None
-else:
-    _resource = _resource_module
-
-_LEAN_VERSION_RE: Final = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)")
+from .toolchain import _require_matching_toolchain, _ToolchainInfo, discover
 
 _ALLOWED_DEPENDENCY_ROLES: Final = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
 _OLEAN_MODULE_SIDECAR_SUFFIXES: Final[tuple[str, ...]] = (".server", ".private")
 _BUDGET_EXHAUSTED_MARKER: Final = "overall verification time budget exhausted"
-
-
-@dataclass(frozen=True, slots=True)
-class _ToolchainInfo:
-    version: str
-    sysroot: Path
-    libdir: Path
-    lean_exe: str
-    checker_dir: Path
-    checker_runner: Path
-    checker_executable: Path | None
-    mathlib: MathlibInstallation | None
-
-    @property
-    def library_paths(self) -> tuple[Path, ...]:
-        return self.mathlib.libraries if self.mathlib else ()
 
 
 @dataclass(slots=True)
@@ -110,6 +72,7 @@ class LeanVerifier:
         "_allow_unsandboxed",
         "_checker_finalizer",
         "_lean_binary",
+        "_limits",
         "_mathlib_root",
         "_timeout_seconds",
         "_toolchain_info",
@@ -124,6 +87,15 @@ class LeanVerifier:
         timeout_seconds: float = 60.0,
         total_timeout_seconds: float = 300.0,
         allow_unsandboxed: bool = False,
+        memory_max_bytes: int = 2 << 30,
+        max_output_bytes: int = 4 << 20,
+        max_olean_bytes: int = 64 << 20,
+        max_artifact_olean_bytes: int = 128 << 20,
+        max_tmpfs_bytes: int = 128 << 20,
+        max_pids: int = 64,
+        checker_max_heartbeats: int = 200_000_000,
+        cgroup_root: Path | None = None,
+        limits: Limits | None = None,
     ) -> None:
         if not isinstance(lean_binary, str) or not lean_binary.strip():
             raise ValueError("lean_binary must not be blank")
@@ -143,6 +115,16 @@ class LeanVerifier:
             raise ValueError("total_timeout_seconds must be a finite positive number")
         if not isinstance(allow_unsandboxed, bool):
             raise TypeError("allow_unsandboxed must be a bool")
+        self._limits = limits or Limits(
+            memory_max_bytes,
+            max_output_bytes,
+            max_olean_bytes,
+            max_artifact_olean_bytes,
+            max_tmpfs_bytes,
+            max_pids,
+            checker_max_heartbeats,
+            cgroup_root,
+        )
         self._lean_binary = lean_binary
         self._mathlib_root = mathlib_root
         self._timeout_seconds = float(timeout_seconds)
@@ -181,7 +163,7 @@ class LeanVerifier:
         proofs_by_target, refutations_by_target = _index_candidates(lookup)
         deadline = time.monotonic() + self._total_timeout_seconds
         with tempfile.TemporaryDirectory(prefix="discovery_net_verify_") as session_root:
-            session_dir = Path(session_root)
+            session_dir = Path(session_root).resolve()
             trusted_store_dir = session_dir / "trusted_oleans"
             trusted_store_dir.mkdir(parents=True, exist_ok=True)
             session = _VerificationSession(
@@ -255,6 +237,7 @@ class LeanVerifier:
         except _UnverifiableError as error:
             unverifiable = VerificationResult(
                 artifact_ref=reference,
+                failure_kind=error.failure_kind,
                 status=VerificationStatus.UNVERIFIABLE,
                 role=spec.role,
                 declaration=spec.declaration,
@@ -811,14 +794,9 @@ class LeanVerifier:
         slot_name = f"artifact_{len(session.verified_cache)}_{_safe_dir_label(reference)}"
         trusted_artifact_dir = session.trusted_store_dir / slot_name
         trusted_artifact_dir.mkdir(parents=True, exist_ok=True)
-        self_oleans = self._compile_artifact_files(
-            contribution=contribution,
-            dep_oleans=dep_oleans,
-            trusted_out_dir=trusted_artifact_dir / "compiled",
-            toolchain=toolchain,
-            deadline=session.deadline,
+        self_oleans = self._runtime(toolchain, session.deadline).compile(
+            contribution, dep_oleans, trusted_artifact_dir / "compiled"
         )
-
         # Verify SHA-256 integrity of every upstream/target .olean before running trusted checker
         all_checked_entries: list[_OleanEntry] = [*dep_oleans, *self_oleans]
         if target_node is not None:
@@ -991,117 +969,24 @@ class LeanVerifier:
 
         walk(root_ref, frozenset())
 
-    def _compile_artifact_files(
-        self,
-        *,
-        contribution: Contribution,
-        dep_oleans: tuple[_OleanEntry, ...],
-        trusted_out_dir: Path,
-        toolchain: _ToolchainInfo,
-        deadline: float,
-    ) -> tuple[_OleanEntry, ...]:
-        assert contribution.lean is not None
-        lean_files = tuple(f for f in contribution.files if f.path.endswith(".lean"))
-        ordered_paths = _order_artifact_lean_files(
-            lean_files=lean_files,
-            entrypoint=contribution.lean.entrypoint,
-        )
-
-        # Throwaway directory completely separate from session_dir & trusted_store_dir.
-        # Keep read-only dependency copies in `ro_deps` outside writable `work`.
-        with tempfile.TemporaryDirectory(prefix="discovery_net_untrusted_") as untrusted_root:
-            compile_root = Path(untrusted_root).resolve()
-            ro_deps_dir = compile_root / "ro_deps"
-            work_dir = compile_root / "work"
-            src_dir = work_dir / "src"
-            out_dir = work_dir / "out"
-            home_dir = work_dir / "home"
-            tmp_dir = work_dir / "tmp"
-            ro_deps_dir.mkdir(parents=True, exist_ok=True)
-            src_dir.mkdir(parents=True, exist_ok=True)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            home_dir.mkdir(parents=True, exist_ok=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-
-            for source_file in lean_files:
-                destination = src_dir / source_file.path
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text(source_file.content, encoding="utf-8")
-
-            _materialize_oleans(ro_deps_dir, dep_oleans)
-            _set_tree_readonly(ro_deps_dir)
+    def _ensure_toolchain(self, *, deadline: float | None = None) -> _ToolchainInfo:
+        if self._toolchain_info is None:
+            temp = tempfile.TemporaryDirectory()
             try:
-                compiled: list[_OleanEntry] = []
-                search_dirs = (toolchain.libdir, *toolchain.library_paths, ro_deps_dir, out_dir)
-                clean_env = _clean_subprocess_env(
-                    lean_path=os.pathsep.join(map(str, search_dirs)),
-                    home_dir=home_dir,
-                    tmp_dir=tmp_dir,
+                self._toolchain_info = discover(
+                    self._lean_binary,
+                    self._mathlib_root,
+                    Path(temp.name).resolve(),
+                    deadline or time.monotonic() + self._total_timeout_seconds,
                 )
-                for rel_path in ordered_paths:
-                    src_file = src_dir / rel_path
-                    out_olean = out_dir / Path(rel_path).with_suffix(".olean")
-                    out_olean.parent.mkdir(parents=True, exist_ok=True)
-                    raw_args = (
-                        toolchain.lean_exe,
-                        f"--root={src_dir}",
-                        "-D",
-                        "autoImplicit=false",
-                        "-D",
-                        "relaxedAutoImplicit=false",
-                        "-o",
-                        str(out_olean),
-                        str(src_file),
-                    )
-                    sandboxed_args = _wrap_with_os_sandbox(
-                        raw_args,
-                        writable_dir=work_dir,
-                        ro_deps_dir=ro_deps_dir,
-                        sysroot=toolchain.sysroot,
-                        library_paths=toolchain.library_paths,
-                        allow_unsandboxed=self._allow_unsandboxed,
-                    )
-                    self._run_lean_process(
-                        args=sandboxed_args,
-                        cwd=src_dir,
-                        env=clean_env,
-                        label=f"compiling '{rel_path}'",
-                        deadline=deadline,
-                        failure_is_unverifiable=False,
-                    )
-                    trusted_olean = trusted_out_dir / Path(rel_path).with_suffix(".olean")
-                    trusted_olean.parent.mkdir(parents=True, exist_ok=True)
-                    _copy_regular_file_nofollow(
-                        out_olean,
-                        trusted_olean,
-                        root_dir=out_dir,
-                        rel_path=rel_path,
-                    )
-                    sidecars: list[tuple[str, Path, str]] = []
-                    for suffix in _OLEAN_MODULE_SIDECAR_SUFFIXES:
-                        out_sidecar = out_olean.with_name(out_olean.name + suffix)
-                        if out_sidecar.exists() or out_sidecar.is_symlink():
-                            trusted_sidecar = trusted_olean.with_name(trusted_olean.name + suffix)
-                            _copy_regular_file_nofollow(
-                                out_sidecar,
-                                trusted_sidecar,
-                                root_dir=out_dir,
-                                rel_path=f"{rel_path}{suffix}",
-                            )
-                            sidecars.append(
-                                (suffix, trusted_sidecar, _file_sha256(trusted_sidecar))
-                            )
-                    compiled.append(
-                        _OleanEntry(
-                            module=_path_to_module(rel_path),
-                            path=trusted_olean,
-                            sha256=_file_sha256(trusted_olean),
-                            sidecars=tuple(sidecars),
-                        )
-                    )
-                return tuple(compiled)
-            finally:
-                _set_tree_writable(ro_deps_dir)
+                self._checker_finalizer = weakref.finalize(self, _cleanup_tempdir_obj, temp)
+            except BaseException:
+                _cleanup_tempdir_obj(temp)
+                raise
+        return self._toolchain_info
+
+    def _runtime(self, tool: _ToolchainInfo, end: float) -> Runtime:
+        return Runtime(tool, self._limits, end, self._timeout_seconds, self._allow_unsandboxed)
 
     def _run_checker(
         self,
@@ -1111,315 +996,7 @@ class LeanVerifier:
         deadline: float,
         payload: dict[str, object],
     ) -> dict[str, object]:
-        request_path = work_dir / "checker_request.json"
-        response_path = work_dir / "checker_response.json"
-        request_payload = dict(payload)
-        request_payload["mathlib"] = toolchain.mathlib is not None
-        request_payload["response_path"] = str(response_path)
-        request_path.write_text(json.dumps(request_payload), encoding="utf-8")
-        home_dir = work_dir / "checker_home"
-        home_dir.mkdir(parents=True, exist_ok=True)
-        search_dirs = (toolchain.libdir, toolchain.checker_dir, *toolchain.library_paths)
-        clean_env = _clean_subprocess_env(
-            lean_path=os.pathsep.join(map(str, search_dirs)),
-            home_dir=home_dir,
-            shared_lib_dir=toolchain.libdir,
-        )
-        if toolchain.checker_executable is not None:
-            checker_args: tuple[str, ...] = (str(toolchain.checker_executable), str(request_path))
-        else:
-            checker_args = (
-                toolchain.lean_exe,
-                "--run",
-                str(toolchain.checker_runner),
-                str(request_path),
-            )
-        self._run_lean_process(
-            args=checker_args,
-            cwd=toolchain.checker_dir,
-            env=clean_env,
-            label="running kernel checker",
-            deadline=deadline,
-            failure_is_unverifiable=True,
-        )
-        if not response_path.is_file():
-            raise _UnverifiableError("kernel checker did not write a response file")
-        raw_response = response_path.read_text(encoding="utf-8", errors="replace").strip()
-        if not raw_response:
-            raise _UnverifiableError("kernel checker produced an empty response")
-        try:
-            decoded: object = json.loads(raw_response)
-        except json.JSONDecodeError as error:
-            raise _UnverifiableError(
-                f"kernel checker returned malformed output: {raw_response[:200]}"
-            ) from error
-        if not isinstance(decoded, dict):
-            raise _UnverifiableError("kernel checker returned non-object JSON")
-        if decoded.get("ok") is not True:
-            reason = decoded.get("reason")
-            raise _VerificationFailure(
-                str(reason) if isinstance(reason, str) and reason else "kernel check failed"
-            )
-        return decoded
-
-    def _ensure_toolchain(self, *, deadline: float | None = None) -> _ToolchainInfo:
-        if self._toolchain_info is not None:
-            return self._toolchain_info
-
-        version_out = self._run_simple_lean_query(("--version",))
-        match = _LEAN_VERSION_RE.search(version_out)
-        if match is None:
-            raise _UnverifiableError(f"could not parse Lean version from: {version_out.strip()}")
-        version = match.group(1)
-        mathlib = None
-        if self._mathlib_root is not None:
-            try:
-                mathlib = load_mathlib(self._mathlib_root, version)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                raise _UnverifiableError(f"Mathlib unavailable: {error}") from error
-        sysroot = Path(self._run_simple_lean_query(("--print-prefix",)).strip()).resolve()
-        libdir = Path(self._run_simple_lean_query(("--print-libdir",)).strip()).resolve()
-        direct_lean = sysroot / "bin" / "lean"
-        lean_exe = str(direct_lean) if direct_lean.is_file() else self._lean_binary
-
-        if not self._allow_unsandboxed:
-            self._probe_os_sandbox(
-                lean_exe=lean_exe,
-                sysroot=sysroot,
-                libdir=libdir,
-                deadline=deadline,
-            )
-
-        tempdir = tempfile.TemporaryDirectory(prefix="discovery_net_checker_")
-        checker_dir = Path(tempdir.name).resolve()
-        checker_src = checker_dir / CHECKER_MODULE_PATH
-        checker_src.parent.mkdir(parents=True, exist_ok=True)
-        checker_source = load_checker_lean_source()
-        checker_src.write_text(checker_source, encoding="utf-8")
-        checker_olean = checker_src.with_suffix(".olean")
-        checker_runner = checker_dir / "RunChecker.lean"
-        checker_runner.write_text(CHECKER_RUNNER_SOURCE, encoding="utf-8")
-
-        home_dir = checker_dir / "home"
-        home_dir.mkdir(parents=True, exist_ok=True)
-        clean_env = _clean_subprocess_env(lean_path=str(libdir), home_dir=home_dir)
-        checker_executable: Path | None = None
-        leanc_path = sysroot / "bin" / "leanc"
-        checker_build_timeout = max(self._timeout_seconds, 60.0)
-        try:
-            if leanc_path.is_file():
-                native_src = checker_dir / "DiscoveryVerify" / "NativeMain.lean"
-                native_src.write_text(
-                    f"{checker_source}\n"
-                    "def main (args : List String) : IO Unit := DiscoveryVerify.runChecker args\n",
-                    encoding="utf-8",
-                )
-                c_file = checker_dir / "Checker.c"
-                exe_path = checker_dir / "discovery_verify_checker"
-                try:
-                    self._run_lean_process(
-                        args=(
-                            lean_exe,
-                            f"--root={checker_dir}",
-                            "-c",
-                            str(c_file),
-                            str(native_src),
-                        ),
-                        cwd=checker_dir,
-                        env=clean_env,
-                        label="emitting trusted kernel checker C code",
-                        deadline=deadline,
-                        failure_is_unverifiable=True,
-                        timeout_override=checker_build_timeout,
-                    )
-                    self._run_lean_process(
-                        args=(
-                            str(leanc_path),
-                            "-O2",
-                            "-o",
-                            str(exe_path),
-                            str(c_file),
-                            "-lleanshared",
-                        ),
-                        cwd=checker_dir,
-                        env=clean_env,
-                        label="compiling trusted kernel checker binary",
-                        deadline=deadline,
-                        failure_is_unverifiable=True,
-                        timeout_override=checker_build_timeout,
-                    )
-                    checker_executable = exe_path
-                except (_VerificationFailure, _UnverifiableError):
-                    checker_executable = None
-
-            if checker_executable is None:
-                self._run_lean_process(
-                    args=(
-                        lean_exe,
-                        f"--root={checker_dir}",
-                        "-o",
-                        str(checker_olean),
-                        str(checker_src),
-                    ),
-                    cwd=checker_dir,
-                    env=clean_env,
-                    label="building trusted kernel checker",
-                    deadline=deadline,
-                    failure_is_unverifiable=True,
-                    timeout_override=checker_build_timeout,
-                )
-        except Exception:
-            _cleanup_tempdir_obj(tempdir)
-            raise
-
-        _set_tree_readonly(checker_dir, preserve_executable=True)
-        self._checker_finalizer = weakref.finalize(self, _cleanup_tempdir_obj, tempdir)
-        self._toolchain_info = _ToolchainInfo(
-            version=version,
-            sysroot=sysroot,
-            libdir=libdir,
-            lean_exe=lean_exe,
-            checker_dir=checker_dir,
-            checker_runner=checker_runner,
-            checker_executable=checker_executable,
-            mathlib=mathlib,
-        )
-        return self._toolchain_info
-
-    def _run_simple_lean_query(self, flags: tuple[str, ...]) -> str:
-        try:
-            completed = subprocess.run(
-                (self._lean_binary, *flags),
-                capture_output=True,
-                check=False,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15.0,
-            )
-        except OSError as error:
-            raise _UnverifiableError(
-                f"Lean binary '{self._lean_binary}' is not executable: {error}"
-            ) from error
-        except subprocess.TimeoutExpired as error:
-            raise _UnverifiableError("timed out querying Lean toolchain") from error
-        if completed.returncode != 0:
-            raise _UnverifiableError(
-                f"Lean toolchain query failed: {(completed.stderr or completed.stdout).strip()}"
-            )
-        return completed.stdout
-
-    def _probe_os_sandbox(
-        self,
-        *,
-        lean_exe: str,
-        sysroot: Path,
-        libdir: Path,
-        deadline: float | None,
-    ) -> None:
-        with tempfile.TemporaryDirectory(prefix="discovery_net_sandbox_probe_") as probe_root:
-            root_path = Path(probe_root).resolve()
-            ro_deps_dir = root_path / "ro_deps"
-            work_dir = root_path / "work"
-            home_dir = work_dir / "home"
-            tmp_dir = work_dir / "tmp"
-            ro_deps_dir.mkdir(parents=True, exist_ok=True)
-            home_dir.mkdir(parents=True, exist_ok=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            sandboxed_args = _wrap_with_os_sandbox(
-                (lean_exe, "--version"),
-                writable_dir=work_dir,
-                ro_deps_dir=ro_deps_dir,
-                sysroot=sysroot,
-                allow_unsandboxed=False,
-            )
-            clean_env = _clean_subprocess_env(
-                lean_path=str(libdir),
-                home_dir=home_dir,
-                tmp_dir=tmp_dir,
-            )
-            self._run_lean_process(
-                args=sandboxed_args,
-                cwd=work_dir,
-                env=clean_env,
-                label="probing OS sandbox",
-                deadline=deadline,
-                failure_is_unverifiable=True,
-                timeout_override=15.0,
-            )
-
-    def _run_lean_process(
-        self,
-        *,
-        args: tuple[str, ...],
-        cwd: Path,
-        env: dict[str, str],
-        label: str,
-        deadline: float | None,
-        failure_is_unverifiable: bool,
-        timeout_override: float | None = None,
-    ) -> str:
-        call_timeout = self._timeout_seconds if timeout_override is None else timeout_override
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise _UnverifiableError(f"{_BUDGET_EXHAUSTED_MARKER} before {label}")
-            call_timeout = min(call_timeout, remaining)
-
-        cpu_limit = max(1, math.ceil(call_timeout))
-
-        preexec: object | None = None
-        if _resource is not None and os.name == "posix":
-            res_mod = _resource
-
-            def _apply_limits() -> None:
-                soft, hard = res_mod.getrlimit(res_mod.RLIMIT_CPU)
-                target = cpu_limit if hard == res_mod.RLIM_INFINITY else min(cpu_limit, hard)
-                if soft == res_mod.RLIM_INFINITY or target < soft:
-                    res_mod.setrlimit(res_mod.RLIMIT_CPU, (target, hard))
-
-            preexec = _apply_limits
-
-        proc: subprocess.Popen[str] | None = None
-        try:
-            proc = subprocess.Popen(
-                args,
-                cwd=cwd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                encoding="utf-8",
-                errors="replace",
-                start_new_session=(os.name == "posix"),
-                preexec_fn=preexec if callable(preexec) else None,
-            )
-            stdout, stderr = proc.communicate(timeout=call_timeout)
-            returncode = proc.returncode
-        except OSError as error:
-            raise _UnverifiableError(f"failed {label}: {error}") from error
-        except subprocess.TimeoutExpired as error:
-            raise _UnverifiableError(
-                f"Lean process timed out after {call_timeout:g}s while {label}"
-            ) from error
-        finally:
-            if proc is not None:
-                _kill_process_group(proc)
-
-        if returncode != 0:
-            sigxcpu = getattr(signal, "SIGXCPU", None)
-            if isinstance(sigxcpu, int) and returncode in {-sigxcpu, 128 + sigxcpu}:
-                raise _UnverifiableError(
-                    f"Lean process timed out (CPU limit {cpu_limit}s) while {label}"
-                )
-            details = (stderr or stdout).strip()
-            if self._mathlib_root is None and "unknown module prefix 'Mathlib'" in details:
-                raise _UnverifiableError(
-                    "Mathlib is unavailable. Pass --mathlib-root with a trusted pinned build."
-                )
-            snippet = details[:600] if details else f"exit code {returncode}"
-            if failure_is_unverifiable:
-                raise _UnverifiableError(f"Lean checker error while {label}: {snippet}")
-            raise _VerificationFailure(f"Lean failed while {label}: {snippet}")
-        return stdout
+        return check(self._runtime(toolchain, deadline), work_dir, payload)
 
 
 def _cleanup_tempdir_obj(tempdir: tempfile.TemporaryDirectory[str]) -> None:
@@ -1448,37 +1025,6 @@ def _index_candidates(
 def _check_session_deadline(session: _VerificationSession) -> None:
     if time.monotonic() >= session.deadline:
         raise _UnverifiableError(_BUDGET_EXHAUSTED_MARKER)
-
-
-def _kill_process_group(proc: subprocess.Popen[str]) -> None:
-    killpg = getattr(os, "killpg", None)
-    sigkill = getattr(signal, "SIGKILL", None)
-    if callable(killpg) and isinstance(sigkill, int):
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            killpg(proc.pid, sigkill)
-    if proc.poll() is None:
-        with contextlib.suppress(OSError):
-            proc.kill()
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=5.0)
-
-
-def _normalize_toolchain_version(toolchain: str) -> str:
-    value = toolchain
-    if ":" in value:
-        _, _, value = value.rpartition(":")
-    if value.startswith("v"):
-        value = value[1:]
-    return value
-
-
-def _require_matching_toolchain(pinned: str, local_version: str) -> None:
-    normalized = _normalize_toolchain_version(pinned)
-    if normalized != local_version:
-        raise _UnverifiableError(
-            f"toolchain mismatch: artifact pins '{pinned}' (version {normalized}), "
-            f"local Lean is {local_version}"
-        )
 
 
 def _extract_axioms(response: dict[str, object]) -> tuple[str, ...]:

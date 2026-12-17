@@ -14,7 +14,7 @@ from discovery_net.knowledge_graph import (
     LeanRole,
 )
 
-from .certificates import _VerificationFailure
+from .certificates import FailureKind, _UnverifiableError, _VerificationFailure
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +41,8 @@ class _VerifiedNode:
 
 
 def _file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _verify_olean_digests(entries: list[_OleanEntry]) -> None:
@@ -67,6 +68,7 @@ def _copy_regular_file_nofollow(
     *,
     root_dir: Path,
     rel_path: str,
+    cap: int = 64 << 20,
 ) -> None:
     if src.is_symlink() or not src.is_file():
         raise _VerificationFailure(f"Lean did not produce expected regular olean for '{rel_path}'")
@@ -87,11 +89,19 @@ def _copy_regular_file_nofollow(
             raise _VerificationFailure(f"compiled olean for '{rel_path}' is not a regular file")
         with os.fdopen(fd, "rb") as reader:
             fd = -1
-            data = reader.read()
+            if st.st_size > cap or st.st_nlink != 1:
+                raise _UnverifiableError(
+                    "invalid output size or links", FailureKind.OLEAN_SIZE_LIMIT
+                )
+            with dst.open("xb") as writer:
+                while chunk := reader.read(65536):
+                    cap -= len(chunk)
+                    if cap < 0:
+                        raise _UnverifiableError("oversized output", FailureKind.OLEAN_SIZE_LIMIT)
+                    writer.write(chunk)
     finally:
         if fd >= 0:
             os.close(fd)
-    dst.write_bytes(data)
 
 
 def _collect_upstream_oleans(

@@ -11,6 +11,22 @@ from discovery_net.knowledge_graph import (
 )
 
 
+class FailureKind(StrEnum):
+    """Machine-readable reasons why a check is inconclusive."""
+
+    TIMEOUT = "timeout"
+    OOM_KILL = "oom_kill"
+    OUTPUT_LIMIT = "output_limit"
+    FILE_SIZE_LIMIT = "file_size_limit"
+    OLEAN_SIZE_LIMIT = "olean_size_limit"
+    CLOSURE_LIMIT = "closure_limit"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    TOOLCHAIN_MISMATCH = "toolchain_mismatch"
+    MATHLIB_UNAVAILABLE = "mathlib_unavailable"
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"
+    OPERATIONAL_ERROR = "operational_error"
+
+
 class VerificationStatus(StrEnum):
     """The deterministic verification outcome for one Lean contribution."""
 
@@ -35,6 +51,7 @@ class VerificationResult:
     discharged_assumptions: tuple[ArtifactRef, ...] = ()
     refuted_assumptions: tuple[ArtifactRef, ...] = ()
     reason: str | None = None
+    failure_kind: FailureKind | None = None
 
 
 class _VerificationFailure(RuntimeError):
@@ -43,3 +60,7 @@ class _VerificationFailure(RuntimeError):
 
 class _UnverifiableError(RuntimeError):
     """Operational/environment error mapped to VerificationStatus.UNVERIFIABLE."""
+
+    def __init__(self, reason: str, failure_kind: FailureKind = FailureKind.OPERATIONAL_ERROR):
+        super().__init__(reason)
+        self.failure_kind = failure_kind

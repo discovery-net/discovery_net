@@ -5,10 +5,14 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
-from .certificates import _UnverifiableError
+from .certificates import FailureKind, _UnverifiableError
 
 _LINUX_BWRAP_SYSTEM_RO_PATHS: Final[tuple[str, ...]] = (
     "/usr",
@@ -57,7 +61,7 @@ def _wrap_with_os_sandbox(
             "/dev",
             "--proc",
             "/proc",
-            "--tmpfs",
+            "--dir",
             "/tmp",
         ]
         for system_path in _LINUX_BWRAP_SYSTEM_RO_PATHS:
@@ -81,6 +85,10 @@ def _wrap_with_os_sandbox(
                 "--bind",
                 writable_real,
                 writable_real,
+                "--remount-ro",
+                "/",
+                "--remount-ro",
+                "/dev",
                 "--",
                 *args,
             )
@@ -88,7 +96,7 @@ def _wrap_with_os_sandbox(
         return tuple(bwrap_args)
     if allow_unsandboxed:
         return args
-    raise _UnverifiableError(
+    raise unavailable(
         "no OS sandbox available for untrusted Lean compilation "
         "(install bubblewrap 'bwrap' on Linux or sandbox-exec on macOS)"
     )
@@ -115,8 +123,68 @@ def _macos_seatbelt_profile(
             "(deny default)",
             '(import "bsd.sb")',
             "(deny network*)",
-            "(allow process-exec process-fork)",
+            "(allow process-exec)",
+            "(deny process-fork)",
             f"(allow file-read* {read_rules})",
             f'(allow file-write* (subpath {_seatbelt_quote(writable_real)}) (literal "/dev/null"))',
         )
     )
+
+
+def unavailable(message: str) -> _UnverifiableError:
+    return _UnverifiableError(message, FailureKind.SANDBOX_UNAVAILABLE)
+
+
+def scratch_root(cap: int, required: bool) -> Path | None:
+    """Require a kernel-bounded tmpfs for Linux writable workspaces."""
+    if not required or not sys.platform.startswith("linux"):
+        return None
+    root = Path(os.getenv("DISCOVERY_NET_SCRATCH", "/nonexistent")).resolve()
+    mounts = Path("/proc/self/mountinfo").read_text().splitlines()
+    if not any(m.split()[4] == str(root) and " - tmpfs " in m for m in mounts):
+        raise unavailable("provide a dedicated DISCOVERY_NET_SCRATCH tmpfs")
+    fs = os.statvfs(root)
+    if fs.f_blocks <= 0 or fs.f_blocks * fs.f_frsize > cap:
+        raise unavailable("scratch mount exceeds configured quota")
+    return root
+
+
+def _apply(group: Path, name: str, value: str) -> None:
+    control = group / name
+    control.write_text(value)
+    if control.read_text().strip() != value:
+        raise unavailable(f"ineffective {name}")
+
+
+@contextmanager
+def delegated(root: Path | None, memory: int, pids: int, required: bool) -> Iterator[Path | None]:
+    """Own a fresh cgroup until all processes and their descendants have exited."""
+    if not required or not sys.platform.startswith("linux"):
+        yield None
+        return
+    base = (root or Path(os.getenv("DISCOVERY_NET_CGROUP_ROOT", "/nonexistent"))).resolve()
+    if not base.is_relative_to("/sys/fs/cgroup") or not (base / "cgroup.controllers").is_file():
+        raise unavailable("configure a delegated cgroup v2 root")
+    group = base / ("check-" + uuid.uuid4().hex)
+    try:
+        group.mkdir()
+        _apply(group, "pids.max", str(pids))
+        _apply(group, "memory.max", str(memory))
+        _apply(group, "memory.swap.max", "0")
+        _apply(group, "cpu.max", "100000 100000")
+        _apply(group, "memory.oom.group", "1")
+        if not os.access(group / "cgroup.kill", os.W_OK):
+            raise unavailable("cgroup.kill unavailable")
+    except OSError as error:
+        raise unavailable("cgroup setup failed") from error
+    else:
+        yield group
+    finally:
+        if group.exists():
+            if (group / "cgroup.procs").read_text().strip():
+                (group / "cgroup.kill").write_text("1")
+            for _ in range(100):
+                if not (group / "cgroup.procs").read_text().strip():
+                    break
+                time.sleep(0.005)
+            group.rmdir()

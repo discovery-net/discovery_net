@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
 
           INTEGRATION_RE='^(localnet/cometbft/|src/discovery_net/(node|wire|submission)/|tests/integration/|tests/runtime_test_support\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
-          LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|tests/test_lean4_verifier\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
+          LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|tests/test_lean|\.github/scripts/lean-linux\.sh|pyproject\.toml|\.github/workflows/ci\.yml)'
           GCP_RE='^(deploy/|localnet/|pyproject\.toml|\.github/workflows/ci\.yml)'
           DOCKER_RE='^(localnet/|deploy/|src/discovery_net/node/|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
 
@@ -108,7 +108,7 @@ jobs:
           pytest
           --ignore=tests/integration
           --ignore=tests/docker
-          --ignore=tests/test_lean4_verifier.py
+          --ignore-glob='tests/test_lean*.py'
           -k "not test_cli_verify and not test_mathlib"
 
   integration:
@@ -185,10 +185,10 @@ jobs:
           lake exe cache get Mathlib.Tactic.NormNum.Prime
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e '.[dev]' pytest-xdist
-      - name: Run Lean 4 verifier tests in parallel
-        run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest -n 2 tests/test_lean4_verifier.py
-      - name: Run CLI Lean & Mathlib verification tests
-        run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest tests/test_cli.py -k "test_cli_verify or test_mathlib"
+      - name: Check shell and exercise live controls, Lean, Mathlib and CLI
+        run: |
+          bash -n .github/scripts/lean-linux.sh
+          bash .github/scripts/lean-linux.sh
 
   gcp-config:
     name: GCP & Compose config checks
