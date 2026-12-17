@@ -111,6 +111,7 @@ jobs:
           --ignore=tests/test_lean4_verifier.py
           --ignore=tests/test_lean4_sandbox_dos.py
           --ignore=tests/test_lean4_cache_and_lfp.py
+          --ignore=tests/test_lean4_worker_pool.py
           -k "not test_cli_verify and not test_mathlib"
 
   integration:
@@ -212,7 +213,7 @@ jobs:
         run: >-
           DISCOVERY_NET_CGROUP_ROOT=/sys/fs/cgroup/discovery-net-ci
           DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0"
-          pytest -n 2 tests/test_lean4_verifier.py tests/test_lean4_sandbox_dos.py tests/test_lean4_cache_and_lfp.py
+          pytest -n 2 tests/test_lean4_verifier.py tests/test_lean4_sandbox_dos.py tests/test_lean4_cache_and_lfp.py tests/test_lean4_worker_pool.py
       - name: Run CLI Lean & Mathlib verification tests
         run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest tests/test_cli.py -k "test_cli_verify or test_mathlib"
 

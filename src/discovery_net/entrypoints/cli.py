@@ -35,7 +35,14 @@ from discovery_net.submission import (
     OutgoingRelation,
     SubmissionError,
 )
-from discovery_net.verification import LeanVerifier, VerificationResult, VerificationStatus
+from discovery_net.verification import (
+    CachedVerificationResult,
+    CachedVerificationStatus,
+    CachedVerificationView,
+    LeanVerifier,
+    VerificationResult,
+    VerificationStatus,
+)
 from discovery_net.wire import PayloadType, parse_artifact_ref
 
 _DEFAULT_COMETBFT_RPC_URL = "http://127.0.0.1:26657"
@@ -96,7 +103,7 @@ class _VerificationOutput(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     artifact_ref: ArtifactRef
-    status: VerificationStatus
+    status: VerificationStatus | CachedVerificationStatus
     role: LeanRole | None
     declaration: str | None
     target: ArtifactRef | None
@@ -109,7 +116,10 @@ class _VerificationOutput(BaseModel):
     failure_kind: str | None
 
     @classmethod
-    def from_result(cls, result: VerificationResult) -> _VerificationOutput:
+    def from_result(
+        cls,
+        result: VerificationResult | CachedVerificationResult,
+    ) -> _VerificationOutput:
         return cls(
             artifact_ref=result.artifact_ref,
             status=result.status,
@@ -221,6 +231,22 @@ def _graphql(arguments: argparse.Namespace) -> int:
 
 
 def _verify(arguments: argparse.Namespace) -> int:
+    if arguments.cached_only:
+        if arguments.cache_dir is None:
+            raise ValueError("--cached-only requires --cache-dir")
+        cached = CachedVerificationView(arguments.cache_dir).status_for(arguments.artifact_ref)
+        _write_output(_VerificationOutput.from_result(cached))
+        if arguments.require_verified:
+            return 0 if cached.status is CachedVerificationStatus.VERIFIED else 1
+        return (
+            0
+            if cached.status
+            in {CachedVerificationStatus.VERIFIED, CachedVerificationStatus.WELL_FORMED}
+            else 1
+        )
+
+    if arguments.ledger_path is None:
+        raise ValueError("--ledger-path is required unless --cached-only is set")
     index = _load_index(arguments.ledger_path)
     proof_hints = dict(arguments.proof_hints) if arguments.proof_hints else None
     with LeanVerifier(
@@ -559,9 +585,9 @@ def _argument_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument(
         "--ledger-path",
-        required=True,
+        default=None,
         type=Path,
-        help="path to the local SQLite artifact ledger",
+        help="path to the local SQLite artifact ledger (required unless --cached-only is set)",
     )
     verify.add_argument(
         "--lean-binary",
@@ -590,6 +616,11 @@ def _argument_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="directory for persistent local verification certificates and .olean cache",
+    )
+    verify.add_argument(
+        "--cached-only",
+        action="store_true",
+        help="read strictly from --cache-dir without spawning Lean (returns 'pending' on miss)",
     )
     verify.add_argument(
         "--proof-hint",
