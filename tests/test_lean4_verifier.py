@@ -1847,8 +1847,8 @@ def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: 
         LeanVerifier(total_timeout_seconds=float("inf"))
 
     with (
-        patch("discovery_net.verification.lean4.sys.platform", "linux"),
-        patch("discovery_net.verification.lean4.shutil.which", return_value=None),
+        patch("discovery_net.verification.sandbox.sys.platform", "linux"),
+        patch("discovery_net.verification.sandbox.shutil.which", return_value=None),
     ):
         with pytest.raises(_UnverifiableError, match="no OS sandbox available"):
             _wrap_with_os_sandbox(
@@ -1867,8 +1867,8 @@ def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: 
         ) == ("lean", "--version")
 
     with (
-        patch("discovery_net.verification.lean4.sys.platform", "linux"),
-        patch("discovery_net.verification.lean4.shutil.which", return_value="/usr/bin/bwrap"),
+        patch("discovery_net.verification.sandbox.sys.platform", "linux"),
+        patch("discovery_net.verification.sandbox.shutil.which", return_value="/usr/bin/bwrap"),
     ):
         wrapped = _wrap_with_os_sandbox(
             ("lean", "--version"),

@@ -1,18 +1,14 @@
-# Deterministic, anti-spoofing Lean 4 verifier ("Lean in, Lean out").
+"""Lean verifier facade and session orchestration."""
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import math
 import os
 import re
-import shutil
 import signal
-import stat
 import subprocess
-import sys
 import tempfile
 import time
 import types
@@ -20,26 +16,45 @@ import weakref
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
-from typing import Final, Protocol, final
+from typing import Final, final
 
-from discovery_net.indexing import KnowledgeGraphIndex
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
     ContributionKind,
     LeanRole,
-    SourceFile,
     validate_lean_module_path,
 )
-from discovery_net.node.store.artifact_ledger_store import ArtifactLedgerSnapshot
 from discovery_net.verification._checker_source import (
     CHECKER_MODULE_PATH,
     CHECKER_RUNNER_SOURCE,
     load_checker_lean_source,
 )
 from discovery_net.verification._mathlib import MathlibInstallation, load_mathlib
+
+from .artifacts import (
+    _clean_subprocess_env,
+    _collect_upstream_oleans,
+    _copy_regular_file_nofollow,
+    _file_sha256,
+    _materialize_oleans,
+    _OleanEntry,
+    _safe_dir_label,
+    _set_tree_readonly,
+    _set_tree_writable,
+    _verify_olean_digests,
+)
+from .artifacts import _VerifiedNode as _VerifiedNode
+from .certificates import VerificationResult as VerificationResult
+from .certificates import VerificationStatus as VerificationStatus
+from .certificates import _UnverifiableError as _UnverifiableError
+from .certificates import _VerificationFailure
+from .compiler import _order_artifact_lean_files, _path_to_module
+from .lookup import ContributionLookup as ContributionLookup
+from .lookup import ContributionSource as ContributionSource
+from .lookup import _as_lookup
+from .sandbox import _wrap_with_os_sandbox as _wrap_with_os_sandbox
 
 _resource: types.ModuleType | None
 try:
@@ -50,140 +65,10 @@ else:
     _resource = _resource_module
 
 _LEAN_VERSION_RE: Final = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)")
-_IMPORT_LINE_RE: Final = re.compile(
-    r"^\s*(?:(?:public|private)\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z0-9_.]+)"
-)
+
 _ALLOWED_DEPENDENCY_ROLES: Final = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
 _OLEAN_MODULE_SIDECAR_SUFFIXES: Final[tuple[str, ...]] = (".server", ".private")
 _BUDGET_EXHAUSTED_MARKER: Final = "overall verification time budget exhausted"
-_LINUX_BWRAP_SYSTEM_RO_PATHS: Final[tuple[str, ...]] = (
-    "/usr",
-    "/lib",
-    "/lib64",
-    "/lib32",
-    "/bin",
-    "/sbin",
-    "/etc/ld.so.cache",
-    "/etc/ld.so.conf",
-    "/etc/ld.so.conf.d",
-    "/etc/alternatives",
-)
-
-
-class VerificationStatus(StrEnum):
-    """The deterministic verification outcome for one Lean contribution."""
-
-    VERIFIED = "verified"
-    WELL_FORMED = "well_formed"
-    CONDITIONAL = "conditional"
-    FAILED = "failed"
-    UNVERIFIABLE = "unverifiable"
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class VerificationResult:
-    """Structured result of verifying a Lean contribution against a ledger."""
-
-    artifact_ref: ArtifactRef
-    status: VerificationStatus
-    role: LeanRole | None = None
-    declaration: str | None = None
-    target: ArtifactRef | None = None
-    axioms: tuple[str, ...] = ()
-    undischarged_assumptions: tuple[ArtifactRef, ...] = ()
-    discharged_assumptions: tuple[ArtifactRef, ...] = ()
-    refuted_assumptions: tuple[ArtifactRef, ...] = ()
-    reason: str | None = None
-
-
-class ContributionLookup(Protocol):
-    """Read-only view over committed contributions for verification."""
-
-    def get(self, reference: ArtifactRef) -> Contribution | None:
-        """Return the contribution identified by reference, if present."""
-
-    def all_contributions(self) -> tuple[tuple[ArtifactRef, Contribution], ...]:
-        """Return all known contributions in deterministic order."""
-
-
-type ContributionSource = (
-    ContributionLookup
-    | Mapping[ArtifactRef, Contribution]
-    | KnowledgeGraphIndex
-    | ArtifactLedgerSnapshot
-)
-
-
-@dataclass(frozen=True, slots=True)
-class _MappingLookup:
-    contributions: Mapping[ArtifactRef, Contribution]
-
-    def get(self, reference: ArtifactRef) -> Contribution | None:
-        return self.contributions.get(reference)
-
-    def all_contributions(self) -> tuple[tuple[ArtifactRef, Contribution], ...]:
-        return tuple(self.contributions.items())
-
-
-@dataclass(frozen=True, slots=True)
-class _IndexLookup:
-    index: KnowledgeGraphIndex
-
-    def get(self, reference: ArtifactRef) -> Contribution | None:
-        indexed = self.index.get(reference)
-        if indexed is None or not isinstance(indexed.artifact, Contribution):
-            return None
-        return indexed.artifact
-
-    def all_contributions(self) -> tuple[tuple[ArtifactRef, Contribution], ...]:
-        items: list[tuple[ArtifactRef, Contribution]] = []
-        for indexed in self.index.contributions():
-            if isinstance(indexed.artifact, Contribution):
-                items.append((indexed.artifact_ref, indexed.artifact))
-        return tuple(items)
-
-
-def _as_lookup(source: ContributionSource) -> ContributionLookup:
-    if isinstance(source, KnowledgeGraphIndex):
-        return _IndexLookup(index=source)
-    if isinstance(source, ArtifactLedgerSnapshot):
-        index = KnowledgeGraphIndex()
-        index.refresh(source)
-        return _IndexLookup(index=index)
-    if isinstance(source, Mapping):
-        return _MappingLookup(contributions=source)
-    return source
-
-
-@dataclass(frozen=True, slots=True)
-class _OleanEntry:
-    module: str
-    path: Path
-    sha256: str
-    sidecars: tuple[tuple[str, Path, str], ...] = ()
-
-    def to_json(self) -> dict[str, str]:
-        return {"module": self.module, "path": str(self.path)}
-
-
-@dataclass(frozen=True, slots=True)
-class _VerifiedNode:
-    role: LeanRole
-    declaration: str | None
-    self_oleans: tuple[_OleanEntry, ...]
-    dep_oleans: tuple[_OleanEntry, ...]
-    sealed_entrypoint_olean: _OleanEntry | None
-    axioms: tuple[str, ...]
-    transitive_assumptions: tuple[ArtifactRef, ...]
-    assumption_decl_names: frozenset[str]
-
-
-class _VerificationFailure(RuntimeError):
-    """Fail-closed semantic/soundness error mapped to VerificationStatus.FAILED."""
-
-
-class _UnverifiableError(RuntimeError):
-    """Operational/environment error mapped to VerificationStatus.UNVERIFIABLE."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1560,27 +1445,6 @@ def _index_candidates(
     )
 
 
-def _file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _verify_olean_digests(entries: list[_OleanEntry]) -> None:
-    seen: set[Path] = set()
-    for entry in entries:
-        if entry.path in seen:
-            continue
-        seen.add(entry.path)
-        if not entry.path.is_file() or _file_sha256(entry.path) != entry.sha256:
-            raise _VerificationFailure(
-                f"integrity check failed for compiled module '{entry.module}'"
-            )
-        for suffix, sidecar_path, sidecar_sha256 in entry.sidecars:
-            if not sidecar_path.is_file() or _file_sha256(sidecar_path) != sidecar_sha256:
-                raise _VerificationFailure(
-                    f"integrity check failed for compiled module '{entry.module}' ({suffix})"
-                )
-
-
 def _check_session_deadline(session: _VerificationSession) -> None:
     if time.monotonic() >= session.deadline:
         raise _UnverifiableError(_BUDGET_EXHAUSTED_MARKER)
@@ -1599,137 +1463,6 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=5.0)
 
 
-def _copy_regular_file_nofollow(
-    src: Path,
-    dst: Path,
-    *,
-    root_dir: Path,
-    rel_path: str,
-) -> None:
-    if src.is_symlink() or not src.is_file():
-        raise _VerificationFailure(f"Lean did not produce expected regular olean for '{rel_path}'")
-    resolved_src = src.resolve()
-    resolved_root = root_dir.resolve()
-    if not resolved_src.is_relative_to(resolved_root):
-        raise _VerificationFailure(f"compiled olean for '{rel_path}' escaped output directory")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(src, flags)
-    except OSError as error:
-        raise _VerificationFailure(
-            f"failed to open compiled olean for '{rel_path}': {error}"
-        ) from error
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise _VerificationFailure(f"compiled olean for '{rel_path}' is not a regular file")
-        with os.fdopen(fd, "rb") as reader:
-            fd = -1
-            data = reader.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    dst.write_bytes(data)
-
-
-def _wrap_with_os_sandbox(
-    args: tuple[str, ...],
-    *,
-    writable_dir: Path,
-    ro_deps_dir: Path,
-    sysroot: Path,
-    library_paths: tuple[Path, ...] = (),
-    allow_unsandboxed: bool = False,
-) -> tuple[str, ...]:
-    """Run untrusted Lean compilation in an OS sandbox (fail closed unless opted out)."""
-    if sys.platform == "darwin" and shutil.which("sandbox-exec") is not None:
-        profile = _macos_seatbelt_profile(
-            writable_dir=writable_dir,
-            ro_deps_dir=ro_deps_dir,
-            sysroot=sysroot,
-            library_paths=library_paths,
-        )
-        return ("sandbox-exec", "-p", profile, *args)
-    if sys.platform.startswith("linux") and shutil.which("bwrap") is not None:
-        bwrap_args: list[str] = [
-            "bwrap",
-            "--unshare-net",
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--new-session",
-            "--cap-drop",
-            "ALL",
-            "--die-with-parent",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-            "/tmp",
-        ]
-        for system_path in _LINUX_BWRAP_SYSTEM_RO_PATHS:
-            if os.path.islink(system_path):
-                bwrap_args.extend(("--symlink", os.readlink(system_path), system_path))
-            elif os.path.exists(system_path):
-                bwrap_args.extend(("--ro-bind", system_path, system_path))
-        ro_deps_real = str(ro_deps_dir.resolve())
-        writable_real = str(writable_dir.resolve())
-        sysroot_real = str(sysroot.resolve())
-        for library in library_paths:
-            bwrap_args.extend(("--ro-bind", str(library), str(library)))
-        bwrap_args.extend(
-            (
-                "--ro-bind",
-                sysroot_real,
-                sysroot_real,
-                "--ro-bind",
-                ro_deps_real,
-                ro_deps_real,
-                "--bind",
-                writable_real,
-                writable_real,
-                "--",
-                *args,
-            )
-        )
-        return tuple(bwrap_args)
-    if allow_unsandboxed:
-        return args
-    raise _UnverifiableError(
-        "no OS sandbox available for untrusted Lean compilation "
-        "(install bubblewrap 'bwrap' on Linux or sandbox-exec on macOS)"
-    )
-
-
-def _seatbelt_quote(path: Path) -> str:
-    escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
-
-
-def _macos_seatbelt_profile(
-    *, writable_dir: Path, ro_deps_dir: Path, sysroot: Path, library_paths: tuple[Path, ...]
-) -> str:
-    # Deny-default Seatbelt profile restricting untrusted Lean elaboration:
-    # - Denies network access
-    # - Read access to the runtime, pinned libraries, upstream modules and work dir
-    # - Allows writing ONLY inside `writable_dir` and `/dev/null`
-    writable_real = writable_dir.resolve()
-    readable = (sysroot.resolve(), *library_paths, ro_deps_dir.resolve(), writable_real)
-    read_rules = " ".join(f"(subpath {_seatbelt_quote(path)})" for path in readable)
-    return "\n".join(
-        (
-            "(version 1)",
-            "(deny default)",
-            '(import "bsd.sb")',
-            "(deny network*)",
-            "(allow process-exec process-fork)",
-            f"(allow file-read* {read_rules})",
-            f'(allow file-write* (subpath {_seatbelt_quote(writable_real)}) (literal "/dev/null"))',
-        )
-    )
-
-
 def _normalize_toolchain_version(toolchain: str) -> str:
     value = toolchain
     if ":" in value:
@@ -1746,151 +1479,6 @@ def _require_matching_toolchain(pinned: str, local_version: str) -> None:
             f"toolchain mismatch: artifact pins '{pinned}' (version {normalized}), "
             f"local Lean is {local_version}"
         )
-
-
-def _path_to_module(path: str) -> str:
-    return path[: -len(".lean")].replace("/", ".")
-
-
-def _extract_imports(content: str) -> tuple[str, ...]:
-    imports: list[str] = []
-    for line in content.splitlines():
-        match = _IMPORT_LINE_RE.match(line)
-        if match is not None:
-            imports.append(match.group(1))
-    return tuple(imports)
-
-
-def _order_artifact_lean_files(
-    *,
-    lean_files: tuple[SourceFile, ...],
-    entrypoint: str,
-) -> tuple[str, ...]:
-    mod_to_path = {_path_to_module(f.path): f.path for f in lean_files}
-    deps: dict[str, tuple[str, ...]] = {}
-    for source_file in lean_files:
-        local_deps = tuple(
-            mod_to_path[mod] for mod in _extract_imports(source_file.content) if mod in mod_to_path
-        )
-        if source_file.path != entrypoint and entrypoint in local_deps:
-            raise _VerificationFailure(
-                f"helper file '{source_file.path}' must not import entrypoint '{entrypoint}'"
-            )
-        deps[source_file.path] = local_deps
-
-    # Topological sort with deterministic lexical tie-breaking, placing entrypoint last
-    state: dict[str, int] = {}
-    order: list[str] = []
-
-    def visit(path: str) -> None:
-        current_state = state.get(path, 0)
-        if current_state == 1:
-            raise _VerificationFailure(f"cyclic intra-artifact Lean import involving '{path}'")
-        if current_state == 2:
-            return
-        state[path] = 1
-        for dep_path in deps[path]:
-            visit(dep_path)
-        state[path] = 2
-        order.append(path)
-
-    for source_file in lean_files:
-        if source_file.path != entrypoint:
-            visit(source_file.path)
-    visit(entrypoint)
-    return tuple(order)
-
-
-def _collect_upstream_oleans(
-    dep_nodes: list[_VerifiedNode],
-    assumption_nodes: list[_VerifiedNode],
-) -> tuple[_OleanEntry, ...]:
-    ordered: list[_OleanEntry] = []
-    seen: dict[str, Path] = {}
-
-    def push(entry: _OleanEntry) -> None:
-        existing = seen.get(entry.module)
-        if existing is not None:
-            if existing != entry.path:
-                raise _VerificationFailure(
-                    f"conflicting compiled modules for '{entry.module}' in dependency closure"
-                )
-            return
-        seen[entry.module] = entry.path
-        ordered.append(entry)
-
-    for dep_node in dep_nodes:
-        for entry in dep_node.dep_oleans:
-            push(entry)
-        for entry in dep_node.self_oleans:
-            push(entry)
-
-    for assumption_node in assumption_nodes:
-        for entry in assumption_node.dep_oleans:
-            push(entry)
-        for entry in assumption_node.self_oleans[:-1]:
-            push(entry)
-        assert assumption_node.sealed_entrypoint_olean is not None
-        push(assumption_node.sealed_entrypoint_olean)
-
-    return tuple(ordered)
-
-
-def _materialize_oleans(target_dir: Path, entries: tuple[_OleanEntry, ...]) -> None:
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for entry in entries:
-        rel_path = Path(*entry.module.split(".")).with_suffix(".olean")
-        destination = target_dir / rel_path
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(entry.path, destination)
-        for suffix, sidecar_path, _ in entry.sidecars:
-            shutil.copyfile(sidecar_path, destination.with_name(destination.name + suffix))
-
-
-def _set_tree_readonly(root: Path, *, preserve_executable: bool = False) -> None:
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for filename in filenames:
-            file_path = Path(dirpath) / filename
-            mode = 0o555 if preserve_executable and os.access(file_path, os.X_OK) else 0o444
-            os.chmod(file_path, mode)
-    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
-        os.chmod(Path(dirpath), 0o555)
-
-
-def _set_tree_writable(root: Path) -> None:
-    if not root.exists():
-        return
-    for dirpath, _dirnames, _filenames in os.walk(root):
-        os.chmod(Path(dirpath), 0o755)
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for filename in filenames:
-            os.chmod(Path(dirpath) / filename, 0o644)
-
-
-def _clean_subprocess_env(
-    *,
-    lean_path: str,
-    home_dir: Path,
-    shared_lib_dir: Path | None = None,
-    tmp_dir: Path | None = None,
-) -> dict[str, str]:
-    env: dict[str, str] = {
-        "LEAN_PATH": lean_path,
-        "HOME": str(home_dir),
-    }
-    if tmp_dir is not None:
-        env["TMPDIR"] = str(tmp_dir)
-    if shared_lib_dir is not None:
-        env["DYLD_LIBRARY_PATH"] = str(shared_lib_dir)
-        env["LD_LIBRARY_PATH"] = str(shared_lib_dir)
-    system_path = os.environ.get("PATH")
-    if system_path is not None:
-        env["PATH"] = system_path
-    return env
-
-
-def _safe_dir_label(reference: ArtifactRef) -> str:
-    return "".join(ch for ch in reference[-12:] if ch.isalnum()) or "ref"
 
 
 def _extract_axioms(response: dict[str, object]) -> tuple[str, ...]:

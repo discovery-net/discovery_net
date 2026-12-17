@@ -16,7 +16,6 @@ from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints.graphql import GraphQLQueryExecutor
 from discovery_net.indexing import IndexedArtifact, KnowledgeGraphIndex
-from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
@@ -27,6 +26,7 @@ from discovery_net.knowledge_graph import (
     RelationKind,
     SourceFile,
 )
+from discovery_net.ledger.reader import SQLiteArtifactLedgerReader
 from discovery_net.node import ArtifactLedgerSnapshot
 from discovery_net.query import KnowledgeGraphQueries
 from discovery_net.submission import (
