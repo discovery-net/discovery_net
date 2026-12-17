@@ -208,10 +208,31 @@ private partial def collectKernelAxiomsAux
               (axioms, v.type.getUsedConstants.toList)
           collectKernelAxiomsAux env (nextNames ++ rest) visited' axioms'
 
+private def defaultMaxHeartbeats : Nat := 200000000
+private def defaultMaxRecDepth : Nat := 1024
+
+private def parseMaxHeartbeats (req : Json) : Nat :=
+  match req.getObjValAs? Nat "max_heartbeats" with
+  | .ok n => if n == 0 then defaultMaxHeartbeats else n
+  | .error _ => defaultMaxHeartbeats
+
+private def parseMaxRecDepth (req : Json) : Nat :=
+  match req.getObjValAs? Nat "max_rec_depth" with
+  | .ok n => if n < 64 then defaultMaxRecDepth else n
+  | .error _ => defaultMaxRecDepth
+
 private def collectKernelAxioms (env : Environment) (roots : List Name) :
     Except String (Array Name) := do
   let (_, axioms) ← collectKernelAxiomsAux env roots {} {}
   return axioms.toArray.qsort (fun a b => a.toString < b.toString)
+
+private def collectKernelAxiomsShared
+    (env : Environment)
+    (roots : List Name)
+    (visited : Std.HashSet Name)
+    (axioms : Std.HashSet Name) :
+    Except String (Std.HashSet Name × Std.HashSet Name) :=
+  collectKernelAxiomsAux env roots visited axioms
 
 private def collectKernelAxiomsOnExpr (env : Environment) (e : Expr) :
     Except String (Array Name) :=
@@ -219,6 +240,14 @@ private def collectKernelAxiomsOnExpr (env : Environment) (e : Expr) :
 
 private def checkAxiomsAllowed
     (axioms : Array Name)
+    (allowed : Std.HashSet Name)
+    (contextLabel : String) : Except String Unit := do
+  for ax in axioms do
+    if !allowed.contains ax then
+      throw s!"{contextLabel} uses disallowed axiom '{ax}'"
+
+private def checkAxiomSetAllowed
+    (axioms : Std.HashSet Name)
     (allowed : Std.HashSet Name)
     (contextLabel : String) : Except String Unit := do
   for ax in axioms do
@@ -235,19 +264,27 @@ private partial def freshKernelCheckNameAux (env : Environment) (base : Name) (i
 private def freshKernelCheckName (env : Environment) (base : String) : Name :=
   freshKernelCheckNameAux env (Name.mkSimple base) 0
 
-private def runMetaCheck {α : Type} (env : Environment) (action : MetaM α) : IO (Except String α) := do
+private def runMetaCheck {α : Type}
+    (env : Environment)
+    (maxHeartbeats : Nat)
+    (action : MetaM α) : IO (Except String α) := do
   let ctx : Core.Context := {
     fileName := "<DiscoveryVerify>"
     fileMap := FileMap.ofString ""
     options := Options.empty.setBool `smartUnfolding false
-    maxHeartbeats := 0
+    maxHeartbeats := maxHeartbeats
   }
   let state : Core.State := { env := env }
   match ← (action.run'.toIO ctx state).toBaseIO with
   | .ok (val, _) => return .ok val
   | .error e => return .error e.toString
 
-private def checkIsProp (env : Environment) (levelParams : List Name) (e : Expr) :
+private def checkIsProp
+    (env : Environment)
+    (maxHeartbeats : Nat)
+    (maxRecDepth : Nat)
+    (levelParams : List Name)
+    (e : Expr) :
     Except String Bool :=
   if e.hasMVar || e.hasLevelMVar then
     .error "type expression contains unresolved metavariables"
@@ -260,7 +297,7 @@ private def checkIsProp (env : Environment) (levelParams : List Name) (e : Expr)
       hints := .opaque
       safety := .safe
     }
-    match env.addDeclCore 0 0 checkDecl none with
+    match env.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize checkDecl none with
     | .ok _ => .ok true
     | .error _ => .ok false
 
@@ -284,6 +321,8 @@ private partial def replaceLevelMVarsWithZero : Level → Level
 
 private def kernelVerifyProves
     (envCheck : Environment)
+    (maxHeartbeats : Nat)
+    (maxRecDepth : Nat)
     (targetLevelParams : List Name)
     (targetType : Expr)
     (renamedProofType : Expr) : Bool :=
@@ -299,15 +338,18 @@ private def kernelVerifyProves
     type := Expr.forallE `p targetType renamedProofType .default
     value := Expr.lam `p targetType (Expr.bvar 0) .default
   }
-  match envCheck.addDeclCore 0 0 fwdDecl none with
+  let halfHb := Nat.max 1 (maxHeartbeats / 2)
+  match envCheck.addDeclCore halfHb.toUSize maxRecDepth.toUSize fwdDecl none with
   | .error _ => false
   | .ok _ =>
-    match envCheck.addDeclCore 0 0 bwdDecl none with
+    match envCheck.addDeclCore halfHb.toUSize maxRecDepth.toUSize bwdDecl none with
     | .ok _ => true
     | .error _ => false
 
 private def kernelVerifyRefutes
     (envCheck : Environment)
+    (maxHeartbeats : Nat)
+    (maxRecDepth : Nat)
     (proofLevelParams : List Name)
     (proofType : Expr)
     (concreteTarget : Expr) : Bool :=
@@ -330,12 +372,14 @@ private def kernelVerifyRefutes
       type := checkType
       value := checkVal
     }
-    match envCheck.addDeclCore 0 0 checkDecl none with
+    match envCheck.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize checkDecl none with
     | .ok _ => true
     | .error _ => false
 
 private def checkProvesDefEq
     (envCheck : Environment)
+    (maxHeartbeats : Nat)
+    (maxRecDepth : Nat)
     (targetInfo : ConstantInfo)
     (proofInfo : ConstantInfo) : IO (Except String Bool) := do
   if targetInfo.type.hasMVar || targetInfo.type.hasLevelMVar then
@@ -350,15 +394,18 @@ private def checkProvesDefEq
       permutations targetInfo.levelParams
     else
       [targetInfo.levelParams]
+  let perCandHb := Nat.max 1 (maxHeartbeats / Nat.max 1 candidates.length)
   for perm in candidates do
     let levels := perm.map Level.param
     let renamedProofType := proofInfo.type.instantiateLevelParams proofInfo.levelParams levels
-    if kernelVerifyProves envCheck targetInfo.levelParams targetInfo.type renamedProofType then
+    if kernelVerifyProves envCheck perCandHb maxRecDepth targetInfo.levelParams targetInfo.type renamedProofType then
       return .ok true
   return .ok false
 
 private def checkRefutesDefEq
     (envCheck : Environment)
+    (maxHeartbeats : Nat)
+    (maxRecDepth : Nat)
     (targetInfo : ConstantInfo)
     (proofInfo : ConstantInfo) : IO (Except String Bool) := do
   if targetInfo.type.hasMVar || targetInfo.type.hasLevelMVar then
@@ -366,26 +413,29 @@ private def checkRefutesDefEq
   if proofInfo.type.hasMVar || proofInfo.type.hasLevelMVar then
     return .error "refutation type contains metavariables"
   if targetInfo.levelParams.isEmpty then
-    return .ok (kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type targetInfo.type)
+    return .ok (kernelVerifyRefutes envCheck maxHeartbeats maxRecDepth proofInfo.levelParams proofInfo.type targetInfo.type)
   -- Try direct kernel checks for common universe instantiations before invoking MetaM.
+  let directHb := Nat.max 1 (maxHeartbeats / 4)
   let zeroLevels := targetInfo.levelParams.map (fun _ => Level.zero)
   let zeroTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams zeroLevels
-  if kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type zeroTarget then
+  if kernelVerifyRefutes envCheck directHb maxRecDepth proofInfo.levelParams proofInfo.type zeroTarget then
     return .ok true
   if proofInfo.levelParams.length == 1 then
     let p0 := proofInfo.levelParams.head!
     let uniformLevels := targetInfo.levelParams.map (fun _ => Level.param p0)
     let uniformTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams uniformLevels
-    if kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type uniformTarget then
+    if kernelVerifyRefutes envCheck directHb maxRecDepth proofInfo.levelParams proofInfo.type uniformTarget then
       return .ok true
   if proofInfo.levelParams.length == targetInfo.levelParams.length &&
       proofInfo.levelParams.length <= 4 then
-    for perm in permutations proofInfo.levelParams do
+    let perms := permutations proofInfo.levelParams
+    let perPermHb := Nat.max 1 (directHb / Nat.max 1 perms.length)
+    for perm in perms do
       let permLevels := perm.map Level.param
       let permTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams permLevels
-      if kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type permTarget then
+      if kernelVerifyRefutes envCheck perPermHb maxRecDepth proofInfo.levelParams proofInfo.type permTarget then
         return .ok true
-  let metaRes ← runMetaCheck envCheck do
+  let metaRes ← runMetaCheck envCheck directHb do
     Meta.withTransparency .all do
       let lmvars ← targetInfo.levelParams.mapM (fun _ => Meta.mkFreshLevelMVar)
       let instTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams lmvars
@@ -403,7 +453,7 @@ private def checkRefutesDefEq
   | .ok (some concreteLevels) =>
     let concreteTarget :=
       targetInfo.type.instantiateLevelParams targetInfo.levelParams concreteLevels
-    return .ok (kernelVerifyRefutes envCheck proofInfo.levelParams proofInfo.type concreteTarget)
+    return .ok (kernelVerifyRefutes envCheck directHb maxRecDepth proofInfo.levelParams proofInfo.type concreteTarget)
 
 private def constantRefs (ci : ConstantInfo) : List Name :=
   match ci with
@@ -483,6 +533,26 @@ private def replaySequence
       allAdded := allAdded ++ added
   return .ok (env, allowed, allAdded)
 
+private def oleanEntriesSamePaths (a : Array OleanEntry) (b : Array OleanEntry) : Bool :=
+  if a.size != b.size then
+    false
+  else
+    Id.run do
+      for i in [:a.size] do
+        if a[i]!.path != b[i]!.path || a[i]!.moduleName != b[i]!.moduleName then
+          return false
+      return true
+
+private def oleanEntriesHavePrefix (full : Array OleanEntry) (pref : Array OleanEntry) : Bool :=
+  if pref.size > full.size then
+    false
+  else
+    Id.run do
+      for i in [:pref.size] do
+        if full[i]!.path != pref[i]!.path || full[i]!.moduleName != pref[i]!.moduleName then
+          return false
+      return true
+
 private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit := do
   let .ok sysroot := req.getObjValAs? String "sysroot" | failJson resp? "missing sysroot"
   let .ok depOleans := parseOleanEntries req "dep_oleans" | failJson resp? "invalid dep_oleans"
@@ -506,6 +576,7 @@ private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit :
       let mut allowedAx := standardAxioms
       for ax in allowedAssumptions do
         allowedAx := allowedAx.insert ax
+      let mut visited : Std.HashSet Name := {}
       let mut usedAx : Std.HashSet Name := {}
       for c in added do
         match c with
@@ -513,16 +584,16 @@ private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit :
           failJson resp? s!"context artifact must not declare axiom '{c.name}'"
           return
         | _ => pure ()
-        match collectKernelAxioms finalEnv [c.name] with
+        match collectKernelAxiomsShared finalEnv [c.name] visited usedAx with
         | .error err =>
           failJson resp? err
           return
-        | .ok axs =>
-          if let .error err := checkAxiomsAllowed axs allowedAx s!"context declaration '{c.name}'" then
+        | .ok (visited', usedAx') =>
+          if let .error err := checkAxiomSetAllowed usedAx' allowedAx s!"context declaration '{c.name}'" then
             failJson resp? err
             return
-          for ax in axs do
-            usedAx := usedAx.insert ax
+          visited := visited'
+          usedAx := usedAx'
       let sortedAx := usedAx.toArray.qsort (fun a b => a.toString < b.toString)
       okJson resp? [("axioms", Json.arr (sortedAx.map (fun n => Json.str n.toString)))]
 
@@ -537,6 +608,8 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
   let .ok allowedAssumptions := parseNameArray req "allowed_assumptions"
     | failJson resp? "invalid allowed_assumptions"
   let declName := parseName declStr
+  let maxHeartbeats := parseMaxHeartbeats req
+  let maxRecDepth := parseMaxRecDepth req
 
   initSearchPath (System.FilePath.mk sysroot)
   let allOle := depOleans ++ helperOleans ++ #[entrypointOlean]
@@ -555,38 +628,46 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
       let mut allowedPureAx := standardAxioms
       for ax in allowedAssumptions do
         allowedPureAx := allowedPureAx.insert ax
+      let mut helperVisited : Std.HashSet Name := {}
+      let mut helperAxioms : Std.HashSet Name := {}
       for c in helperAdded do
         match c with
         | .axiomInfo _ =>
           failJson resp? s!"statement helper module must not declare axiom '{c.name}'"
           return
         | _ => pure ()
-        match collectKernelAxioms helperEnv [c.name] with
+        match collectKernelAxiomsShared helperEnv [c.name] helperVisited helperAxioms with
         | .error err =>
           failJson resp? err
           return
-        | .ok axs =>
-          if let .error err := checkAxiomsAllowed axs allowedPureAx s!"statement helper '{c.name}'" then
+        | .ok (v', a') =>
+          if let .error err := checkAxiomSetAllowed a' allowedPureAx s!"statement helper '{c.name}'" then
             failJson resp? err
             return
+          helperVisited := v'
+          helperAxioms := a'
 
       match ← replayOleanIntoEnv helperEnv entrypointOlean allowedAfterHelpers true (some declName) with
       | .error err => failJson resp? err
       | .ok (envNoTarget, entryHelpers, targetInfo?) =>
+        let mut entryVisited : Std.HashSet Name := helperVisited
+        let mut entryAxioms : Std.HashSet Name := helperAxioms
         for c in entryHelpers do
           match c with
           | .axiomInfo _ =>
             failJson resp? s!"statement entrypoint must not declare extra axiom '{c.name}'"
             return
           | _ => pure ()
-          match collectKernelAxioms envNoTarget [c.name] with
+          match collectKernelAxiomsShared envNoTarget [c.name] entryVisited entryAxioms with
           | .error err =>
             failJson resp? err
             return
-          | .ok axs =>
-            if let .error err := checkAxiomsAllowed axs allowedPureAx s!"statement helper '{c.name}'" then
+          | .ok (v', a') =>
+            if let .error err := checkAxiomSetAllowed a' allowedPureAx s!"statement helper '{c.name}'" then
               failJson resp? err
               return
+            entryVisited := v'
+            entryAxioms := a'
 
         let some targetInfo := targetInfo?
           | failJson resp? s!"statement declaration '{declName}' not found in '{entrypointOlean.moduleName}'"
@@ -612,7 +693,7 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
             failJson resp? s!"kernel replay failed for statement '{declName}': {e.toString}"
             return
 
-        match checkIsProp envNoTarget targetInfo.levelParams targetInfo.type with
+        match checkIsProp envNoTarget maxHeartbeats maxRecDepth targetInfo.levelParams targetInfo.type with
         | .error err =>
           failJson resp? s!"statement '{declName}' type check failed: {err}"
           return
@@ -675,7 +756,7 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
             type := targetInfo.type
             isUnsafe := false
           }
-          match sealEnv.addDeclCore 0 0 axDecl none with
+          match sealEnv.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize axDecl none with
           | .error _ =>
             failJson resp? s!"failed to add sealed axiom '{declName}'"
             return
@@ -695,6 +776,8 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
   let .ok allowedAssumptions := parseNameArray req "allowed_assumptions"
     | failJson resp? "invalid allowed_assumptions"
   let declName := parseName declStr
+  let maxHeartbeats := parseMaxHeartbeats req
+  let maxRecDepth := parseMaxRecDepth req
 
   if selfOleans.isEmpty then
     failJson resp? "self_oleans must not be empty"
@@ -769,7 +852,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
         failJson resp? s!"proof declaration '{declName}' must be a theorem or definition"
         return
 
-      match checkIsProp proofEnv proofInfo.levelParams proofInfo.type with
+      match checkIsProp proofEnv maxHeartbeats maxRecDepth proofInfo.levelParams proofInfo.type with
       | .error err =>
         failJson resp? s!"proof declaration '{declName}' type check failed: {err}"
         return
@@ -789,22 +872,32 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
         failJson resp? err
         return
 
+      let mut helperVisited : Std.HashSet Name := {}
+      let mut helperAxioms : Std.HashSet Name := {}
       for c in proofAdded do
-        match collectKernelAxioms proofEnv [c.name] with
+        match collectKernelAxiomsShared proofEnv [c.name] helperVisited helperAxioms with
         | .error err =>
           failJson resp? err
           return
-        | .ok axs =>
-          if let .error err := checkAxiomsAllowed axs allowedAx s!"proof helper '{c.name}'" then
+        | .ok (v', a') =>
+          if let .error err := checkAxiomSetAllowed a' allowedAx s!"proof helper '{c.name}'" then
             failJson resp? err
             return
+          helperVisited := v'
+          helperAxioms := a'
 
       if mode == "standalone" then
         okJson resp? [("axioms", Json.arr (proofAxioms.map (fun n => Json.str n.toString)))]
         return
 
-      -- Step 2: Independently replay Target statement & run kernel-checked comparison in envCheck
-      match ← replaySequence baseEnv targetDepOleans trusted false with
+      -- Step 2: Independently replay Target statement & run kernel-checked comparison in envCheck,
+      -- reusing already-replayed dependency environments whenever possible to avoid 3x replay.
+      let tDepRes ←
+        if oleanEntriesSamePaths targetDepOleans depOleans then
+          pure (.ok (depEnv, allowedAfterDeps, #[]))
+        else
+          replaySequence baseEnv targetDepOleans trusted false
+      match tDepRes with
       | .error err => failJson resp? s!"target dependency replay failed: {err}"
       | .ok (tDepEnv, tAllowedAfterDeps, _) =>
         match ← replaySequence tDepEnv targetSelfOleans tAllowedAfterDeps true with
@@ -835,7 +928,16 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
                 seenDepMods := seenDepMods.insert dep.moduleName dep.path
                 mergedDeps := mergedDeps.push dep
 
-          match ← replaySequence baseEnv mergedDeps trusted false with
+          let checkEnv0Res ←
+            if oleanEntriesSamePaths mergedDeps depOleans then
+              pure (.ok (depEnv, allowedAfterDeps, #[]))
+            else if oleanEntriesSamePaths mergedDeps targetDepOleans then
+              pure (.ok (tDepEnv, tAllowedAfterDeps, #[]))
+            else if oleanEntriesHavePrefix mergedDeps targetDepOleans then
+              replaySequence tDepEnv (mergedDeps.extract targetDepOleans.size mergedDeps.size) tAllowedAfterDeps false
+            else
+              replaySequence baseEnv mergedDeps trusted false
+          match checkEnv0Res with
           | .error err => failJson resp? s!"check environment dependency replay failed: {err}"
           | .ok (checkEnv0, _, _) =>
             let tLocalMap ←
@@ -895,9 +997,9 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
 
             let checkResult ←
               if mode == "proves" then
-                checkProvesDefEq checkEnv targetInfo proofInfo
+                checkProvesDefEq checkEnv maxHeartbeats maxRecDepth targetInfo proofInfo
               else if mode == "refutes" then
-                checkRefutesDefEq checkEnv targetInfo proofInfo
+                checkRefutesDefEq checkEnv maxHeartbeats maxRecDepth targetInfo proofInfo
               else
                 pure (.error s!"unknown verification mode '{mode}'")
 
