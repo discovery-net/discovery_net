@@ -1,4 +1,4 @@
-"""Check function spans, configuration annotations and broad exception handling."""
+"""Check project-specific Python policies on a shared syntax tree."""
 
 import ast
 import io
@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from tools.import_policy import forbidden_imports
+from tools.state_policy import numeric_states
 
 MAX_FUNCTION_LINES = 40
 _BROAD = {"Exception", "BaseException"}
@@ -88,6 +89,7 @@ def diagnostics(source: str, *, path: Path | None = None) -> Iterator[tuple[int,
     tree = ast.parse(source)
     if path is not None:
         yield from forbidden_imports(path, tree)
+    yield from numeric_states(tree)
     reasons = _reasons(source)
     names = _suppressors(tree)
     for node in ast.walk(tree):
