@@ -6,6 +6,7 @@ import hashlib
 import json
 import platform
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,24 @@ if TYPE_CHECKING:
     from .._mathlib import MathlibInstallation
 
 
+@dataclass(frozen=True, slots=True)
+class CacheBuildRequest:
+    """Inputs and compile callback for one content-addressed cached node lookup."""
+
+    node: Input
+    inputs: Inputs
+    compile_one: Callable[[], _VerifiedNode]
+    leaf: bool
+    cap: int
+
+
+def _hash_library_oleans(hasher: hashlib._Hash, lib_path: Path) -> None:
+    hasher.update(str(lib_path).encode())
+    for item in sorted(lib_path.rglob("*.olean*")):
+        if item.is_file():
+            hasher.update(str(item.relative_to(lib_path)).encode() + _file_sha256(item).encode())
+
+
 def fingerprint(version: str, lib: Path, exe: str, mathlib: MathlibInstallation | None) -> str:
     """Fingerprint trusted, operator-provisioned installations once per verifier."""
     h = hashlib.sha256()
@@ -39,11 +58,20 @@ def fingerprint(version: str, lib: Path, exe: str, mathlib: MathlibInstallation 
         h.update(x.encode() + b"\0")
     if mathlib:
         for path in mathlib.libraries:
-            h.update(str(path).encode())
-            for p in sorted(path.rglob("*.olean*")):
-                if p.is_file():
-                    h.update(str(p.relative_to(path)).encode() + _file_sha256(p).encode())
+            _hash_library_oleans(h, path)
     return h.hexdigest()
+
+
+def _save_checker_build(store: Store, key: str, path: Path) -> None:
+    if path.stat().st_size > 32 << 20:
+        return
+    data = path.read_bytes()
+    with store.connection() as db:
+        db.execute("INSERT OR REPLACE INTO builds VALUES (?,?,?)", (key, digest(data), data))
+        db.execute(
+            "DELETE FROM builds WHERE rowid NOT IN "
+            "(SELECT rowid FROM builds ORDER BY rowid DESC LIMIT 2)"
+        )
 
 
 def checker(
@@ -59,16 +87,8 @@ def checker(
             dest.chmod(0o700)
             return dest
         path = build()
-        if path and path.stat().st_size <= 32 << 20:
-            data = path.read_bytes()
-            with store.connection() as db:
-                db.execute(
-                    "INSERT OR REPLACE INTO builds VALUES (?,?,?)", (key, digest(data), data)
-                )
-                db.execute(
-                    "DELETE FROM builds WHERE rowid NOT IN "
-                    "(SELECT rowid FROM builds ORDER BY rowid DESC LIMIT 2)"
-                )
+        if path:
+            _save_checker_build(store, key, path)
         return path
 
 
@@ -82,15 +102,8 @@ def snapshot(lookup: ContributionLookup, guard: Callable[[], None]) -> str:
     return h.hexdigest()
 
 
-def cached(
-    store: Store,
-    session: Session,
-    node: Input,
-    inputs: Inputs,
-    compile_one: Callable[[], _VerifiedNode],
-    leaf: bool,
-    cap: int,
-) -> _VerifiedNode:
+def cached(store: Store, session: Session, request: CacheBuildRequest) -> _VerifiedNode:
+    node = request.node
     parents = [session.keys[r] for r in node.parents]
     key = digest(
         json.dumps(
@@ -104,10 +117,12 @@ def cached(
     )
     modules = tuple(map(_path_to_module, paths))
     with store.owner(key, session.deadline):
-        result = store.load(key, session.root / "trusted_oleans", modules, inputs, cap)
+        result = store.load(
+            key, session.root / "trusted_oleans", modules, request.inputs, request.cap
+        )
         if result:
             return result
-        result = compile_one()
+        result = request.compile_one()
         session.record(node.ref, result)
-        store.save(key, result, session.evidence[node.ref], leaf)
+        store.save(key, result, session.evidence[node.ref], request.leaf)
         return result

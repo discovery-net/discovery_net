@@ -4,10 +4,21 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..artifacts import _OleanEntry, _VerifiedNode
 from ..certificates import Certificate
+from ..local import Inputs
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreTarget:
+    """Private destination layout and byte budget for restoring one cached bundle."""
+
+    root: Path
+    modules: tuple[str, ...]
+    cap: int
 
 
 def digest(data: bytes) -> str:
@@ -42,22 +53,23 @@ def save(db: sqlite3.Connection, key: str, node: _VerifiedNode) -> str:
 
 
 def restore(
-    db: sqlite3.Connection, key: str, manifest: str, root: Path, modules: tuple[str, ...], cap: int
+    db: sqlite3.Connection, key: str, manifest: str, target: RestoreTarget
 ) -> dict[str, str] | None:
-    names = {m.replace(".", "/") + ".olean" for m in modules}
+    names = {m.replace(".", "/") + ".olean" for m in target.modules}
     allowed = {n + s for n in names for s in ("", ".server", ".private")} | {"@sealed.olean"}
     entries = db.execute("SELECT path,digest FROM files WHERE id=?", (key,)).fetchall()
     if _manifest(entries) != manifest or not names <= dict(entries).keys() <= allowed:
         return None
+    remaining = target.cap
     for name, sha in entries:
         row = db.execute(
-            "SELECT body FROM blobs WHERE digest=? AND length(body)<=?", (sha, cap)
+            "SELECT body FROM blobs WHERE digest=? AND length(body)<=?", (sha, remaining)
         ).fetchone()
         if not row or digest(row[0]) != sha:
             return None
-        cap -= len(row[0])
-        path = root / name
-        if not path.resolve().is_relative_to(root):
+        remaining -= len(row[0])
+        path = target.root / name
+        if not path.resolve().is_relative_to(target.root):
             return None
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(row[0])
@@ -66,28 +78,35 @@ def restore(
 
 def reconstruct(
     cert: Certificate,
-    root: Path,
+    target: RestoreTarget,
     files: dict[str, str],
-    modules: tuple[str, ...],
-    deps: tuple[_OleanEntry, ...],
-    names: frozenset[str],
+    inputs: Inputs,
 ) -> _VerifiedNode | None:
     own = []
-    for module in modules:
+    for module in target.modules:
         name = module.replace(".", "/") + ".olean"
         side = tuple(
-            (s, root / (name + s), files[name + s])
+            (s, target.root / (name + s), files[name + s])
             for s in (".server", ".private")
             if name + s in files
         )
-        own.append(_OleanEntry(module, root / name, files[name], side))
+        own.append(_OleanEntry(module, target.root / name, files[name], side))
     sealed = None
     if "@sealed.olean" in files:
-        sealed = _OleanEntry(modules[-1], root / "@sealed.olean", files["@sealed.olean"])
+        sealed = _OleanEntry(
+            target.modules[-1], target.root / "@sealed.olean", files["@sealed.olean"]
+        )
     if (cert.role.value == "statement") != bool(sealed):
         return None
     return _VerifiedNode(
-        cert.role, cert.declaration, tuple(own), deps, sealed, cert.axioms, cert.premises, names
+        cert.role,
+        cert.declaration,
+        tuple(own),
+        inputs.deps,
+        sealed,
+        cert.axioms,
+        cert.premises,
+        inputs.names,
     )
 
 

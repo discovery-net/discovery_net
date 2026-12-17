@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from discovery_net.knowledge_graph import LeanRole
 
@@ -66,14 +67,7 @@ class Store:
     def owner(self, key: str, end: float) -> Iterator[None]:
         """Bound lock metadata via striping. Hold only one stripe at a time."""
         with (self.path.parent / ("lock-" + key[:2])).open("ab") as lock:
-            while True:
-                if time.monotonic() >= end:
-                    raise _UnverifiableError("cache wait expired", FailureKind.BUDGET_EXHAUSTED)
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    time.sleep(0.005)
+            _acquire_flock(lock, end)
             yield
 
     def load(
@@ -85,11 +79,11 @@ class Store:
             if not row or blobs.digest(row[0] + row[2].encode()) != row[1]:
                 return None
             cert = CODEC.validate_json(row[0])
-            dest = Path(tempfile.mkdtemp(dir=root))
-            files = blobs.restore(db, key, row[2], dest, modules, cap)
+            target = blobs.RestoreTarget(Path(tempfile.mkdtemp(dir=root)), modules, cap)
+            files = blobs.restore(db, key, row[2], target)
             if files is None:
                 return None
-            return blobs.reconstruct(cert, dest, files, modules, inputs.deps, inputs.names)
+            return blobs.reconstruct(cert, target, files, inputs)
 
     def save(self, key: str, node: _VerifiedNode, cert: Certificate, leaf: bool) -> None:
         body = CODEC.dump_json(cert)
@@ -109,23 +103,49 @@ class Store:
         """Publish the entire check atomically. Never reuse an attempt as a certificate."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            snap, env = scope.snapshot, scope.environment
-            for c in rows:
-                if c.environment != env:
-                    raise ValueError("mixed evidence")
-                body = CODEC.dump_json(c)
-                db.execute(
-                    "INSERT OR REPLACE INTO evidence VALUES (?,?,?,?,?,?)",
-                    (snap, env, c.ref, c.target, body, blobs.digest(body)),
-                )
+            _write_evidence_rows(db, scope, rows)
             db.execute(
                 "INSERT INTO attempts VALUES (?,?,?,?,?)",
-                (snap, env, result.artifact_ref, policy, RESULT.dump_json(result)),
+                (
+                    scope.snapshot,
+                    scope.environment,
+                    result.artifact_ref,
+                    policy,
+                    RESULT.dump_json(result),
+                ),
             )
-            db.execute("INSERT OR REPLACE INTO current_scope VALUES (1,?,?)", (snap, env))
+            db.execute(
+                "INSERT OR REPLACE INTO current_scope VALUES (1,?,?)",
+                (scope.snapshot, scope.environment),
+            )
             for table in ("evidence", "attempts"):
                 db.execute(
                     f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
                     "ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
                     (self.policy.records,),
                 )
+
+
+def _acquire_flock(lock: BinaryIO, end: float) -> None:
+    while True:
+        if time.monotonic() >= end:
+            raise _UnverifiableError("cache wait expired", FailureKind.BUDGET_EXHAUSTED)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(0.005)
+
+
+def _write_evidence_rows(
+    db: sqlite3.Connection, scope: Scope, rows: tuple[Certificate, ...]
+) -> None:
+    snap, env = scope.snapshot, scope.environment
+    for cert in rows:
+        if cert.environment != env:
+            raise ValueError("mixed evidence")
+        body = CODEC.dump_json(cert)
+        db.execute(
+            "INSERT OR REPLACE INTO evidence VALUES (?,?,?,?,?,?)",
+            (snap, env, cert.ref, cert.target, body, blobs.digest(body)),
+        )

@@ -23,7 +23,7 @@ from .artifacts import (
 from .artifacts import _VerifiedNode as _VerifiedNode
 from .cache.certificates import CachePolicy, Store
 from .cache.reader import Scope
-from .cache.runtime import cached, snapshot
+from .cache.runtime import CacheBuildRequest, cached, snapshot
 from .candidates import Search, SearchBudget
 from .certificates import FailureKind, _VerificationFailure
 from .certificates import VerificationResult as VerificationResult
@@ -83,32 +83,12 @@ class LeanVerifier:
         cache_policy: CachePolicy | None = None,
         search_budget: SearchBudget | None = None,
     ) -> None:
-        if not isinstance(lean_binary, str) or not lean_binary.strip():
-            raise ValueError("lean_binary must not be blank")
-        if (
-            not isinstance(timeout_seconds, (int, float))
-            or isinstance(timeout_seconds, bool)
-            or not math.isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-        ):
-            raise ValueError("timeout_seconds must be a finite positive number")
-        if (
-            not isinstance(total_timeout_seconds, (int, float))
-            or isinstance(total_timeout_seconds, bool)
-            or not math.isfinite(total_timeout_seconds)
-            or total_timeout_seconds <= 0
-        ):
-            raise ValueError("total_timeout_seconds must be a finite positive number")
-        if not isinstance(allow_unsandboxed, bool):
-            raise TypeError("allow_unsandboxed must be a bool")
-        if cache_dir and cache_policy:
-            raise ValueError("choose either cache_dir or cache_policy")
-        policy = cache_policy or (CachePolicy(cache_dir) if cache_dir else None)
-        if policy and allow_unsandboxed:
-            raise ValueError("unsandboxed results cannot populate a trusted cache")
-        self._store = Store(policy) if policy else None
-        self.compilations = 0
-        self.scope: Scope | None = None
+        self._init_runtime_state(lean_binary, mathlib_root, allow_unsandboxed, search_budget)
+        self._timeout_seconds = _validate_positive_timeout(timeout_seconds, "timeout_seconds")
+        self._total_timeout_seconds = _validate_positive_timeout(
+            total_timeout_seconds, "total_timeout_seconds"
+        )
+        self._store = _resolve_cache_store(cache_dir, cache_policy, allow_unsandboxed)
         self._limits = limits or Limits(
             memory_max_bytes,
             max_output_bytes,
@@ -119,12 +99,24 @@ class LeanVerifier:
             checker_max_heartbeats,
             cgroup_root,
         )
+
+    def _init_runtime_state(
+        self,
+        lean_binary: str,
+        mathlib_root: Path | None,
+        allow_unsandboxed: bool,
+        search_budget: SearchBudget | None,
+    ) -> None:
+        if not isinstance(lean_binary, str) or not lean_binary.strip():
+            raise ValueError("lean_binary must not be blank")
+        if not isinstance(allow_unsandboxed, bool):
+            raise TypeError("allow_unsandboxed must be a bool")
+        self.compilations = 0
+        self.scope: Scope | None = None
         self._budget = search_budget or SearchBudget()
         self._search: dict[ArtifactRef, Search] = {}
         self._lean_binary = lean_binary
         self._mathlib_root = mathlib_root
-        self._timeout_seconds = float(timeout_seconds)
-        self._total_timeout_seconds = float(total_timeout_seconds)
         self._allow_unsandboxed = allow_unsandboxed
         self._toolchain_info: _ToolchainInfo | None = None
         self._checker_finalizer: (
@@ -237,32 +229,13 @@ class LeanVerifier:
     ) -> VerificationResult:
         pending: dict[ArtifactRef, str] = {}
         end = session.deadline
-
-        def attempt(witness: ArtifactRef, until: float) -> bool:
-            session.deadline = until
-            try:
-                node = self._compile_and_verify_node(reference=witness, session=session)
-                session.record(witness, node)
-            except _VerificationFailure:
-                pending.pop(witness, None)
-                return True
-            except (_UnverifiableError, OSError) as error:
-                pending[witness] = (
-                    str(error) if isinstance(error, _UnverifiableError) else "I/O failure"
-                )
-                return False
-            finally:
-                session.deadline = end
-            pending.pop(witness, None)
-            return True
-
         try:
             refs = candidates.discover(session.lookup, ref, hints, session.guard)
             outcome = candidates.probe(
                 refs,
                 tuple(hints.values()),
                 self._search.setdefault(ref, Search()),
-                attempt,
+                lambda witness, until: self._attempt_witness(session, pending, witness, until, end),
                 end,
                 budget=self._budget,
             )
@@ -275,6 +248,31 @@ class LeanVerifier:
             advisories=tuple(sorted(pending.items())),
             search_complete=complete,
         )
+
+    def _attempt_witness(
+        self,
+        session: Session,
+        pending: dict[ArtifactRef, str],
+        witness: ArtifactRef,
+        until: float,
+        end: float,
+    ) -> bool:
+        session.deadline = until
+        try:
+            node = self._compile_and_verify_node(reference=witness, session=session)
+            session.record(witness, node)
+        except _VerificationFailure:
+            pending.pop(witness, None)
+            return True
+        except (_UnverifiableError, OSError) as error:
+            pending[witness] = (
+                str(error) if isinstance(error, _UnverifiableError) else "I/O failure"
+            )
+            return False
+        finally:
+            session.deadline = end
+        pending.pop(witness, None)
+        return True
 
     def _compile_and_verify_node(
         self, *, reference: ArtifactRef, session: Session
@@ -301,15 +299,14 @@ class LeanVerifier:
             return build(node, inputs, session, runtime)
 
         if self._store:
-            return cached(
-                self._store,
-                session,
-                node,
-                inputs,
-                compile_one,
-                leaf,
-                self._limits.max_artifact_olean_bytes,
+            request = CacheBuildRequest(
+                node=node,
+                inputs=inputs,
+                compile_one=compile_one,
+                leaf=leaf,
+                cap=self._limits.max_artifact_olean_bytes,
             )
+            return cached(self._store, session, request)
         return compile_one()
 
     def _ensure_toolchain(self, *, deadline: float | None = None) -> _ToolchainInfo:
@@ -331,6 +328,30 @@ class LeanVerifier:
 
     def _runtime(self, tool: _ToolchainInfo, end: float) -> Runtime:
         return Runtime(tool, self._limits, end, self._timeout_seconds, self._allow_unsandboxed)
+
+
+def _validate_positive_timeout(value: float, name: str) -> float:
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be a finite positive number")
+    return float(value)
+
+
+def _resolve_cache_store(
+    cache_dir: Path | None,
+    cache_policy: CachePolicy | None,
+    allow_unsandboxed: bool,
+) -> Store | None:
+    if cache_dir and cache_policy:
+        raise ValueError("choose either cache_dir or cache_policy")
+    policy = cache_policy or (CachePolicy(cache_dir) if cache_dir else None)
+    if policy and allow_unsandboxed:
+        raise ValueError("unsandboxed results cannot populate a trusted cache")
+    return Store(policy) if policy else None
 
 
 def _cleanup_tempdir_obj(tempdir: tempfile.TemporaryDirectory[str]) -> None:
