@@ -309,3 +309,89 @@ def test_layer_violation_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
 )
 def test_allowed_imports(path: str, source: str) -> None:
     assert not list(diagnostics(source, path=Path(path)))
+
+
+def test_numeric_states_in_nested_visit_block_lint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = """\
+def order_files():
+    state: dict[str, int] = {}
+
+    def visit(path):
+        current = state.get(path, 0)
+        if current == 1:
+            raise ValueError("cycle")
+        if current == 2:
+            return
+        state[path] = 1
+        for child in deps[path]:
+            visit(child)
+        state[path] = 2
+"""
+    path = tmp_path / "compiler.py"
+    path.write_text(source)
+    assert check_source(path) == 5
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split(":")[1] for line in lines] == ["5", "6", "8", "10", "13"]
+    assert all("DN009" in line for line in lines)
+
+
+def test_numeric_states_in_iteration_report_once_per_line() -> None:
+    source = """\
+for ref in refs:
+    node_state = state.get(ref, 0)
+    if node_state == 2:
+        continue
+    state[ref] = 1
+    if state.get(parent, 0) == 1:
+        raise ValueError("cycle")
+    if state.get(parent, 0) == 0:
+        stack.append(parent)
+"""
+    assert [line for line, _ in diagnostics(source)] == [2, 3, 5, 6, 8]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "self.visit_states[path] = -1",
+        "if 1 != state[path]: pass",
+        "current: int = states.get(key, UNSEEN)\nif current == 1: pass",
+        "if 0 == self.node_state.get(path): pass",
+    ],
+)
+def test_numeric_state_variants(source: str) -> None:
+    [(_, message)] = diagnostics(source)
+    assert message.startswith("DN009")
+
+
+def test_named_states_and_unrelated_numbers_are_allowed() -> None:
+    source = """\
+current = state.get(0, Visit.UNSEEN)
+if current == Visit.VISITING:
+    state[1] = Visit.DONE
+if state[2] != DONE:
+    state[2] = VISITING
+state[3] = True
+attempts[key] = attempts.get(key, 0) + 1
+counts = [current == 1 for current in numbers]
+def check(current):
+    return current == 1
+current = len(queue)
+if current == 2:
+    return_early()
+"""
+    assert not list(diagnostics(source))
+
+
+@pytest.mark.usefixtures("checkout")
+def test_numeric_state_blocks_lint_even_when_ruff_passes(capfd: pytest.CaptureFixture[str]) -> None:
+    path = Path("traversal.py")
+    path.write_text(
+        '"""Walk."""\n\n\ndef visit(state, path):\n    state[path] = 1\n\n\nvisit({}, "root")\n'
+    )
+    assert lint([path]) == 1
+    output = capfd.readouterr().out
+    assert "All checks passed!" in output
+    assert "traversal.py:5: DN009" in output
