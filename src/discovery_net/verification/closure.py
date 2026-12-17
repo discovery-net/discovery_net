@@ -26,7 +26,7 @@ class Input:
     parents: tuple[Ref, ...]
 
 
-def _paths(node: Input, owners: dict[str, Ref], reserved: frozenset[str]) -> int:
+def _paths(node: Input, reserved: frozenset[str]) -> int:
     size = 0
     for file in node.item.files:
         size += len(file.content.encode())
@@ -39,8 +39,6 @@ def _paths(node: Input, owners: dict[str, Ref], reserved: frozenset[str]) -> int
         key = file.path.casefold()
         if key.partition("/")[0].removesuffix(".lean") in reserved:
             raise Invalid(f"{file.path} shadows a trusted Mathlib package")
-        if owners.setdefault(key, node.ref) != node.ref:
-            raise Invalid(f"Lean module path collision on {file.path}")
     return size
 
 
@@ -76,7 +74,6 @@ def plan(
 ) -> list[Input]:
     """Validate each reachable input once per plan and return dependency-first order."""
     nodes: dict[Ref, Input] = {}
-    owners: dict[str, Ref] = {}
     active: set[Ref] = set()
     stack = [(root, False)]
     result = []
@@ -93,11 +90,24 @@ def plan(
         if ref in nodes:
             continue
         node = _load(lookup, ref, version)
-        size += _paths(node, owners, reserved)
+        size += _paths(node, reserved)
         if len(nodes) >= limits.max_nodes or size > limits.source_bytes:
             raise Incomplete("closure budget exhausted", FailureKind.CLOSURE_LIMIT)
         nodes[ref] = node
         active.add(ref)
         stack.append((ref, True))
         stack.extend((parent, False) for parent in reversed(node.parents))
+    _check_namespaces(result)
     return result
+
+
+def _check_namespaces(plan: list[Input]) -> None:
+    """Targets have independent import environments. Only co-imports can collide."""
+    namespaces: dict[Ref, dict[str, Ref]] = {}
+    for node in plan:
+        owners = {f.path.casefold(): node.ref for f in node.item.files if f.path.endswith(".lean")}
+        for dep in (*node.spec.dependencies, *node.spec.assumptions):
+            for path, owner in namespaces[dep].items():
+                if owners.setdefault(path, owner) != owner:
+                    raise Invalid(f"Lean module path collision on {path}")
+        namespaces[node.ref] = owners
