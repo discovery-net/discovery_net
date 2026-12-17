@@ -47,6 +47,10 @@ class _MappingLookup:
 class _IndexLookup:
     index: KnowledgeGraphIndex
 
+    def signer(self, reference: ArtifactRef) -> bytes:
+        row = self.index.get(reference)
+        return row.envelope.signer_public_key if row else b""
+
     def get(self, reference: ArtifactRef) -> Contribution | None:
         indexed = self.index.get(reference)
         if indexed is None or not isinstance(indexed.artifact, Contribution):

@@ -1352,7 +1352,6 @@ def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamo
         *,
         reference: ArtifactRef,
         session: object,
-        stack: frozenset[ArtifactRef],
     ) -> _VerifiedNode:
         nonlocal compile_calls
         compile_calls += 1
@@ -1770,7 +1769,7 @@ def test_review_10_statement_depending_on_conditional_and_refuted_proof(
     assert after_refute.refuted_assumptions == (base_stmt,)
 
 
-def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -> None:
+def test_review_11_deadline_exhaustion_in_candidates_is_advisory() -> None:
     from unittest.mock import patch
 
     from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
@@ -1810,9 +1809,8 @@ def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -
         *,
         reference: ArtifactRef,
         session: object,
-        stack: frozenset[ArtifactRef],
     ) -> _VerifiedNode:
-        del session, stack
+        del session
         if reference == slow_refute:
             raise _UnverifiableError("overall verification time budget exhausted before compiling")
         contrib = store[reference]
@@ -1833,7 +1831,8 @@ def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -
         patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
     ):
         res = mock_verifier.verify(stmt, store)
-    assert res.status is VerificationStatus.UNVERIFIABLE
+    assert res.status is VerificationStatus.WELL_FORMED
+    assert not res.search_complete and res.advisories[0][0] == slow_refute
 
 
 def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: Path) -> None:
@@ -2013,7 +2012,7 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
     assert priv_lean_res.reason is not None and "disallowed module" in priv_lean_res.reason
 
 
-def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
+def test_review_14_inconclusive_candidate_proof_preserves_advisory() -> None:
     from unittest.mock import patch
 
     from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
@@ -2060,9 +2059,13 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
         *,
         reference: ArtifactRef,
         session: object,
-        stack: frozenset[ArtifactRef],
     ) -> _VerifiedNode:
-        del session, stack
+        from discovery_net.verification.local import Session
+
+        assert isinstance(session, Session)
+        # A real pinned build also certifies its target and assumptions.
+        if reference != stmt and stmt not in session.nodes:
+            session.record(stmt, fake_compile(_self, reference=stmt, session=session))
         if reference == timed_out_proof:
             raise _UnverifiableError("Lean process timed out after 60s while compiling")
         contrib = store[reference]
@@ -2085,10 +2088,12 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
         stmt_res = mock_verifier.verify(stmt, store)
         down_res = mock_verifier.verify(downstream, store)
 
-    assert stmt_res.status is VerificationStatus.UNVERIFIABLE
-    assert stmt_res.reason is not None and "timed out after 60s" in stmt_res.reason
-    assert down_res.status is VerificationStatus.UNVERIFIABLE
-    assert down_res.reason is not None and "timed out after 60s" in down_res.reason
+    assert stmt_res.status is VerificationStatus.WELL_FORMED
+    assert down_res.status is VerificationStatus.CONDITIONAL
+    for result in (stmt_res, down_res):
+        assert not result.search_complete
+        assert result.advisories[0][0] == timed_out_proof
+        assert "timed out after 60s" in result.advisories[0][1]
 
     # Adding a second valid proof must still discharge S and unblock downstream!
     _register(

@@ -51,6 +51,11 @@ class VerificationResult:
     discharged_assumptions: tuple[ArtifactRef, ...] = ()
     refuted_assumptions: tuple[ArtifactRef, ...] = ()
     reason: str | None = None
+    supporting_refs: tuple[ArtifactRef, ...] = ()
+    conflicts: tuple[ArtifactRef, ...] = ()
+    search_complete: bool = True
+    advisories: tuple[tuple[ArtifactRef, str], ...] = ()
+    environment: str | None = None
     failure_kind: FailureKind | None = None
 
 
@@ -64,3 +69,17 @@ class _UnverifiableError(RuntimeError):
     def __init__(self, reason: str, failure_kind: FailureKind = FailureKind.OPERATIONAL_ERROR):
         super().__init__(reason)
         self.failure_kind = failure_kind
+
+
+@dataclass(frozen=True, slots=True)
+class Certificate:
+    """A successful replay with its outstanding premises. No discharge is implied."""
+
+    ref: ArtifactRef
+    role: LeanRole
+    declaration: str | None
+    target: ArtifactRef | None
+    axioms: tuple[str, ...]
+    premises: tuple[ArtifactRef, ...]
+    explicit_axiom: bool
+    environment: str
