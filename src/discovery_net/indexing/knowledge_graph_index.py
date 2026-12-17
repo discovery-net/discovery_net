@@ -14,8 +14,7 @@ from discovery_net.knowledge_graph import (
     ContributionRelation,
     RelationKind,
 )
-from discovery_net.node.local_artifact_ledger import ArtifactLedgerEntry
-from discovery_net.node.store.artifact_ledger_store import ArtifactLedgerSnapshot
+from discovery_net.ledger.reader import ArtifactLedgerEntry, ArtifactLedgerSnapshot
 from discovery_net.wire import SignedEnvelope, decode_payload
 from discovery_net.wire import artifact_ref as envelope_artifact_ref
 
