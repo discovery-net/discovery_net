@@ -43,6 +43,7 @@ class ProcessRunRequest:
     deadline: float | None
     failure_is_unverifiable: bool
     mathlib_configured: bool = False
+    redact_paths: tuple[Path, ...] = ()
 
 
 def check_deadline(deadline: float | None, *, clock: Callable[[], float] = time.monotonic) -> None:
@@ -174,7 +175,7 @@ def _raise_nonzero_exit(request: ProcessRunRequest, outcome: _ProcessOutcome) ->
             f"Lean process timed out (CPU limit {outcome.cpu_limit}s) while {request.label}",
             failure_kind=FailureKind.TIMEOUT,
         )
-    details = (outcome.stderr or outcome.stdout).strip()
+    details = _redact_paths((outcome.stderr or outcome.stdout).strip(), request.redact_paths)
     if not request.mathlib_configured and "unknown module prefix 'Mathlib'" in details:
         raise UnverifiableError(
             "Mathlib is unavailable. Pass --mathlib-root with a trusted pinned build.",
@@ -184,6 +185,14 @@ def _raise_nonzero_exit(request: ProcessRunRequest, outcome: _ProcessOutcome) ->
     if request.failure_is_unverifiable:
         raise UnverifiableError(f"Lean checker error while {request.label}: {snippet}")
     raise VerificationFailure(f"Lean failed while {request.label}: {snippet}")
+
+
+def _redact_paths(text: str, redact_paths: tuple[Path, ...]) -> str:
+    redacted = text
+    for path in redact_paths:
+        resolved = str(path.resolve())
+        redacted = redacted.replace(resolved, "<sandbox>").replace(str(path), "<sandbox>")
+    return redacted
 
 
 def kill_process_group(proc: subprocess.Popen[str]) -> None:

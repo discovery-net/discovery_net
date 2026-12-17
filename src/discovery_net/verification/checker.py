@@ -1,26 +1,31 @@
-"""Typed request/response boundary for executing the trusted Lean kernel checker."""
+"""Typed request/response boundary and independent kernel replay for Lean verification."""
 
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from discovery_net.knowledge_graph import LeanRole
+from discovery_net.knowledge_graph import ArtifactRef, Contribution, LeanRole
+from discovery_net.verification.artifacts import (
+    IntegrityCheckedArtifact,
+    LeanModuleLayout,
+    file_sha256,
+    materialize_oleans,
+)
 from discovery_net.verification.certificates import (
+    EvidenceIdentity,
     FailureKind,
     OleanEntry,
+    PipelineCounters,
+    ResourcePolicy,
     UnverifiableError,
     VerificationFailure,
     VerifiedNode,
 )
-from discovery_net.verification.process_limits import (
-    ProcessRunRequest,
-    clean_subprocess_env,
-    run_lean_process,
-)
+from discovery_net.verification.execution import ExecutionPlan, run_planned_process
 from discovery_net.verification.toolchain import ToolchainInfo
+from discovery_net.verification.workspace import TrustedArtifactSlot
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -28,27 +33,21 @@ class CheckerExecutionContext:
     """Execution parameters for one kernel checker invocation."""
 
     toolchain: ToolchainInfo
-    work_dir: Path
-    timeout_seconds: float
+    slot: TrustedArtifactSlot
+    policy: ResourcePolicy
     deadline: float | None
-    mathlib_configured: bool
+    timeout_override: float | None = None
+    counters: PipelineCounters | None = None
 
 
-def build_context_request(
-    *,
-    sysroot: Path,
-    dep_oleans: tuple[OleanEntry, ...],
-    self_oleans: tuple[OleanEntry, ...],
-    allowed_assumptions: frozenset[str],
-) -> dict[str, object]:
-    """Build the kernel checker payload for a `CONTEXT` artifact."""
-    return {
-        "command": "verify_context",
-        "sysroot": str(sysroot),
-        "dep_oleans": [entry.to_json() for entry in dep_oleans],
-        "self_oleans": [entry.to_json() for entry in self_oleans],
-        "allowed_assumptions": sorted(allowed_assumptions),
-    }
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReplaySpec:
+    """Mathematical target metadata supplied to independent kernel replay."""
+
+    contribution: Contribution
+    transitive_assumptions: tuple[ArtifactRef, ...]
+    assumption_decl_names: frozenset[str]
+    evidence_identity: EvidenceIdentity | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -76,6 +75,23 @@ class ProofCheckInputs:
     self_oleans: tuple[OleanEntry, ...]
     target_node: VerifiedNode | None
     allowed_assumptions: frozenset[str]
+
+
+def build_context_request(
+    *,
+    sysroot: Path,
+    dep_oleans: tuple[OleanEntry, ...],
+    self_oleans: tuple[OleanEntry, ...],
+    allowed_assumptions: frozenset[str],
+) -> dict[str, object]:
+    """Build the kernel checker payload for a `CONTEXT` artifact."""
+    return {
+        "command": "verify_context",
+        "sysroot": str(sysroot),
+        "dep_oleans": [entry.to_json() for entry in dep_oleans],
+        "self_oleans": [entry.to_json() for entry in self_oleans],
+        "allowed_assumptions": sorted(allowed_assumptions),
+    }
 
 
 def build_statement_request(inputs: StatementCheckInputs) -> dict[str, object]:
@@ -124,42 +140,150 @@ def _proof_mode(role: LeanRole, has_target: bool) -> str:
     return "standalone"
 
 
+def replay_artifact(
+    *,
+    checked: IntegrityCheckedArtifact,
+    spec: ReplaySpec,
+    context: CheckerExecutionContext,
+) -> VerifiedNode:
+    """Independently replay integrity-checked `.olean` artifacts through the kernel checker.
+
+    Requires an `IntegrityCheckedArtifact` and never invokes the Lean compiler.
+    """
+    lean_spec = spec.contribution.lean
+    if lean_spec is None:
+        raise VerificationFailure("contribution has no LeanSpec")
+    context.slot.prepare_checker_dirs()
+    if lean_spec.role is LeanRole.STATEMENT:
+        return _replay_statement(checked=checked, spec=spec, context=context)
+    payload, declaration = _build_non_statement_payload(checked, spec, context)
+    response = run_checker(context=context, payload=payload)
+    return VerifiedNode(
+        role=lean_spec.role,
+        declaration=declaration,
+        self_oleans=checked.self_oleans,
+        dep_oleans=checked.dep_oleans,
+        sealed_entrypoint_olean=None,
+        axioms=extract_axioms(response),
+        transitive_assumptions=spec.transitive_assumptions,
+        assumption_decl_names=spec.assumption_decl_names,
+        evidence_identity=spec.evidence_identity,
+    )
+
+
+def _build_non_statement_payload(
+    checked: IntegrityCheckedArtifact,
+    spec: ReplaySpec,
+    context: CheckerExecutionContext,
+) -> tuple[dict[str, object], str | None]:
+    assert spec.contribution.lean is not None
+    lean_spec = spec.contribution.lean
+    if lean_spec.role is LeanRole.CONTEXT:
+        payload = build_context_request(
+            sysroot=context.toolchain.sysroot,
+            dep_oleans=checked.dep_oleans,
+            self_oleans=checked.self_oleans,
+            allowed_assumptions=spec.assumption_decl_names,
+        )
+        return payload, None
+    assert lean_spec.declaration is not None
+    payload = build_proof_request(
+        ProofCheckInputs(
+            sysroot=context.toolchain.sysroot,
+            role=lean_spec.role,
+            declaration=lean_spec.declaration,
+            dep_oleans=checked.dep_oleans,
+            self_oleans=checked.self_oleans,
+            target_node=checked.target_node,
+            allowed_assumptions=spec.assumption_decl_names,
+        )
+    )
+    return payload, lean_spec.declaration
+
+
+def _replay_statement(
+    *,
+    checked: IntegrityCheckedArtifact,
+    spec: ReplaySpec,
+    context: CheckerExecutionContext,
+) -> VerifiedNode:
+    assert spec.contribution.lean is not None
+    lean_spec = spec.contribution.lean
+    assert lean_spec.declaration is not None
+    helper_oleans, entrypoint_olean = checked.self_oleans[:-1], checked.self_oleans[-1]
+    sealed_out = context.slot.sealed_olean_path(
+        LeanModuleLayout.from_source_path(lean_spec.entrypoint)
+    )
+    sealed_out.parent.mkdir(parents=True, exist_ok=True)
+    materialize_oleans(context.slot.verified_deps_dir, (*checked.dep_oleans, *helper_oleans))
+    payload = build_statement_request(
+        StatementCheckInputs(
+            sysroot=context.toolchain.sysroot,
+            dep_oleans=checked.dep_oleans,
+            helper_oleans=helper_oleans,
+            entrypoint_olean=entrypoint_olean,
+            declaration=lean_spec.declaration,
+            sealed_out=sealed_out,
+            verified_deps_dir=context.slot.verified_deps_dir,
+            allowed_assumptions=spec.assumption_decl_names,
+        )
+    )
+    response = run_checker(context=context, payload=payload)
+    sealed = _build_sealed_olean_entry(sealed_out, entrypoint_olean.module)
+    return VerifiedNode(
+        role=lean_spec.role,
+        declaration=lean_spec.declaration,
+        self_oleans=checked.self_oleans,
+        dep_oleans=checked.dep_oleans,
+        sealed_entrypoint_olean=sealed,
+        axioms=extract_axioms(response),
+        transitive_assumptions=spec.transitive_assumptions,
+        assumption_decl_names=spec.assumption_decl_names,
+        evidence_identity=spec.evidence_identity,
+    )
+
+
+def _build_sealed_olean_entry(sealed_out: Path, module: str) -> OleanEntry:
+    if sealed_out.is_symlink() or not sealed_out.is_file():
+        raise UnverifiableError(
+            "kernel checker did not produce expected sealed statement olean",
+            failure_kind=FailureKind.CHECKER_MALFORMED,
+        )
+    return OleanEntry(
+        module=module,
+        path=sealed_out,
+        sha256=file_sha256(sealed_out),
+        size_bytes=sealed_out.stat().st_size,
+    )
+
+
 def run_checker(
     *,
     context: CheckerExecutionContext,
     payload: dict[str, object],
 ) -> dict[str, object]:
     """Invoke the trusted Lean kernel checker and parse its structured JSON response."""
-    request_path = context.work_dir / "checker_request.json"
-    response_path = context.work_dir / "checker_response.json"
+    context.slot.prepare_checker_dirs()
+    request_path = context.slot.checker_request_path
+    response_path = context.slot.checker_response_path
     request_payload = dict(payload)
     request_payload["mathlib"] = context.toolchain.mathlib.is_configured
     request_payload["response_path"] = str(response_path)
     request_path.write_text(json.dumps(request_payload), encoding="utf-8")
 
-    home_dir = context.work_dir / "checker_home"
-    home_dir.mkdir(parents=True, exist_ok=True)
-    search_dirs = (
-        context.toolchain.libdir,
-        context.toolchain.checker_dir,
-        *context.toolchain.library_paths,
+    plan = ExecutionPlan.for_checker(
+        slot=context.slot,
+        toolchain=context.toolchain,
+        policy=context.policy,
+        timeout_override=context.timeout_override,
     )
-    clean_env = clean_subprocess_env(
-        lean_path=os.pathsep.join(map(str, search_dirs)),
-        home_dir=home_dir,
-        shared_lib_dir=context.toolchain.libdir,
-    )
-    run_lean_process(
-        ProcessRunRequest(
-            args=_checker_command(context.toolchain, request_path),
-            cwd=context.toolchain.checker_dir,
-            env=clean_env,
-            label="running kernel checker",
-            timeout_seconds=context.timeout_seconds,
-            deadline=context.deadline,
-            failure_is_unverifiable=True,
-            mathlib_configured=context.mathlib_configured,
-        )
+    if context.counters is not None:
+        context.counters.kernel_replays += 1
+    run_planned_process(
+        _checker_command(context.toolchain, request_path),
+        plan,
+        label="running kernel checker",
+        deadline=context.deadline,
     )
     return _read_checker_response(response_path)
 

@@ -22,46 +22,42 @@ from discovery_net.knowledge_graph import (
     LeanSpec,
 )
 from discovery_net.ledger.reader import ArtifactLedgerSnapshot
+from discovery_net.verification.artifacts import (
+    CompiledArtifactBundle,
+    collect_upstream_oleans,
+    validate_artifact_integrity,
+)
 from discovery_net.verification.certificates import (
+    DEFAULT_COMPILER_FLAGS,
     ContributionLookup,
+    EvidenceIdentity,
     FailureKind,
-    OleanEntry,
+    PipelineCounters,
     ResourcePolicy,
     UnverifiableError,
     VerificationFailure,
     VerificationResult,
     VerificationStatus,
     VerifiedNode,
+    contribution_evidence_digest,
 )
 from discovery_net.verification.checker import (
     CheckerExecutionContext,
-    ProofCheckInputs,
-    StatementCheckInputs,
-    build_context_request,
-    build_proof_request,
-    build_statement_request,
-    extract_axioms,
-    run_checker,
+    ReplaySpec,
+    replay_artifact,
 )
 from discovery_net.verification.closure import check_closure_invariants
-from discovery_net.verification.compiler import (
-    CompileContext,
-    collect_upstream_oleans,
-    compile_artifact_files,
-    file_sha256,
-    materialize_oleans,
-    set_tree_readonly,
-    set_tree_writable,
-    verify_olean_digests,
-)
+from discovery_net.verification.compiler import CompileContext, compile_artifact_files
 from discovery_net.verification.process_limits import BUDGET_EXHAUSTED_MARKER, check_deadline
 from discovery_net.verification.sandbox import SandboxPaths, wrap_with_os_sandbox
 from discovery_net.verification.toolchain import (
     ToolchainBuildRequest,
     ToolchainInfo,
     build_toolchain_info,
+    normalize_toolchain_version,
     require_matching_toolchain,
 )
+from discovery_net.verification.workspace import SessionStorageLayout, TrustedArtifactSlot
 
 # Backwards-compatible aliases used by existing unit tests.
 _UnverifiableError = UnverifiableError
@@ -121,8 +117,7 @@ def _as_lookup(source: ContributionSource) -> ContributionLookup:
 @dataclass(slots=True)
 class _VerificationSession:
     lookup: ContributionLookup
-    session_dir: Path
-    trusted_store_dir: Path
+    storage: SessionStorageLayout
     deadline: float
     proofs_by_target: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
     refutations_by_target: Mapping[ArtifactRef, tuple[ArtifactRef, ...]]
@@ -130,6 +125,10 @@ class _VerificationSession:
     result_cache: dict[ArtifactRef, VerificationResult]
     statement_discharged_cache: dict[ArtifactRef, bool]
     statement_refuted_cache: dict[ArtifactRef, bool]
+    counters: PipelineCounters | None = None
+
+    def slot_for(self, reference: ArtifactRef) -> TrustedArtifactSlot:
+        return self.storage.slot_for(len(self.verified_cache), reference)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,27 +168,101 @@ class _CandidateSearchSpec:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _NodeBuildInputs:
-    reference: ArtifactRef
+class SourceReproductionRequest:
+    """Inputs for compiling pinned Lean sources, validating integrity, and replaying in kernel."""
+
     contribution: Contribution
-    dep_nodes: list[VerifiedNode]
-    assumption_nodes: list[VerifiedNode]
+    dep_nodes: tuple[VerifiedNode, ...]
+    assumption_nodes: tuple[VerifiedNode, ...]
     target_node: VerifiedNode | None
+    slot: TrustedArtifactSlot
     toolchain: ToolchainInfo
+    policy: ResourcePolicy
+    deadline: float | None
+    evidence_identity: EvidenceIdentity
+    counters: PipelineCounters | None = None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _ReplayInputs:
-    contribution: Contribution
-    dep_oleans: tuple[OleanEntry, ...]
-    self_oleans: tuple[OleanEntry, ...]
-    target_node: VerifiedNode | None
-    trusted_artifact_dir: Path
-    checker_work_dir: Path
-    toolchain: ToolchainInfo
-    deadline: float
-    transitive_assumptions: tuple[ArtifactRef, ...]
-    assumption_decl_names: frozenset[str]
+def resolve_evidence_identity(
+    contribution: Contribution,
+    *,
+    dep_nodes: tuple[VerifiedNode, ...],
+    assumption_nodes: tuple[VerifiedNode, ...],
+    target_node: VerifiedNode | None,
+    toolchain: ToolchainInfo,
+) -> EvidenceIdentity:
+    """Resolve the semantic `EvidenceIdentity` for one Lean artifact before workspace allocation."""
+    spec = contribution.lean
+    if spec is None:
+        raise VerificationFailure("contribution has no LeanSpec")
+    dep_digests = [
+        f"dep:{ref}:{_node_identity_token(node)}"
+        for ref, node in zip(spec.dependencies, dep_nodes, strict=True)
+    ]
+    assumption_digests = [
+        f"assumption:{ref}:{_node_identity_token(node)}"
+        for ref, node in zip(spec.assumptions, assumption_nodes, strict=True)
+    ]
+    target_digests = (
+        [f"target:{spec.target}:{_node_identity_token(target_node)}"]
+        if spec.target is not None and target_node is not None
+        else []
+    )
+    return EvidenceIdentity(
+        artifact_digest=contribution_evidence_digest(contribution),
+        toolchain_digest=normalize_toolchain_version(spec.toolchain),
+        mathlib_digest=toolchain.mathlib.effective_digest,
+        checker_digest=toolchain.checker_digest,
+        compiler_flags=DEFAULT_COMPILER_FLAGS,
+        dependency_digests=(*dep_digests, *assumption_digests, *target_digests),
+    )
+
+
+def _node_identity_token(node: VerifiedNode) -> str:
+    if node.evidence_identity is not None:
+        return node.evidence_identity.digest()
+    return ",".join(f"{entry.module}:{entry.sha256}" for entry in node.self_oleans)
+
+
+def compile_and_verify_artifact(request: SourceReproductionRequest) -> VerifiedNode:
+    """Compile pinned source in isolation, validate integrity, and replay in kernel."""
+    assert request.contribution.lean is not None
+    dep_list, assumption_list = list(request.dep_nodes), list(request.assumption_nodes)
+    dep_oleans = collect_upstream_oleans(dep_list, assumption_list)
+    assumptions, decl_names = _collect_assumption_metadata(
+        request.contribution.lean.assumptions, dep_list, assumption_list
+    )
+    request.slot.prepare()
+    compile_ctx = CompileContext(
+        toolchain=request.toolchain,
+        policy=request.policy,
+        deadline=request.deadline,
+        counters=request.counters,
+    )
+    self_oleans = compile_artifact_files(
+        contribution=request.contribution,
+        dep_oleans=dep_oleans,
+        trusted_out_dir=request.slot.compiled_dir,
+        context=compile_ctx,
+    )
+    bundle = CompiledArtifactBundle(
+        dep_oleans=dep_oleans, self_oleans=self_oleans, target_node=request.target_node
+    )
+    checked = validate_artifact_integrity(bundle, counters=request.counters)
+    replay_spec = ReplaySpec(
+        contribution=request.contribution,
+        transitive_assumptions=assumptions,
+        assumption_decl_names=decl_names,
+        evidence_identity=request.evidence_identity,
+    )
+    checker_ctx = CheckerExecutionContext(
+        toolchain=request.toolchain,
+        slot=request.slot,
+        policy=request.policy,
+        deadline=request.deadline,
+        counters=request.counters,
+    )
+    return replay_artifact(checked=checked, spec=replay_spec, context=checker_ctx)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -268,17 +341,24 @@ class LeanVerifier:
         contributions: ContributionSource,
     ) -> VerificationResult:
         """Verify one Lean contribution and resolve any assumption discharges."""
+        return self._verify_in_session(reference, contributions, counters=None)
+
+    def _verify_in_session(
+        self,
+        reference: ArtifactRef,
+        contributions: ContributionSource,
+        *,
+        counters: PipelineCounters | None,
+    ) -> VerificationResult:
         lookup = _as_lookup(contributions)
         proofs_by_target, refutations_by_target = _index_candidates(lookup)
         deadline = time.monotonic() + self._policy.total_timeout_seconds
         with tempfile.TemporaryDirectory(prefix="discovery_net_verify_") as session_root:
-            session_dir = Path(session_root)
-            trusted_store_dir = session_dir / "trusted_oleans"
-            trusted_store_dir.mkdir(parents=True, exist_ok=True)
+            storage = SessionStorageLayout(root=Path(session_root))
+            storage.prepare()
             session = _VerificationSession(
                 lookup=lookup,
-                session_dir=session_dir,
-                trusted_store_dir=trusted_store_dir,
+                storage=storage,
                 deadline=deadline,
                 proofs_by_target=proofs_by_target,
                 refutations_by_target=refutations_by_target,
@@ -286,6 +366,7 @@ class LeanVerifier:
                 result_cache={},
                 statement_discharged_cache={},
                 statement_refuted_cache={},
+                counters=counters,
             )
             result, _ = self._verify_with_discharge(
                 reference=reference,
@@ -697,9 +778,6 @@ class LeanVerifier:
         session: _VerificationSession,
         stack: frozenset[ArtifactRef],
     ) -> VerifiedNode:
-        cached = session.verified_cache.get(reference)
-        if cached is not None:
-            return cached
         if reference in stack:
             raise VerificationFailure(f"cyclic Lean reference involving '{reference}'")
         contribution = _require_lean_contribution(reference, session.lookup)
@@ -707,29 +785,55 @@ class LeanVerifier:
         spec = contribution.lean
         toolchain = self._ensure_toolchain(deadline=session.deadline)
         require_matching_toolchain(spec.toolchain, toolchain.version)
+        reused = _try_reuse_cached_node(reference, contribution, session, toolchain)
+        if reused is not None:
+            return reused
         check_closure_invariants(
             reference,
             session.lookup,
             expected_toolchain=spec.toolchain,
             mathlib=toolchain.mathlib,
+            counters=session.counters,
         )
-        next_stack = stack | {reference}
-        dep_nodes = self._verify_dependencies(spec.dependencies, session, next_stack)
-        assumption_nodes = self._verify_assumptions(spec.assumptions, session, next_stack)
-        target_node = self._verify_target(reference, contribution, session, next_stack)
-        node = self._compile_and_replay_single(
-            _NodeBuildInputs(
-                reference=reference,
-                contribution=contribution,
-                dep_nodes=dep_nodes,
-                assumption_nodes=assumption_nodes,
-                target_node=target_node,
-                toolchain=toolchain,
-            ),
-            session,
+        dep_nodes, assumption_nodes, target_node = self._verify_upstream_nodes(
+            reference, contribution, session, stack | {reference}
         )
+        identity = resolve_evidence_identity(
+            contribution,
+            dep_nodes=dep_nodes,
+            assumption_nodes=assumption_nodes,
+            target_node=target_node,
+            toolchain=toolchain,
+        )
+        req = SourceReproductionRequest(
+            contribution=contribution,
+            dep_nodes=dep_nodes,
+            assumption_nodes=assumption_nodes,
+            target_node=target_node,
+            slot=session.slot_for(reference),
+            toolchain=toolchain,
+            policy=self._policy,
+            deadline=session.deadline,
+            evidence_identity=identity,
+            counters=session.counters,
+        )
+        node = compile_and_verify_artifact(req)
         session.verified_cache[reference] = node
         return node
+
+    def _verify_upstream_nodes(
+        self,
+        reference: ArtifactRef,
+        contribution: Contribution,
+        session: _VerificationSession,
+        next_stack: frozenset[ArtifactRef],
+    ) -> tuple[tuple[VerifiedNode, ...], tuple[VerifiedNode, ...], VerifiedNode | None]:
+        assert contribution.lean is not None
+        spec = contribution.lean
+        dep_nodes = tuple(self._verify_dependencies(spec.dependencies, session, next_stack))
+        assumption_nodes = tuple(self._verify_assumptions(spec.assumptions, session, next_stack))
+        target_node = self._verify_target(reference, contribution, session, next_stack)
+        return dep_nodes, assumption_nodes, target_node
 
     def _verify_dependencies(
         self,
@@ -801,124 +905,6 @@ class LeanVerifier:
             stack=next_stack,
         )
 
-    def _compile_and_replay_single(
-        self,
-        inputs: _NodeBuildInputs,
-        session: _VerificationSession,
-    ) -> VerifiedNode:
-        assert inputs.contribution.lean is not None
-        dep_oleans = collect_upstream_oleans(inputs.dep_nodes, inputs.assumption_nodes)
-        transitive_assumptions, assumption_decl_names = _collect_assumption_metadata(
-            inputs.contribution.lean.assumptions, inputs.dep_nodes, inputs.assumption_nodes
-        )
-        slot_name = f"artifact_{len(session.verified_cache)}_{_safe_dir_label(inputs.reference)}"
-        trusted_artifact_dir = session.trusted_store_dir / slot_name
-        trusted_artifact_dir.mkdir(parents=True, exist_ok=True)
-        self_oleans = compile_artifact_files(
-            contribution=inputs.contribution,
-            dep_oleans=dep_oleans,
-            trusted_out_dir=trusted_artifact_dir / "compiled",
-            context=CompileContext(
-                toolchain=inputs.toolchain,
-                timeout_seconds=self._policy.timeout_seconds,
-                deadline=session.deadline,
-                wrap_sandbox=self._wrap_sandbox,
-                mathlib_configured=self._mathlib_root is not None,
-            ),
-        )
-        _verify_all_digests(dep_oleans, self_oleans, inputs.target_node)
-        replay = _ReplayInputs(
-            contribution=inputs.contribution,
-            dep_oleans=dep_oleans,
-            self_oleans=self_oleans,
-            target_node=inputs.target_node,
-            trusted_artifact_dir=trusted_artifact_dir,
-            checker_work_dir=session.session_dir / f"check_{slot_name}",
-            toolchain=inputs.toolchain,
-            deadline=session.deadline,
-            transitive_assumptions=transitive_assumptions,
-            assumption_decl_names=assumption_decl_names,
-        )
-        return self._replay_in_checker(replay)
-
-    def _replay_in_checker(self, replay: _ReplayInputs) -> VerifiedNode:
-        assert replay.contribution.lean is not None
-        spec = replay.contribution.lean
-        replay.checker_work_dir.mkdir(parents=True, exist_ok=True)
-        context = CheckerExecutionContext(
-            toolchain=replay.toolchain,
-            work_dir=replay.checker_work_dir,
-            timeout_seconds=self._policy.timeout_seconds,
-            deadline=replay.deadline,
-            mathlib_configured=self._mathlib_root is not None,
-        )
-        if spec.role is LeanRole.STATEMENT:
-            return self._replay_statement(replay, context)
-        if spec.role is LeanRole.CONTEXT:
-            payload = build_context_request(
-                sysroot=replay.toolchain.sysroot,
-                dep_oleans=replay.dep_oleans,
-                self_oleans=replay.self_oleans,
-                allowed_assumptions=replay.assumption_decl_names,
-            )
-            decl: str | None = None
-        else:
-            assert spec.declaration is not None
-            payload = build_proof_request(
-                ProofCheckInputs(
-                    sysroot=replay.toolchain.sysroot,
-                    role=spec.role,
-                    declaration=spec.declaration,
-                    dep_oleans=replay.dep_oleans,
-                    self_oleans=replay.self_oleans,
-                    target_node=replay.target_node,
-                    allowed_assumptions=replay.assumption_decl_names,
-                )
-            )
-            decl = spec.declaration
-        response = run_checker(context=context, payload=payload)
-        return _verified_node_from_replay(replay, decl, None, extract_axioms(response))
-
-    def _replay_statement(
-        self,
-        replay: _ReplayInputs,
-        context: CheckerExecutionContext,
-    ) -> VerifiedNode:
-        assert replay.contribution.lean is not None
-        spec = replay.contribution.lean
-        assert spec.declaration is not None
-        helper_oleans = replay.self_oleans[:-1]
-        entrypoint_olean = replay.self_oleans[-1]
-        sealed_out = (
-            replay.trusted_artifact_dir / "sealed" / Path(spec.entrypoint).with_suffix(".olean")
-        )
-        sealed_out.parent.mkdir(parents=True, exist_ok=True)
-        verified_deps_dir = context.work_dir / "verified_deps_for_seal"
-        materialize_oleans(verified_deps_dir, (*replay.dep_oleans, *helper_oleans))
-        response = run_checker(
-            context=context,
-            payload=build_statement_request(
-                StatementCheckInputs(
-                    sysroot=context.toolchain.sysroot,
-                    dep_oleans=replay.dep_oleans,
-                    helper_oleans=helper_oleans,
-                    entrypoint_olean=entrypoint_olean,
-                    declaration=spec.declaration,
-                    sealed_out=sealed_out,
-                    verified_deps_dir=verified_deps_dir,
-                    allowed_assumptions=replay.assumption_decl_names,
-                )
-            ),
-        )
-        sealed = OleanEntry(
-            module=entrypoint_olean.module,
-            path=sealed_out,
-            sha256=file_sha256(sealed_out),
-        )
-        return _verified_node_from_replay(
-            replay, spec.declaration, sealed, extract_axioms(response)
-        )
-
     def _ensure_toolchain(self, *, deadline: float | None = None) -> ToolchainInfo:
         if self._toolchain_info is not None:
             return self._toolchain_info
@@ -927,27 +913,13 @@ class LeanVerifier:
                 owner=self,
                 lean_binary=self._lean_binary,
                 mathlib_root=self._mathlib_root,
-                timeout_seconds=self._policy.timeout_seconds,
-                allow_unsandboxed=self._policy.allow_unsandboxed,
+                policy=self._policy,
                 deadline=deadline,
-                wrap_sandbox=self._wrap_sandbox,
-                set_readonly=lambda path: set_tree_readonly(path, preserve_executable=True),
-                cleanup_tempdir=_cleanup_tempdir_obj,
             )
         )
         self._toolchain_info = info
         self._checker_finalizer = finalizer
         return info
-
-    def _wrap_sandbox(self, args: tuple[str, ...], paths: SandboxPaths) -> tuple[str, ...]:
-        return _wrap_with_os_sandbox(
-            args,
-            writable_dir=paths.writable_dir,
-            ro_deps_dir=paths.ro_deps_dir,
-            sysroot=paths.sysroot,
-            library_paths=paths.library_paths,
-            allow_unsandboxed=self._policy.allow_unsandboxed,
-        )
 
 
 def _wrap_with_os_sandbox(
@@ -972,11 +944,6 @@ def _wrap_with_os_sandbox(
         platform=sys.platform,
         which=shutil.which,
     )
-
-
-def _cleanup_tempdir_obj(tempdir: tempfile.TemporaryDirectory[str]) -> None:
-    set_tree_writable(Path(tempdir.name))
-    tempdir.cleanup()
 
 
 def _index_candidates(
@@ -1022,23 +989,41 @@ def _missing_or_non_lean_result(
     )
 
 
-def _verified_node_from_replay(
-    replay: _ReplayInputs,
-    declaration: str | None,
-    sealed_entrypoint_olean: OleanEntry | None,
-    axioms: tuple[str, ...],
-) -> VerifiedNode:
-    assert replay.contribution.lean is not None
-    return VerifiedNode(
-        role=replay.contribution.lean.role,
-        declaration=declaration,
-        self_oleans=replay.self_oleans,
-        dep_oleans=replay.dep_oleans,
-        sealed_entrypoint_olean=sealed_entrypoint_olean,
-        axioms=axioms,
-        transitive_assumptions=replay.transitive_assumptions,
-        assumption_decl_names=replay.assumption_decl_names,
+def _try_reuse_cached_node(
+    reference: ArtifactRef,
+    contribution: Contribution,
+    session: _VerificationSession,
+    toolchain: ToolchainInfo,
+) -> VerifiedNode | None:
+    cached = session.verified_cache.get(reference)
+    if cached is None or cached.evidence_identity is None or contribution.lean is None:
+        return None
+    spec = contribution.lean
+    dep_nodes = tuple(
+        session.verified_cache[ref] for ref in spec.dependencies if ref in session.verified_cache
     )
+    if len(dep_nodes) != len(spec.dependencies):
+        return None
+    assumption_nodes = tuple(
+        session.verified_cache[ref] for ref in spec.assumptions if ref in session.verified_cache
+    )
+    if len(assumption_nodes) != len(spec.assumptions):
+        return None
+    target_node = session.verified_cache.get(spec.target) if spec.target is not None else None
+    if spec.target is not None and target_node is None:
+        return None
+    expected = resolve_evidence_identity(
+        contribution,
+        dep_nodes=dep_nodes,
+        assumption_nodes=assumption_nodes,
+        target_node=target_node,
+        toolchain=toolchain,
+    )
+    if cached.evidence_identity != expected:
+        return None
+    if session.counters is not None:
+        session.counters.session_cache_hits += 1
+    return cached
 
 
 def _result(
@@ -1195,19 +1180,3 @@ def _collect_assumption_metadata(
         if assumption_node.declaration is not None:
             decl_names.add(assumption_node.declaration)
     return tuple(sorted(transitive)), frozenset(decl_names)
-
-
-def _verify_all_digests(
-    dep_oleans: tuple[OleanEntry, ...],
-    self_oleans: tuple[OleanEntry, ...],
-    target_node: VerifiedNode | None,
-) -> None:
-    entries: list[OleanEntry] = [*dep_oleans, *self_oleans]
-    if target_node is not None:
-        entries.extend(target_node.dep_oleans)
-        entries.extend(target_node.self_oleans)
-    verify_olean_digests(entries)
-
-
-def _safe_dir_label(reference: ArtifactRef) -> str:
-    return "".join(ch for ch in reference[-12:] if ch.isalnum()) or "ref"

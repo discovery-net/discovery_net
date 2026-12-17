@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 import tempfile
 import weakref
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -17,21 +17,33 @@ from discovery_net.verification._checker_source import (
     load_checker_lean_source,
 )
 from discovery_net.verification._mathlib import EMPTY_MATHLIB, MathlibInstallation, load_mathlib
+from discovery_net.verification.artifacts import set_tree_readonly, set_tree_writable
 from discovery_net.verification.certificates import (
     FailureKind,
+    ResourcePolicy,
     UnverifiableError,
     VerificationFailure,
 )
+from discovery_net.verification.execution import ExecutionPlan, run_planned_process
 from discovery_net.verification.process_limits import (
     ProcessRunRequest,
     clean_subprocess_env,
     run_lean_process,
 )
-from discovery_net.verification.sandbox import SandboxPaths
+from discovery_net.verification.workspace import compilation_workspace
 
 _LEAN_VERSION_RE: Final = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)")
 
-type SandboxWrapper = Callable[[tuple[str, ...], SandboxPaths], tuple[str, ...]]
+
+def compute_checker_digest() -> str:
+    """Compute a deterministic SHA-256 digest of the trusted Lean kernel checker sources."""
+    hasher = hashlib.sha256()
+    hasher.update(str(CHECKER_MODULE_PATH).encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(load_checker_lean_source().encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(CHECKER_RUNNER_SOURCE.encode("utf-8"))
+    return hasher.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +58,7 @@ class ToolchainInfo:
     checker_runner: Path
     checker_executable: Path | None
     mathlib: MathlibInstallation
+    checker_digest: str
 
     @property
     def library_paths(self) -> tuple[Path, ...]:
@@ -60,12 +73,8 @@ class ToolchainBuildRequest:
     owner: object
     lean_binary: str
     mathlib_root: Path | None
-    timeout_seconds: float
-    allow_unsandboxed: bool
+    policy: ResourcePolicy
     deadline: float | None
-    wrap_sandbox: SandboxWrapper
-    set_readonly: Callable[[Path], None]
-    cleanup_tempdir: Callable[[tempfile.TemporaryDirectory[str]], None]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -130,36 +139,28 @@ def probe_os_sandbox(
     lean_exe: str,
     sysroot: Path,
     libdir: Path,
+    policy: ResourcePolicy,
     deadline: float | None,
-    wrap_sandbox: SandboxWrapper,
 ) -> None:
     """Verify the host OS sandbox can execute Lean before running untrusted code."""
-    with tempfile.TemporaryDirectory(prefix="discovery_net_sandbox_probe_") as probe_root:
-        root_path = Path(probe_root).resolve()
-        ro_deps_dir = root_path / "ro_deps"
-        work_dir = root_path / "work"
-        home_dir = work_dir / "home"
-        tmp_dir = work_dir / "tmp"
-        for directory in (ro_deps_dir, home_dir, tmp_dir):
-            directory.mkdir(parents=True, exist_ok=True)
-        paths = SandboxPaths(writable_dir=work_dir, ro_deps_dir=ro_deps_dir, sysroot=sysroot)
-        sandboxed_args = wrap_sandbox((lean_exe, "--version"), paths)
-        clean_env = clean_subprocess_env(
-            lean_path=str(libdir),
-            home_dir=home_dir,
-            tmp_dir=tmp_dir,
+    with compilation_workspace((), ()) as workspace:
+        plan = ExecutionPlan.for_sandbox_probe(
+            workspace=workspace,
+            sysroot=sysroot,
+            libdir=libdir,
+            policy=policy,
         )
-        run_lean_process(
-            ProcessRunRequest(
-                args=sandboxed_args,
-                cwd=work_dir,
-                env=clean_env,
-                label="probing OS sandbox",
-                timeout_seconds=15.0,
-                deadline=deadline,
-                failure_is_unverifiable=True,
-            )
+        run_planned_process(
+            (lean_exe, "--version"),
+            plan,
+            label="probing OS sandbox",
+            deadline=deadline,
         )
+
+
+def _cleanup_checker_tempdir(tempdir: tempfile.TemporaryDirectory[str]) -> None:
+    set_tree_writable(Path(tempdir.name))
+    tempdir.cleanup()
 
 
 def build_toolchain_info(
@@ -168,13 +169,13 @@ def build_toolchain_info(
     """Discover Lean/Mathlib, probe the sandbox, and compile the trusted checker."""
     version, sysroot, libdir, lean_exe = _discover_local_lean(request.lean_binary)
     mathlib = _load_optional_mathlib(request.mathlib_root, version)
-    if not request.allow_unsandboxed:
+    if not request.policy.allow_unsandboxed:
         probe_os_sandbox(
             lean_exe=lean_exe,
             sysroot=sysroot,
             libdir=libdir,
+            policy=request.policy,
             deadline=request.deadline,
-            wrap_sandbox=request.wrap_sandbox,
         )
     tempdir = tempfile.TemporaryDirectory(prefix="discovery_net_checker_")
     checker_dir = Path(tempdir.name).resolve()
@@ -183,22 +184,35 @@ def build_toolchain_info(
         lean_exe=lean_exe,
         sysroot=sysroot,
         libdir=libdir,
-        build_timeout=max(request.timeout_seconds, 60.0),
+        build_timeout=max(request.policy.timeout_seconds, 60.0),
         deadline=request.deadline,
     )
-    try:
-        checker_runner, checker_exe = _compile_checker_tree(spec)
-    except Exception:
-        request.cleanup_tempdir(tempdir)
-        raise
-    request.set_readonly(checker_dir)
-    finalizer = weakref.finalize(request.owner, request.cleanup_tempdir, tempdir)
-    return (
-        ToolchainInfo(
-            version, sysroot, libdir, lean_exe, checker_dir, checker_runner, checker_exe, mathlib
-        ),
-        finalizer,
+    checker_runner, checker_exe = _build_checker_in_tempdir(spec, tempdir)
+    set_tree_readonly(checker_dir, preserve_executable=True)
+    finalizer = weakref.finalize(request.owner, _cleanup_checker_tempdir, tempdir)
+    info = ToolchainInfo(
+        version,
+        sysroot,
+        libdir,
+        lean_exe,
+        checker_dir,
+        checker_runner,
+        checker_exe,
+        mathlib,
+        compute_checker_digest(),
     )
+    return info, finalizer
+
+
+def _build_checker_in_tempdir(
+    spec: _CheckerBuildSpec,
+    tempdir: tempfile.TemporaryDirectory[str],
+) -> tuple[Path, Path | None]:
+    try:
+        return _compile_checker_tree(spec)
+    except Exception:
+        _cleanup_checker_tempdir(tempdir)
+        raise
 
 
 def _discover_local_lean(lean_binary: str) -> tuple[str, Path, Path, str]:

@@ -34,6 +34,7 @@ class SandboxPaths:
     ro_deps_dir: Path
     sysroot: Path
     library_paths: tuple[Path, ...] = ()
+    extra_ro_paths: tuple[Path, ...] = ()
 
 
 def wrap_with_os_sandbox(
@@ -98,6 +99,9 @@ def _linux_bwrap_args(args: tuple[str, ...], paths: SandboxPaths) -> tuple[str, 
         _append_system_mount(bwrap_args, system_path)
     for library in paths.library_paths:
         bwrap_args.extend(("--ro-bind", str(library), str(library)))
+    for ro_path in paths.extra_ro_paths:
+        resolved = str(ro_path.resolve())
+        bwrap_args.extend(("--ro-bind", resolved, resolved))
     sysroot_real = str(paths.sysroot.resolve())
     ro_deps_real = str(paths.ro_deps_dir.resolve())
     writable_real = str(paths.writable_dir.resolve())
@@ -139,6 +143,7 @@ def macos_seatbelt_profile(paths: SandboxPaths) -> str:
         paths.sysroot.resolve(),
         *paths.library_paths,
         paths.ro_deps_dir.resolve(),
+        *(path.resolve() for path in paths.extra_ro_paths),
         writable_real,
     )
     read_rules = " ".join(f"(subpath {_seatbelt_quote(path)})" for path in readable)
