@@ -8,10 +8,11 @@ from pathlib import Path
 _ROOT = Path("src/discovery_net")
 _APPLICATIONS = ("entrypoints", "inspector", "research", "graphql")
 _FORBIDDEN = {
-    "knowledge_graph": (*_APPLICATIONS, "node", "verification", "wire"),
-    "wire": (*_APPLICATIONS, "node", "verification"),
-    "ledger": (*_APPLICATIONS, "node", "verification"),
-    "node": (*_APPLICATIONS, "verification"),
+    "knowledge_graph": (*_APPLICATIONS, "node", "verification", "verification_v2", "wire"),
+    "wire": (*_APPLICATIONS, "node", "verification", "verification_v2"),
+    "ledger": (*_APPLICATIONS, "node", "verification", "verification_v2"),
+    "node": (*_APPLICATIONS, "verification", "verification_v2"),
+    "verification_v2": (*_APPLICATIONS, "node", "indexing", "wire", "ledger", "verification"),
     "verification": (*_APPLICATIONS, "node.runtime", "node.process"),
 }
 

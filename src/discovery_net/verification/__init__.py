@@ -1,6 +1,6 @@
-# Verification engines for formally checkable Discovery Net artifacts.
+"""Historical SDK import path. All public verification now uses verification_v2."""
 
-from discovery_net.verification.lean4 import (
+from discovery_net.verification_v2 import (
     ContributionLookup,
     ContributionSource,
     FailureKind,

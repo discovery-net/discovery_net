@@ -1,4 +1,4 @@
-# Provides the command-line interface to a local Discovery Net node.
+"""Command-line interface to a local Discovery Net node."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from discovery_net.submission import (
     OutgoingRelation,
     SubmissionError,
 )
-from discovery_net.verification import LeanVerifier, VerificationResult, VerificationStatus
+from discovery_net.verification_v2 import LeanVerifier, VerificationResult, VerificationStatus
 from discovery_net.wire import PayloadType, parse_artifact_ref
 
 _DEFAULT_COMETBFT_RPC_URL = "http://127.0.0.1:26657"

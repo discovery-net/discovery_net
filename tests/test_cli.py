@@ -1,3 +1,5 @@
+"""Tests for the public command-line interface."""
+
 import json
 import os
 import shutil
@@ -40,7 +42,7 @@ from discovery_net.submission import (
     OutgoingRelation,
     SubmissionReceipt,
 )
-from discovery_net.verification import LeanVerifier
+from discovery_net.verification_v2 import LeanVerifier
 from discovery_net.wire import artifact_ref, encode_transaction, sign_artifact, sign_transaction
 
 PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))

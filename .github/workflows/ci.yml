@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
 
           INTEGRATION_RE='^(localnet/cometbft/|src/discovery_net/(node|wire|submission)/|tests/integration/|tests/runtime_test_support\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
-          LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|tests/test_lean4_.*\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
+          LEAN_RE='^(src/discovery_net/(verification|verification_v2|knowledge_graph)/|tests/test_lean4_.*\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
           GCP_RE='^(deploy/|localnet/|pyproject\.toml|\.github/workflows/ci\.yml)'
           DOCKER_RE='^(localnet/|deploy/|src/discovery_net/node/|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
 

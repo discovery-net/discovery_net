@@ -1,4 +1,4 @@
-# Projects committed artifacts into an in-memory knowledge graph.
+"""Project committed artifacts into an in-memory knowledge graph."""
 
 from __future__ import annotations
 
@@ -134,6 +134,10 @@ class KnowledgeGraphIndex:
     def get(self, artifact_ref: ArtifactRef) -> IndexedArtifact | None:
         """Return an indexed artifact by reference, if present."""
         return self._state.nodes.get(artifact_ref)
+
+    def all_contributions(self) -> tuple[tuple[ArtifactRef, Contribution], ...]:
+        """Read references and signed contents from the same index revision."""
+        return tuple((item.artifact_ref, item.contribution_detail) for item in self.contributions())
 
     def contributions(
         self,

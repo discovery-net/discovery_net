@@ -1,9 +1,11 @@
-# Defines the contract for persisting committed artifact-ledger state.
+"""Define the contract for persisting committed artifact-ledger state."""
 
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
+from discovery_net.knowledge_graph import ArtifactRef, Contribution
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerEntry
+from discovery_net.wire import artifact_ref, decode_payload
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -24,6 +26,21 @@ class ArtifactLedgerSnapshot:
             raise TypeError("entries must contain ArtifactLedgerEntry values")
         if any(entry.height > self.height for entry in self.entries):
             raise ValueError("entry height must not exceed snapshot height")
+
+    def all_contributions(self) -> tuple[tuple[ArtifactRef, Contribution], ...]:
+        """Decode once in ledger order, preserving the duplicate-reference check."""
+        seen: set[ArtifactRef] = set()
+        items = []
+        for entry in self.entries:
+            for envelope in entry.transaction.envelopes:
+                ref = artifact_ref(envelope)
+                if ref in seen:
+                    raise ValueError("snapshot must not contain duplicate artifacts")
+                seen.add(ref)
+                item = decode_payload(envelope.payload_type, envelope.payload)
+                if isinstance(item, Contribution):
+                    items.append((ref, item))
+        return tuple(items)
 
 
 class ArtifactLedgerStore(Protocol):

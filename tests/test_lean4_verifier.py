@@ -1,4 +1,4 @@
-# End-to-end and adversarial anti-spoofing tests for Lean 4 verification.
+"""End-to-end and adversarial anti-spoofing tests for Lean 4 verification."""
 
 from __future__ import annotations
 
@@ -19,7 +19,12 @@ from discovery_net.knowledge_graph import (
     LeanSpec,
     SourceFile,
 )
-from discovery_net.verification import LeanVerifier, VerificationStatus
+from discovery_net.verification_v2 import LeanVerifier, VerificationStatus
+from discovery_net.verification_v2.coordinator import Coordinator
+from discovery_net.verification_v2.model import Certificate, Counts, FailureKind, Incomplete
+from discovery_net.verification_v2.plan import Environment, Job, Planner, Snapshot
+from discovery_net.verification_v2.process import Limits
+from discovery_net.verification_v2.sandbox import Grants
 from discovery_net.wire import artifact_ref, sign_artifact
 
 pytestmark = pytest.mark.skipif(
@@ -114,7 +119,7 @@ def test_mathlib_requires_a_configured_build(
 
 
 def test_mathlib_trust_boundary(toolchain: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    from discovery_net.verification._mathlib import MATHLIB_REVISIONS, load_mathlib
+    from discovery_net.verification_v2.mathlib import MATHLIB_REVISIONS, load_mathlib
 
     root = os.environ.get("DISCOVERY_NET_TEST_MATHLIB")
     if not root:
@@ -1283,12 +1288,24 @@ def test_review_5_bad_candidate_is_isolated_and_20_layer_open_dag_runs_in_linear
     assert res_down.discharged_assumptions == (stmt_a,)
 
 
+def _with_evidence(
+    store: dict[ArtifactRef, Contribution], slow: ArtifactRef | None = None
+) -> Coordinator:
+    """Run the production planner and evaluator with deterministic local evidence."""
+
+    def acquire(job: Job) -> Certificate:
+        if job.ref == slow:
+            raise Incomplete(
+                "Lean process timed out after 60s while compiling", FailureKind.TIMEOUT
+            )
+        return Certificate(job.identity, (), job.spec.assumptions)
+
+    plan = Planner(Snapshot.read(store), Environment("test", None, "test"), Counts())
+    return Coordinator(plan, acquire)
+
+
 def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamond_dag() -> None:
     """Path: 20-layer binary-branching open assumption DAG; guards O(V+E) instead of 2^20."""
-    from unittest.mock import patch
-
-    from discovery_net.verification.lean4 import _VerifiedNode
-
     store: dict[ArtifactRef, Contribution] = {}
     tc = "leanprover/lean4:v4.36.0"
     depth = 20
@@ -1345,40 +1362,12 @@ def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamo
         assumptions=(statements[0],),
     )
 
-    compile_calls = 0
-
-    def fake_compile(
-        _self: LeanVerifier,
-        *,
-        reference: ArtifactRef,
-        session: object,
-        stack: frozenset[ArtifactRef],
-    ) -> _VerifiedNode:
-        nonlocal compile_calls
-        compile_calls += 1
-        contrib = store[reference]
-        assert contrib.lean is not None
-        return _VerifiedNode(
-            role=contrib.lean.role,
-            declaration=contrib.lean.declaration,
-            self_oleans=(),
-            dep_oleans=(),
-            sealed_entrypoint_olean=None,
-            axioms=(),
-            transitive_assumptions=contrib.lean.assumptions,
-            assumption_decl_names=frozenset(),
-        )
-
-    with (
-        LeanVerifier() as mock_verifier,
-        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
-    ):
-        result = mock_verifier.verify(root_proof, store)
-
+    coordinator = _with_evidence(store)
+    result = coordinator.verify(root_proof)
     assert result.status is VerificationStatus.CONDITIONAL
     assert result.undischarged_assumptions == (statements[0],)
-    # 1 root + 40 branch proofs = 41 nodes (not 2^20 = 1,048,576!)
-    assert compile_calls <= 50
+    # Include target statements in the real closure. Visit each vertex once.
+    assert coordinator.plan.counts.vertices == len(store)
 
 
 def test_review_6_missing_lean_binary_reports_unverifiable() -> None:
@@ -1771,10 +1760,6 @@ def test_review_10_statement_depending_on_conditional_and_refuted_proof(
 
 
 def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -> None:
-    from unittest.mock import patch
-
-    from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
-
     store: dict[ArtifactRef, Contribution] = {}
     stmt = _register(
         store,
@@ -1805,41 +1790,23 @@ def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -
         target=stmt,
     )
 
-    def fake_compile(
-        _self: LeanVerifier,
-        *,
-        reference: ArtifactRef,
-        session: object,
-        stack: frozenset[ArtifactRef],
-    ) -> _VerifiedNode:
-        del session, stack
-        if reference == slow_refute:
-            raise _UnverifiableError("overall verification time budget exhausted before compiling")
-        contrib = store[reference]
-        assert contrib.lean is not None
-        return _VerifiedNode(
-            role=contrib.lean.role,
-            declaration=contrib.lean.declaration,
-            self_oleans=(),
-            dep_oleans=(),
-            sealed_entrypoint_olean=None,
-            axioms=(),
-            transitive_assumptions=(),
-            assumption_decl_names=frozenset(),
-        )
+    coordinator = _with_evidence(store)
 
-    with (
-        LeanVerifier() as mock_verifier,
-        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
-    ):
-        res = mock_verifier.verify(stmt, store)
-    assert res.status is VerificationStatus.UNVERIFIABLE
+    def exhausted(job: Job) -> Certificate:
+        if job.ref == slow_refute:
+            raise Incomplete(
+                "overall verification time budget exhausted", FailureKind.BUDGET_EXHAUSTED
+            )
+        return Certificate(job.identity, (), ())
+
+    coordinator.acquire = exhausted
+    with pytest.raises(Incomplete) as caught:
+        coordinator.verify(stmt)
+    assert caught.value.kind is FailureKind.BUDGET_EXHAUSTED
 
 
 def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: Path) -> None:
     from unittest.mock import patch
-
-    from discovery_net.verification.lean4 import _UnverifiableError, _wrap_with_os_sandbox
 
     with pytest.raises(ValueError, match="finite positive"):
         LeanVerifier(timeout_seconds=float("nan"))
@@ -1847,35 +1814,22 @@ def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: 
         LeanVerifier(total_timeout_seconds=float("inf"))
 
     with (
-        patch("discovery_net.verification.lean4.sys.platform", "linux"),
-        patch("discovery_net.verification.lean4.shutil.which", return_value=None),
+        patch("discovery_net.verification_v2.sandbox.sys.platform", "linux"),
+        patch("discovery_net.verification_v2.sandbox.shutil.which", return_value=None),
     ):
-        with pytest.raises(_UnverifiableError, match="no OS sandbox available"):
-            _wrap_with_os_sandbox(
-                ("lean", "--version"),
-                writable_dir=tmp_path,
-                ro_deps_dir=tmp_path,
-                sysroot=tmp_path,
-                allow_unsandboxed=False,
-            )
-        assert _wrap_with_os_sandbox(
-            ("lean", "--version"),
-            writable_dir=tmp_path,
-            ro_deps_dir=tmp_path,
-            sysroot=tmp_path,
-            allow_unsandboxed=True,
-        ) == ("lean", "--version")
+        grants = Grants(tmp_path, (tmp_path,))
+        with pytest.raises(Incomplete, match="no OS sandbox available"):
+            grants.wrap(("lean", "--version"), Limits())
+        assert grants.wrap(("lean", "--version"), Limits(allow_unsandboxed=True)) == (
+            "lean",
+            "--version",
+        )
 
     with (
-        patch("discovery_net.verification.lean4.sys.platform", "linux"),
-        patch("discovery_net.verification.lean4.shutil.which", return_value="/usr/bin/bwrap"),
+        patch("discovery_net.verification_v2.sandbox.sys.platform", "linux"),
+        patch("discovery_net.verification_v2.sandbox.shutil.which", return_value="/usr/bin/bwrap"),
     ):
-        wrapped = _wrap_with_os_sandbox(
-            ("lean", "--version"),
-            writable_dir=tmp_path,
-            ro_deps_dir=tmp_path,
-            sysroot=tmp_path,
-        )
+        wrapped = grants.wrap(("lean", "--version"), Limits())
         assert wrapped[0] == "bwrap"
         assert "--unshare-net" in wrapped
         assert "--unshare-pid" in wrapped
@@ -2014,10 +1968,6 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
 
 
 def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
-    from unittest.mock import patch
-
-    from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
-
     store: dict[ArtifactRef, Contribution] = {}
     tc = "leanprover/lean4:v4.36.0"
     stmt = _register(
@@ -2055,35 +2005,8 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
         assumptions=(stmt,),
     )
 
-    def fake_compile(
-        _self: LeanVerifier,
-        *,
-        reference: ArtifactRef,
-        session: object,
-        stack: frozenset[ArtifactRef],
-    ) -> _VerifiedNode:
-        del session, stack
-        if reference == timed_out_proof:
-            raise _UnverifiableError("Lean process timed out after 60s while compiling")
-        contrib = store[reference]
-        assert contrib.lean is not None
-        return _VerifiedNode(
-            role=contrib.lean.role,
-            declaration=contrib.lean.declaration,
-            self_oleans=(),
-            dep_oleans=(),
-            sealed_entrypoint_olean=None,
-            axioms=(),
-            transitive_assumptions=contrib.lean.assumptions,
-            assumption_decl_names=frozenset(),
-        )
-
-    with (
-        LeanVerifier() as mock_verifier,
-        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
-    ):
-        stmt_res = mock_verifier.verify(stmt, store)
-        down_res = mock_verifier.verify(downstream, store)
+    stmt_res = _with_evidence(store, timed_out_proof).verify(stmt)
+    down_res = _with_evidence(store, timed_out_proof).verify(downstream)
 
     assert stmt_res.status is VerificationStatus.UNVERIFIABLE
     assert stmt_res.reason is not None and "timed out after 60s" in stmt_res.reason
@@ -2104,12 +2027,11 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
         declaration="fastP",
         target=stmt,
     )
-    with (
-        LeanVerifier() as mock_verifier,
-        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
-    ):
-        assert mock_verifier.verify(stmt, store).status is VerificationStatus.VERIFIED
-        assert mock_verifier.verify(downstream, store).status is VerificationStatus.VERIFIED
+    assert _with_evidence(store, timed_out_proof).verify(stmt).status is VerificationStatus.VERIFIED
+    assert (
+        _with_evidence(store, timed_out_proof).verify(downstream).status
+        is VerificationStatus.VERIFIED
+    )
 
 
 def test_review_15_max_length_lean_filename_verifies_for_plain_and_module_files(

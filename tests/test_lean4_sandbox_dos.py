@@ -1,4 +1,4 @@
-# Adversarial DoS containment and sandbox isolation tests for LeanVerifier.
+"""Adversarial containment and sandbox isolation tests for LeanVerifier."""
 
 from __future__ import annotations
 
@@ -19,16 +19,15 @@ from discovery_net.knowledge_graph import (
     LeanSpec,
     SourceFile,
 )
-from discovery_net.verification import FailureKind, LeanVerifier, VerificationStatus
-from discovery_net.verification._process_limits import (
-    CgroupV2Scope,
+from discovery_net.verification_v2 import FailureKind, LeanVerifier, VerificationStatus
+from discovery_net.verification_v2.files import (
     OleanIntegrityError,
     OleanSizeLimitError,
     read_bounded_text,
-    stream_copy_regular_file_nofollow,
-    wrap_with_prlimit,
+    read_module,
 )
-from discovery_net.verification.lean4 import _macos_seatbelt_profile, _wrap_with_os_sandbox
+from discovery_net.verification_v2.process import CgroupV2Scope, Limits, wrap_with_prlimit
+from discovery_net.verification_v2.sandbox import Grants
 from discovery_net.wire import artifact_ref, sign_artifact
 
 CHAIN_ID = "discovery-net-dos-test"
@@ -88,19 +87,12 @@ def test_linux_bwrap_uses_sized_tmpfs_and_readonly_extra_paths(tmp_path: Path) -
         directory.mkdir(parents=True, exist_ok=True)
 
     with (
-        patch("discovery_net.verification.lean4.sys.platform", "linux"),
-        patch("discovery_net.verification.lean4.shutil.which", return_value="/usr/bin/bwrap"),
+        patch("discovery_net.verification_v2.sandbox.sys.platform", "linux"),
+        patch("discovery_net.verification_v2.sandbox.shutil.which", return_value="/usr/bin/bwrap"),
     ):
-        wrapped = _wrap_with_os_sandbox(
-            ("/usr/bin/lean", "--threads=1"),
-            writable_dir=work_dir,
-            ro_deps_dir=ro_deps,
-            sysroot=tmp_path,
-            extra_ro_paths=(ro_src,),
-            tmpfs_size_bytes=16 * 1024 * 1024,
-            tmpfs_dirs=(home_dir, tmp_dir),
+        wrapped = Grants(work_dir, (tmp_path, ro_deps, ro_src), (home_dir, tmp_dir)).wrap(
+            ("/usr/bin/lean", "--threads=1"), Limits(max_tmpfs_bytes=16 * 1024 * 1024)
         )
-
     assert wrapped[0] == "bwrap"
     assert "--size" in wrapped
     assert str(16 * 1024 * 1024) in wrapped
@@ -120,13 +112,7 @@ def test_macos_seatbelt_denies_fork_and_pins_resolved_executable(tmp_path: Path)
     shim = tmp_path / "shim_lean"
     shim.symlink_to(real_bin)
 
-    profile = _macos_seatbelt_profile(
-        writable_dir=tmp_path,
-        ro_deps_dir=tmp_path,
-        sysroot=tmp_path,
-        library_paths=(),
-        exec_path=shim.resolve(),
-    )
+    profile = Grants(tmp_path, (tmp_path,)).profile(shim)
     assert "(deny process-fork)" in profile
     assert "(allow process-exec process-fork)" not in profile
     assert f'(allow process-exec (literal "{real_bin.resolve()}"))' in profile
@@ -158,9 +144,9 @@ def test_cgroup_v2_scope_writes_limits_and_detects_oom_events(tmp_path: Path) ->
 
 def test_wrap_with_prlimit_on_linux() -> None:
     with (
-        patch("discovery_net.verification._process_limits.sys.platform", "linux"),
+        patch("discovery_net.verification_v2.process.sys.platform", "linux"),
         patch(
-            "discovery_net.verification._process_limits.shutil.which",
+            "discovery_net.verification_v2.process.shutil.which",
             return_value="/usr/bin/prlimit",
         ),
     ):
@@ -179,32 +165,17 @@ def test_wrap_with_prlimit_on_linux() -> None:
 
 def test_stream_copy_rejects_oversized_and_forged_olean_headers(tmp_path: Path) -> None:
     out_dir = tmp_path / "out"
-    dst_dir = tmp_path / "trusted"
     out_dir.mkdir()
 
     forged = out_dir / "Bad.olean"
     forged.write_bytes(b"NOT_AN_OLEAN_HEADER_12345")
     with pytest.raises(OleanIntegrityError, match="magic header"):
-        stream_copy_regular_file_nofollow(
-            forged,
-            dst_dir / "Bad.olean",
-            root_dir=out_dir,
-            rel_path="Bad.lean",
-            max_file_bytes=1024,
-            require_olean_magic=True,
-        )
+        read_module(out_dir, forged, 1024)
 
     huge = out_dir / "Huge.olean"
     huge.write_bytes(b"olean" + b"x" * 2048)
     with pytest.raises(OleanSizeLimitError, match="exceeds limit"):
-        stream_copy_regular_file_nofollow(
-            huge,
-            dst_dir / "Huge.olean",
-            root_dir=out_dir,
-            rel_path="Huge.lean",
-            max_file_bytes=512,
-            require_olean_magic=True,
-        )
+        read_module(out_dir, huge, 512)
 
     resp = tmp_path / "resp.json"
     resp.write_text("a" * 2048, encoding="utf-8")
