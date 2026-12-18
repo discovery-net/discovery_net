@@ -1,0 +1,256 @@
+"""Experimental operation boundary for exercising the verifier with a trusted test port.
+
+No production factory is exposed until the native decoding and confinement
+gates pass. Reports here describe the supplied execution port only. They
+cannot authorize a durable observation or publication.
+"""
+
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from threading import current_thread
+from typing import Literal
+
+from .context import ContextIndex, build_index, validate_ref
+from .contracts import InvalidRequest, LimitExceeded, Ref, Route, VerificationRequest
+from .coordinator import Coordinator, Decision, Mode, Purpose, Query
+from .evaluation import Assessment, Conflict, Obligation, RouteAssessment, Support
+from .evidence import EvidenceResolver, Execution, LocalObservation
+from .identity import _context_digest, digest_record
+from .resources import (
+    AdmissionBusy,
+    AdmissionDomain,
+    Budget,
+    BudgetCause,
+    BudgetExceeded,
+    Limits,
+)
+from .selection import validate_route
+
+_MAX_CANDIDATES = 256
+_POLICY = digest_record("policy", {"inference": "grounding-v1", "assurance": "experimental"})
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunOptions:
+    """Per-call restrictions. Limits cannot enlarge the enclosing operation."""
+
+    limits: Limits | None = None
+    cancelled: Callable[[], bool] | None = None
+    mode: Mode = "reuse"
+    max_candidates: int = _MAX_CANDIDATES
+    hints: tuple[Ref, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("reuse", "rebuild", "rebuild_closure", "replay"):
+            raise ValueError("unknown verification mode")
+        if type(self.max_candidates) is not int or not 0 <= self.max_candidates <= _MAX_CANDIDATES:
+            raise ValueError("candidate limit must be an integer between 0 and 256")
+        if type(self.hints) is not tuple or len(self.hints) > _MAX_CANDIDATES:
+            raise ValueError("hints must be a bounded tuple")
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationReport:
+    """Immutable mathematical result for one context and one experimental run."""
+
+    root: Ref
+    context_digest: bytes
+    purpose: Purpose
+    assessment: Assessment
+    route: RouteAssessment | None
+    supports: tuple[Support, ...]
+    obligations: tuple[Obligation, ...]
+    conflicts: tuple[Conflict, ...]
+    conclusion_settled: bool
+    within_context_complete: bool
+    local: LocalObservation
+    observations: tuple[tuple[Ref, LocalObservation], ...]
+    stop_reason: str
+    policy_digest: bytes = field(default=_POLICY, init=False)
+    assurance: Literal["experimental"] = field(default="experimental", init=False)
+
+
+type Outcome = VerificationReport | InvalidRequest | LimitExceeded
+
+
+def _report(query: Query, digest: bytes, decision: Decision) -> VerificationReport:
+    result = decision.evaluation
+    return VerificationReport(
+        root=query.root,
+        context_digest=digest,
+        purpose=query.purpose,
+        assessment=result.assessment,
+        route=result.route,
+        supports=result.supports,
+        obligations=result.obligations,
+        conflicts=result.conflicts,
+        conclusion_settled=result.conclusion_settled,
+        within_context_complete=result.within_context_complete,
+        local=decision.local,
+        observations=decision.observations,
+        stop_reason=decision.stop_reason,
+    )
+
+
+class _Requests(ABC):
+    """Expose the same three questions for individual and grouped calls."""
+
+    _defaults = RunOptions()
+
+    def verify(self, request: VerificationRequest, *, run: RunOptions | None = None) -> Outcome:
+        """Assess the root using relevant alternatives within this graph."""
+        return self._call(request, "assessment", None, run or self._defaults)
+
+    def verify_local(
+        self, request: VerificationRequest, *, run: RunOptions | None = None
+    ) -> Outcome:
+        """Check the mandatory closure only."""
+        return self._call(request, "local", None, run or self._defaults)
+
+    def verify_route(
+        self, request: VerificationRequest, route: Route, *, run: RunOptions | None = None
+    ) -> Outcome:
+        """Check a particular derivation independently of the ordinary assessment."""
+        return self._call(request, "route", route, run or self._defaults)
+
+    @abstractmethod
+    def _call(
+        self, request: VerificationRequest, purpose: Purpose, route: Route | None, run: RunOptions
+    ) -> Outcome: ...
+
+
+class Engine(_Requests):
+    """Bind an isolated test execution port and cache under an admission domain."""
+
+    def __init__(
+        self,
+        execution: Execution,
+        *,
+        capacity: int = 256,
+        limits: Limits | None = None,
+        domain: AdmissionDomain | None = None,
+    ) -> None:
+        self._domain = domain or AdmissionDomain()
+        self._resolver = EvidenceResolver(execution, capacity=capacity)
+        self._limits = limits or Limits()
+        self._closed = False
+
+    @contextmanager
+    def operation(self, *, run: RunOptions | None = None) -> Iterator["OperationScope"]:
+        """Reserve exclusive admission before preparing any requests."""
+        with self._domain.admit():
+            if self._closed:
+                raise RuntimeError("verifier has been closed")
+            settings = run or RunOptions()
+            owner = Budget(self._limits, stage="operation", cancelled=settings.cancelled)
+            if settings.limits is not None:
+                owner = owner.tighten(settings.limits)
+            with owner.reserve() as child:
+                yield OperationScope(self._resolver, child, settings)
+
+    def _call(
+        self, request: VerificationRequest, purpose: Purpose, route: Route | None, run: RunOptions
+    ) -> Outcome:
+        try:
+            with self.operation() as scope:
+                return scope._call(request, purpose, route, run)
+        except AdmissionBusy:
+            return LimitExceeded("admission_busy", "work")
+        except BudgetExceeded as exc:
+            return _admission_limit(exc)
+
+    def close(self) -> None:
+        """Drop retained observations. Closing an active verifier is refused."""
+        with self._domain.admit():
+            self._closed = True
+            self._resolver.clear()
+
+
+class OperationScope(_Requests):
+    """Share one finite allowance across calls on the thread that entered the scope."""
+
+    def __init__(self, resolver: EvidenceResolver, budget: Budget, defaults: RunOptions) -> None:
+        self._defaults = defaults
+        self._resolver = resolver
+        self._budget = budget
+        self._calls = AdmissionDomain()
+        self._owner = current_thread()
+
+    def _require_owner(self) -> None:
+        if current_thread() is not self._owner:
+            raise RuntimeError("operation scope belongs to another thread")
+
+    def charge(self, work: int = 1) -> None:
+        """Charge preparation or presentation work against this operation."""
+        self._require_owner()
+        self._budget.charge(work)
+
+    @contextmanager
+    def reserve(self, transient_bytes: int) -> Iterator[None]:
+        """Keep temporary caller allocations inside the same operation limits."""
+        self._require_owner()
+        with self._budget.reserve(transient_bytes):
+            yield
+
+    def _call(
+        self, request: VerificationRequest, purpose: Purpose, route: Route | None, run: RunOptions
+    ) -> Outcome:
+        self._require_owner()
+        budget = self._budget
+        if run is not self._defaults and (run.limits is not None or run.cancelled is not None):
+            budget = budget.tighten(run.limits or Limits(), cancelled=run.cancelled)
+        try:
+            with self._calls.admit():
+                return self._process(request, purpose, route, run, budget)
+        except AdmissionBusy:
+            return LimitExceeded("admission_busy", "work")
+        except BudgetExceeded as exc:
+            return _admission_limit(exc)
+
+    def _process(
+        self,
+        request: VerificationRequest,
+        purpose: Purpose,
+        route: Route | None,
+        run: RunOptions,
+        budget: Budget,
+    ) -> Outcome:
+        index = build_index(request, budget=budget)
+        if not isinstance(index, ContextIndex):
+            return index
+        with budget.reserve(index.retained_bytes) as child:
+            if error := _route_error(purpose, route, index, child):
+                return error
+            digest = _context_digest(request.context, budget=child)
+            hints = tuple(hint for hint in run.hints if validate_ref(hint) is None)
+            limit = min(run.max_candidates, self._defaults.max_candidates)
+            mode = _restrict_mode(self._defaults.mode, run.mode)
+            query = Query(request.root, purpose, route, mode, limit, hints)
+            decision = Coordinator(index, query, self._resolver, child).run()
+            return _report(query, digest, decision)
+
+
+def _restrict_mode(outer: Mode, inner: Mode) -> Mode:
+    # Replay forbids all compilation. Otherwise keep the strongest requested rebuild.
+    modes: tuple[Mode, ...] = ("reuse", "rebuild", "rebuild_closure", "replay")
+    return max((outer, inner), key=modes.index)
+
+
+def _route_error(
+    purpose: Purpose, route: Route | None, index: ContextIndex, budget: Budget
+) -> InvalidRequest | LimitExceeded | None:
+    if purpose != "route":
+        return None
+    if route is None:
+        return InvalidRequest("malformed_envelope")
+    return validate_route(route, members=index.by_ref, budget=budget)
+
+
+def _admission_limit(exc: BudgetExceeded) -> LimitExceeded:
+    if exc.cause == BudgetCause.TRANSIENT_BYTES:
+        return LimitExceeded(exc.stage, "memory")
+    if exc.cause == BudgetCause.DEADLINE:
+        return LimitExceeded(exc.stage, "deadline")
+    return LimitExceeded(exc.stage, "work")

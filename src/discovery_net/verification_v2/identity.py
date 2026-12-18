@@ -63,6 +63,7 @@ def context_digest(context: VerificationContext) -> bytes:
     index = index_context(context, budget=budget)
     if not isinstance(index, ContextIndex):
         raise ValueError(index.cause)
+    del index  # The root-independent digest only needs the validated records.
     return _context_digest(context, budget=budget)
 
 

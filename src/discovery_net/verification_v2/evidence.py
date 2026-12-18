@@ -36,6 +36,7 @@ class LocalObservation:
     checked_type: bytes | None = None
     reused: bool = False
     subject: Ref | None = None
+    culprit: Ref | None = None
 
 
 @dataclass(frozen=True, slots=True)
