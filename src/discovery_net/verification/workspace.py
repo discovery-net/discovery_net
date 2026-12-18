@@ -1,4 +1,4 @@
-"""Compilation workspace layout, trusted artifact slots, and temporary lifecycle ownership."""
+"""Compilation workspaces, ephemeral checker workspaces, and content-keyed trusted slots."""
 
 from __future__ import annotations
 
@@ -102,15 +102,63 @@ class CompilationWorkspace:
 
 
 @dataclass(frozen=True, slots=True)
-class TrustedArtifactSlot:
-    """Trusted per-artifact storage layout, strictly distinct from disposable workspaces."""
+class CheckerWorkspace:
+    """Ephemeral per-replay directory layout isolating one kernel checker invocation."""
 
     root: Path
-    checker_work_dir: Path
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "root", self.root.resolve())
-        object.__setattr__(self, "checker_work_dir", self.checker_work_dir.resolve())
+
+    @property
+    def home(self) -> Path:
+        """Return the isolated `HOME` directory for the kernel checker."""
+        return self.root / "checker_home"
+
+    @property
+    def temporary(self) -> Path:
+        """Return the isolated `TMPDIR` directory for the kernel checker."""
+        return self.root / "checker_tmp"
+
+    @property
+    def request_path(self) -> Path:
+        """Return the JSON request file path consumed by the kernel checker."""
+        return self.root / "checker_request.json"
+
+    @property
+    def response_path(self) -> Path:
+        """Return the JSON response file path written by the kernel checker."""
+        return self.root / "checker_response.json"
+
+    @property
+    def verified_deps_dir(self) -> Path:
+        """Return the staging directory of verified dependencies passed to statement sealing."""
+        return self.root / "verified_deps_for_seal"
+
+    @property
+    def sealed_staging_dir(self) -> Path:
+        """Return the ephemeral staging directory for freshly written sealed `.olean`s."""
+        return self.root / "sealed_staging"
+
+    def initialize(self) -> None:
+        """Create the ephemeral checker working directories."""
+        for directory in (
+            self.home,
+            self.temporary,
+            self.verified_deps_dir,
+            self.sealed_staging_dir,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedArtifactSlot:
+    """Immutable content-keyed trusted storage slot for one `EvidenceIdentity`."""
+
+    root: Path
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "root", self.root.resolve())
 
     @property
     def compiled_dir(self) -> Path:
@@ -122,31 +170,6 @@ class TrustedArtifactSlot:
         """Return the trusted directory holding sealed statement `.olean` outputs."""
         return self.root / "sealed"
 
-    @property
-    def checker_home(self) -> Path:
-        """Return the isolated `HOME` directory for the kernel checker."""
-        return self.checker_work_dir / "checker_home"
-
-    @property
-    def checker_temporary(self) -> Path:
-        """Return the isolated `TMPDIR` directory for the kernel checker."""
-        return self.checker_work_dir / "checker_tmp"
-
-    @property
-    def checker_request_path(self) -> Path:
-        """Return the JSON request file path consumed by the kernel checker."""
-        return self.checker_work_dir / "checker_request.json"
-
-    @property
-    def checker_response_path(self) -> Path:
-        """Return the JSON response file path written by the kernel checker."""
-        return self.checker_work_dir / "checker_response.json"
-
-    @property
-    def verified_deps_dir(self) -> Path:
-        """Return the staging directory of verified dependencies passed to statement sealing."""
-        return self.checker_work_dir / "verified_deps_for_seal"
-
     def sealed_olean_path(self, layout: LeanModuleLayout) -> Path:
         """Return the trusted sealed `.olean` path for `layout`."""
         return layout.olean_path(self.sealed_dir)
@@ -155,15 +178,10 @@ class TrustedArtifactSlot:
         """Ensure the trusted artifact root directory exists."""
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def prepare_checker_dirs(self) -> None:
-        """Ensure checker working, `HOME`, and `TMPDIR` directories exist."""
-        for directory in (self.checker_work_dir, self.checker_home, self.checker_temporary):
-            directory.mkdir(parents=True, exist_ok=True)
-
 
 @dataclass(frozen=True, slots=True)
 class SessionStorageLayout:
-    """Trusted storage root and per-artifact slot allocator for one verification session."""
+    """Trusted storage root and content-keyed slot allocator for verification artifacts."""
 
     root: Path
 
@@ -172,21 +190,25 @@ class SessionStorageLayout:
 
     @property
     def trusted_oleans_dir(self) -> Path:
-        """Return the trusted session directory holding verified `.olean` outputs."""
+        """Return the trusted directory holding content-keyed compiled and sealed `.olean`s."""
         return self.root / "trusted_oleans"
 
-    def prepare(self) -> None:
-        """Create the session's trusted storage root directory."""
-        self.trusted_oleans_dir.mkdir(parents=True, exist_ok=True)
+    @property
+    def checker_runs_dir(self) -> Path:
+        """Return the parent directory for ephemeral per-replay checker workspaces."""
+        return self.root / "checker_runs"
 
-    def slot_for(self, index: int, reference: str) -> TrustedArtifactSlot:
-        """Derive a distinct trusted artifact slot and checker directory for one artifact."""
-        label = "".join(ch for ch in reference[-12:] if ch.isalnum()) or "ref"
-        slot_name = f"artifact_{index}_{label}"
-        return TrustedArtifactSlot(
-            root=self.trusted_oleans_dir / slot_name,
-            checker_work_dir=self.root / f"check_{slot_name}",
-        )
+    def prepare(self) -> None:
+        """Create the trusted storage and checker-run root directories."""
+        self.trusted_oleans_dir.mkdir(parents=True, exist_ok=True)
+        self.checker_runs_dir.mkdir(parents=True, exist_ok=True)
+
+    def slot_for_identity(self, identity_digest: str) -> TrustedArtifactSlot:
+        """Return the deterministic trusted slot bound to `identity_digest`."""
+        safe = "".join(ch for ch in identity_digest[:32] if ch.isalnum())
+        if not safe:
+            raise ValueError("identity_digest must contain alphanumeric characters")
+        return TrustedArtifactSlot(root=self.trusted_oleans_dir / f"id_{safe}")
 
 
 @contextlib.contextmanager
@@ -220,24 +242,44 @@ def compilation_workspace(
         primary_error = error
         raise
     finally:
-        _cleanup_workspace(workspace, primary_error)
+        workspace.restore_permissions()
+        _cleanup_tree(workspace.root, primary_error, label="compilation workspace")
 
 
-def _cleanup_workspace(
-    workspace: CompilationWorkspace,
+@contextlib.contextmanager
+def checker_workspace(
+    *,
+    parent_dir: Path | None = None,
+) -> Iterator[CheckerWorkspace]:
+    """Allocate, yield, and reliably clean up one ephemeral kernel checker workspace."""
+    if parent_dir is not None:
+        parent_dir.mkdir(parents=True, exist_ok=True)
+    raw_root = tempfile.mkdtemp(prefix="discovery_net_checker_run_", dir=parent_dir)
+    workspace = CheckerWorkspace(root=Path(raw_root))
+    primary_error: BaseException | None = None
+    try:
+        workspace.initialize()
+        yield workspace
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        _cleanup_tree(workspace.root, primary_error, label="checker workspace")
+
+
+def _cleanup_tree(
+    root: Path,
     primary_error: BaseException | None,
+    *,
+    label: str,
 ) -> None:
     try:
-        workspace.restore_permissions()
-        if workspace.root.exists():
-            shutil.rmtree(workspace.root)
+        set_tree_writable(root)
+        if root.exists():
+            shutil.rmtree(root)
     except OSError as cleanup_error:
-        logger.warning(
-            "failed cleaning up compilation workspace '%s': %s",
-            workspace.root,
-            cleanup_error,
-        )
+        logger.warning("failed cleaning up %s '%s': %s", label, root, cleanup_error)
         if primary_error is not None:
-            primary_error.add_note(f"workspace cleanup failed: {cleanup_error}")
+            primary_error.add_note(f"{label} cleanup failed: {cleanup_error}")
             return
         raise

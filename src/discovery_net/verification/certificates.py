@@ -1,10 +1,11 @@
-"""Immutable verification types, policies, error categories, and module descriptors."""
+"""Immutable verification types, policies, evidence identities, and stage counters."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -19,6 +20,9 @@ DEFAULT_COMPILER_FLAGS: Final[tuple[str, ...]] = (
     "-D",
     "relaxedAutoImplicit=false",
 )
+DEFAULT_MAX_CLOSURE_NODES: Final[int] = 2048
+DEFAULT_MAX_CLOSURE_LEAN_FILES: Final[int] = 8192
+DEFAULT_MAX_CLOSURE_SOURCE_BYTES: Final[int] = 32 * 1024 * 1024
 
 
 class VerificationStatus(StrEnum):
@@ -48,6 +52,13 @@ class FailureKind(StrEnum):
     TOOLCHAIN_UNAVAILABLE = "toolchain_unavailable"
     CHECKER_MALFORMED = "checker_malformed"
     OPERATIONAL_ERROR = "operational_error"
+
+
+class AttemptStatus(StrEnum):
+    """Outcome category recorded for one non-certified verification attempt."""
+
+    FAILED = "failed"
+    UNVERIFIABLE = "unverifiable"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -80,8 +91,50 @@ class ContributionLookup(Protocol):
         ...
 
 
+class ContributionCollectionSource(Protocol):
+    """Read-only collection exposing committed contributions in snapshot order."""
+
+    def all_contributions(self) -> tuple[tuple[ArtifactRef, Contribution], ...]:
+        """Return all known contributions in deterministic order."""
+        ...
+
+
+class _IndexedArtifactView(Protocol):
+    """Minimal structural view matching an indexed artifact entry."""
+
+    @property
+    def artifact_ref(self) -> ArtifactRef:
+        """Return the content-addressed reference of the indexed artifact."""
+        ...
+
+    @property
+    def artifact(self) -> object:
+        """Return the decoded artifact payload."""
+        ...
+
+
+class IndexedContributionSource(Protocol):
+    """Structural protocol satisfied by read-only graph indexes."""
+
+    def contributions(self) -> Sequence[_IndexedArtifactView]:
+        """Return indexed contributions in deterministic ledger order."""
+        ...
+
+
+type ContributionSource = (
+    ContributionLookup
+    | ContributionCollectionSource
+    | IndexedContributionSource
+    | Mapping[ArtifactRef, Contribution]
+)
+
+
 class VerificationFailure(RuntimeError):
     """Fail-closed semantic or soundness error mapped to `VerificationStatus.FAILED`."""
+
+
+class ArtifactIntegrityError(VerificationFailure):
+    """Fail-closed integrity or manifest mismatch on a compiled `.olean` bundle."""
 
 
 class UnverifiableError(RuntimeError):
@@ -115,7 +168,7 @@ class OleanSidecar:
 
 @dataclass(frozen=True, slots=True)
 class OleanEntry:
-    """A verified compiled Lean module file together with its optional sidecars."""
+    """A compiled Lean module file together with its optional sidecars."""
 
     module: str
     path: Path
@@ -130,6 +183,22 @@ class OleanEntry:
     def total_bytes(self) -> int:
         """Return total byte size of the `.olean` file plus its companion sidecars."""
         return self.size_bytes + sum(sidecar.size_bytes for sidecar in self.sidecars)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EnvironmentFingerprint:
+    """Path-independent identity of the local Lean, Mathlib, and checker environment."""
+
+    lean_version: str
+    mathlib_digest: str | None
+    mathlib_reserved_roots: frozenset[str] = frozenset()
+    checker_digest: str
+    compiler_flags: tuple[str, ...] = DEFAULT_COMPILER_FLAGS
+
+    @property
+    def toolchain_digest(self) -> str:
+        """Return the deterministic digest of the pinned Lean version."""
+        return hashlib.sha256(self.lean_version.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -201,42 +270,99 @@ def contribution_evidence_digest(contribution: Contribution) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ExpectedBundleManifest:
+    """Plan-derived manifest that a compiled bundle must satisfy before kernel replay."""
+
+    artifact_ref: ArtifactRef
+    identity: EvidenceIdentity
+    build_digest: str
+    role: LeanRole
+    declaration: str | None
+    target_ref: ArtifactRef | None
+    target_identity_digest: str | None
+    target_declaration: str | None
+    expected_dep_entries: tuple[tuple[str, str], ...]
+    expected_self_modules: frozenset[str]
+    entrypoint_module: str
+    transitive_assumptions: tuple[ArtifactRef, ...]
+    assumption_decl_names: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CompiledBundle:
+    """Unvalidated compiled `.olean` bundle awaiting manifest and digest validation."""
+
+    build_digest: str
+    dep_oleans: tuple[OleanEntry, ...]
+    self_oleans: tuple[OleanEntry, ...]
+    sealed_entrypoint: OleanEntry | None = None
+    sealed_checker_digest: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class IntegrityCheckedBundle:
+    """Compiled bundle whose manifest, layout, companions, sizes, and digests passed validation.
+
+    Passing integrity validation establishes file and manifest authenticity only; it never
+    establishes mathematical correctness, which requires kernel replay.
+    """
+
+    manifest: ExpectedBundleManifest
+    dep_oleans: tuple[OleanEntry, ...]
+    self_oleans: tuple[OleanEntry, ...]
+    sealed_entrypoint: OleanEntry | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LocalCertificate:
+    """Path-free positive mathematical certificate bound to an exact `EvidenceIdentity`."""
+
+    artifact_ref: ArtifactRef
+    identity: EvidenceIdentity
+    role: LeanRole
+    declaration: str | None
+    target: ArtifactRef | None
+    axioms: tuple[str, ...]
+    transitive_assumptions: tuple[ArtifactRef, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AttemptRecord:
+    """Call-scoped non-certificate outcome (`FAILED` or `UNVERIFIABLE`) for one artifact."""
+
+    status: AttemptStatus
+    failure_kind: FailureKind | None = None
+    reason: str
+
+
 @dataclass(slots=True)
 class PipelineCounters:
     """Lightweight operation counters for testing and performance diagnostics."""
 
     closure_visits: int = 0
-    session_cache_hits: int = 0
+    certificate_hits: int = 0
+    bundle_hits: int = 0
+    checker_builds: int = 0
     workspace_allocations: int = 0
     compiler_invocations: int = 0
     integrity_checks: int = 0
     kernel_replays: int = 0
+    pure_evaluations: int = 0
 
     def as_dict(self) -> dict[str, int]:
         """Return a snapshot mapping of every stage counter for assertions or logging."""
         return {
             "closure_visits": self.closure_visits,
-            "session_cache_hits": self.session_cache_hits,
+            "certificate_hits": self.certificate_hits,
+            "bundle_hits": self.bundle_hits,
+            "checker_builds": self.checker_builds,
             "workspace_allocations": self.workspace_allocations,
             "compiler_invocations": self.compiler_invocations,
             "integrity_checks": self.integrity_checks,
             "kernel_replays": self.kernel_replays,
+            "pure_evaluations": self.pure_evaluations,
         }
-
-
-@dataclass(frozen=True, slots=True)
-class VerifiedNode:
-    """In-session compilation and kernel-replay record for one Lean artifact."""
-
-    role: LeanRole
-    declaration: str | None
-    self_oleans: tuple[OleanEntry, ...]
-    dep_oleans: tuple[OleanEntry, ...]
-    sealed_entrypoint_olean: OleanEntry | None
-    axioms: tuple[str, ...]
-    transitive_assumptions: tuple[ArtifactRef, ...]
-    assumption_decl_names: frozenset[str]
-    evidence_identity: EvidenceIdentity | None = None
 
 
 def require_positive_float(value: object, name: str) -> float:
@@ -248,13 +374,23 @@ def require_positive_float(value: object, name: str) -> float:
     return float(value)
 
 
+def require_positive_int(value: object, name: str) -> int:
+    """Validate and return a positive integer configuration value."""
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResourcePolicy:
-    """Explicit time and sandbox policy shared across verification entry points."""
+    """Explicit time, sandbox, and closure-size policy shared across verification stages."""
 
     timeout_seconds: float = 60.0
     total_timeout_seconds: float = 300.0
     allow_unsandboxed: bool = False
+    max_closure_nodes: int = DEFAULT_MAX_CLOSURE_NODES
+    max_closure_lean_files: int = DEFAULT_MAX_CLOSURE_LEAN_FILES
+    max_closure_source_bytes: int = DEFAULT_MAX_CLOSURE_SOURCE_BYTES
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -269,3 +405,18 @@ class ResourcePolicy:
         )
         if not isinstance(self.allow_unsandboxed, bool):
             raise TypeError("allow_unsandboxed must be a bool")
+        object.__setattr__(
+            self,
+            "max_closure_nodes",
+            require_positive_int(self.max_closure_nodes, "max_closure_nodes"),
+        )
+        object.__setattr__(
+            self,
+            "max_closure_lean_files",
+            require_positive_int(self.max_closure_lean_files, "max_closure_lean_files"),
+        )
+        object.__setattr__(
+            self,
+            "max_closure_source_bytes",
+            require_positive_int(self.max_closure_source_bytes, "max_closure_source_bytes"),
+        )

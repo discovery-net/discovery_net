@@ -22,6 +22,10 @@ class MathlibInstallation:
     reserved_roots: frozenset[str] = frozenset()
     fingerprint: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.libraries and not self.fingerprint:
+            raise ValueError("configured MathlibInstallation must carry a non-empty fingerprint")
+
     @property
     def is_configured(self) -> bool:
         """Return whether pinned Mathlib libraries are enabled."""
@@ -32,10 +36,7 @@ class MathlibInstallation:
         """Return a path-independent semantic digest for configured Mathlib, or `None`."""
         if not self.is_configured:
             return None
-        if self.fingerprint is not None:
-            return self.fingerprint
-        canonical = json.dumps(sorted(self.reserved_roots), separators=(",", ":"))
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return self.fingerprint
 
 
 EMPTY_MATHLIB: Final = MathlibInstallation()

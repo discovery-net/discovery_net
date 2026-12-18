@@ -1,4 +1,4 @@
-# End-to-end and adversarial anti-spoofing tests for Lean 4 verification.
+"""End-to-end and adversarial anti-spoofing tests for Lean 4 verification."""
 
 from __future__ import annotations
 
@@ -1285,9 +1285,13 @@ def test_review_5_bad_candidate_is_isolated_and_20_layer_open_dag_runs_in_linear
 
 def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamond_dag() -> None:
     """Path: 20-layer binary-branching open assumption DAG; guards O(V+E) instead of 2^20."""
-    from unittest.mock import patch
-
-    from discovery_net.verification.lean4 import _VerifiedNode
+    from discovery_net.verification.certificates import (
+        EnvironmentFingerprint,
+        EvidenceIdentity,
+        LocalCertificate,
+    )
+    from discovery_net.verification.lean4 import VerifierRuntime
+    from discovery_net.verification.planner import PlannedNode
 
     store: dict[ArtifactRef, Contribution] = {}
     tc = "leanprover/lean4:v4.36.0"
@@ -1347,38 +1351,34 @@ def test_review_5_linear_memoization_avoids_exponential_blowup_on_20_layer_diamo
 
     compile_calls = 0
 
-    def fake_compile(
-        _self: LeanVerifier,
-        *,
-        reference: ArtifactRef,
-        session: object,
-        stack: frozenset[ArtifactRef],
-    ) -> _VerifiedNode:
+    def fake_acquire(node: PlannedNode, identity: EvidenceIdentity) -> LocalCertificate:
         nonlocal compile_calls
         compile_calls += 1
-        contrib = store[reference]
-        assert contrib.lean is not None
-        return _VerifiedNode(
-            role=contrib.lean.role,
-            declaration=contrib.lean.declaration,
-            self_oleans=(),
-            dep_oleans=(),
-            sealed_entrypoint_olean=None,
+        return LocalCertificate(
+            artifact_ref=node.artifact_ref,
+            identity=identity,
+            role=node.spec.role,
+            declaration=node.spec.declaration,
+            target=node.target,
             axioms=(),
-            transitive_assumptions=contrib.lean.assumptions,
-            assumption_decl_names=frozenset(),
+            transitive_assumptions=node.transitive_assumptions,
         )
 
-    with (
-        LeanVerifier() as mock_verifier,
-        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
-    ):
+    runtime = VerifierRuntime(
+        identify_env=lambda: EnvironmentFingerprint(
+            lean_version="4.36.0",
+            mathlib_digest=None,
+            checker_digest="test-checker",
+        ),
+        acquire_node=fake_acquire,
+    )
+    with LeanVerifier(runtime=runtime) as mock_verifier:
         result = mock_verifier.verify(root_proof, store)
 
     assert result.status is VerificationStatus.CONDITIONAL
     assert result.undischarged_assumptions == (statements[0],)
-    # 1 root + 40 branch proofs = 41 nodes (not 2^20 = 1,048,576!)
-    assert compile_calls <= 50
+    # 1 root + 21 statements + 40 branch proofs = 62 unique nodes (not 2^20 = 1,048,576!)
+    assert compile_calls <= 65
 
 
 def test_review_6_missing_lean_binary_reports_unverifiable() -> None:
@@ -1771,9 +1771,15 @@ def test_review_10_statement_depending_on_conditional_and_refuted_proof(
 
 
 def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -> None:
-    from unittest.mock import patch
-
-    from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
+    from discovery_net.verification.certificates import (
+        EnvironmentFingerprint,
+        EvidenceIdentity,
+        FailureKind,
+        LocalCertificate,
+        UnverifiableError,
+    )
+    from discovery_net.verification.lean4 import VerifierRuntime
+    from discovery_net.verification.planner import PlannedNode
 
     store: dict[ArtifactRef, Contribution] = {}
     stmt = _register(
@@ -1805,84 +1811,75 @@ def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -
         target=stmt,
     )
 
-    def fake_compile(
-        _self: LeanVerifier,
-        *,
-        reference: ArtifactRef,
-        session: object,
-        stack: frozenset[ArtifactRef],
-    ) -> _VerifiedNode:
-        del session, stack
-        if reference == slow_refute:
-            raise _UnverifiableError("overall verification time budget exhausted before compiling")
-        contrib = store[reference]
-        assert contrib.lean is not None
-        return _VerifiedNode(
-            role=contrib.lean.role,
-            declaration=contrib.lean.declaration,
-            self_oleans=(),
-            dep_oleans=(),
-            sealed_entrypoint_olean=None,
+    def fake_acquire(node: PlannedNode, identity: EvidenceIdentity) -> LocalCertificate:
+        if node.artifact_ref == slow_refute:
+            raise UnverifiableError(
+                "overall verification time budget exhausted before compiling",
+                failure_kind=FailureKind.BUDGET_EXHAUSTED,
+            )
+        return LocalCertificate(
+            artifact_ref=node.artifact_ref,
+            identity=identity,
+            role=node.spec.role,
+            declaration=node.spec.declaration,
+            target=node.target,
             axioms=(),
             transitive_assumptions=(),
-            assumption_decl_names=frozenset(),
         )
 
-    with (
-        LeanVerifier() as mock_verifier,
-        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
-    ):
+    runtime = VerifierRuntime(
+        identify_env=lambda: EnvironmentFingerprint(
+            lean_version="4.36.0",
+            mathlib_digest=None,
+            checker_digest="test-checker",
+        ),
+        acquire_node=fake_acquire,
+    )
+    with LeanVerifier(runtime=runtime) as mock_verifier:
         res = mock_verifier.verify(stmt, store)
     assert res.status is VerificationStatus.UNVERIFIABLE
+    assert res.failure_kind is FailureKind.BUDGET_EXHAUSTED
 
 
 def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: Path) -> None:
-    from unittest.mock import patch
-
-    from discovery_net.verification.lean4 import _UnverifiableError, _wrap_with_os_sandbox
+    from discovery_net.verification.certificates import UnverifiableError
+    from discovery_net.verification.sandbox import SandboxPaths, wrap_with_os_sandbox
 
     with pytest.raises(ValueError, match="finite positive"):
         LeanVerifier(timeout_seconds=float("nan"))
     with pytest.raises(ValueError, match="finite positive"):
         LeanVerifier(total_timeout_seconds=float("inf"))
 
-    with (
-        patch("discovery_net.verification.lean4.sys.platform", "linux"),
-        patch("discovery_net.verification.lean4.shutil.which", return_value=None),
-    ):
-        with pytest.raises(_UnverifiableError, match="no OS sandbox available"):
-            _wrap_with_os_sandbox(
-                ("lean", "--version"),
-                writable_dir=tmp_path,
-                ro_deps_dir=tmp_path,
-                sysroot=tmp_path,
-                allow_unsandboxed=False,
-            )
-        assert _wrap_with_os_sandbox(
+    paths = SandboxPaths(writable_dir=tmp_path, ro_deps_dir=tmp_path, sysroot=tmp_path)
+    with pytest.raises(UnverifiableError, match="no OS sandbox available"):
+        wrap_with_os_sandbox(
             ("lean", "--version"),
-            writable_dir=tmp_path,
-            ro_deps_dir=tmp_path,
-            sysroot=tmp_path,
-            allow_unsandboxed=True,
-        ) == ("lean", "--version")
-
-    with (
-        patch("discovery_net.verification.lean4.sys.platform", "linux"),
-        patch("discovery_net.verification.lean4.shutil.which", return_value="/usr/bin/bwrap"),
-    ):
-        wrapped = _wrap_with_os_sandbox(
-            ("lean", "--version"),
-            writable_dir=tmp_path,
-            ro_deps_dir=tmp_path,
-            sysroot=tmp_path,
+            paths=paths,
+            allow_unsandboxed=False,
+            platform="linux",
+            which=lambda _name: None,
         )
-        assert wrapped[0] == "bwrap"
-        assert "--unshare-net" in wrapped
-        assert "--unshare-pid" in wrapped
-        assert "--cap-drop" in wrapped
-        # Must NOT bind host root `/` read-only (which would expose $HOME secrets).
-        for idx in range(len(wrapped) - 2):
-            assert not (wrapped[idx] == "--ro-bind" and wrapped[idx + 1] == "/")
+    assert wrap_with_os_sandbox(
+        ("lean", "--version"),
+        paths=paths,
+        allow_unsandboxed=True,
+        platform="linux",
+        which=lambda _name: None,
+    ) == ("lean", "--version")
+
+    wrapped = wrap_with_os_sandbox(
+        ("lean", "--version"),
+        paths=paths,
+        platform="linux",
+        which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None,
+    )
+    assert wrapped[0] == "bwrap"
+    assert "--unshare-net" in wrapped
+    assert "--unshare-pid" in wrapped
+    assert "--cap-drop" in wrapped
+    # Must NOT bind host root `/` read-only (which would expose $HOME secrets).
+    for idx in range(len(wrapped) - 2):
+        assert not (wrapped[idx] == "--ro-bind" and wrapped[idx + 1] == "/")
 
 
 def test_review_13_lean_module_system_public_theorem_and_attacks(
@@ -2014,9 +2011,15 @@ def test_review_13_lean_module_system_public_theorem_and_attacks(
 
 
 def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
-    from unittest.mock import patch
-
-    from discovery_net.verification.lean4 import _UnverifiableError, _VerifiedNode
+    from discovery_net.verification.certificates import (
+        EnvironmentFingerprint,
+        EvidenceIdentity,
+        FailureKind,
+        LocalCertificate,
+        UnverifiableError,
+    )
+    from discovery_net.verification.lean4 import VerifierRuntime
+    from discovery_net.verification.planner import PlannedNode
 
     store: dict[ArtifactRef, Contribution] = {}
     tc = "leanprover/lean4:v4.36.0"
@@ -2055,33 +2058,31 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
         assumptions=(stmt,),
     )
 
-    def fake_compile(
-        _self: LeanVerifier,
-        *,
-        reference: ArtifactRef,
-        session: object,
-        stack: frozenset[ArtifactRef],
-    ) -> _VerifiedNode:
-        del session, stack
-        if reference == timed_out_proof:
-            raise _UnverifiableError("Lean process timed out after 60s while compiling")
-        contrib = store[reference]
-        assert contrib.lean is not None
-        return _VerifiedNode(
-            role=contrib.lean.role,
-            declaration=contrib.lean.declaration,
-            self_oleans=(),
-            dep_oleans=(),
-            sealed_entrypoint_olean=None,
+    def fake_acquire(node: PlannedNode, identity: EvidenceIdentity) -> LocalCertificate:
+        if node.artifact_ref == timed_out_proof:
+            raise UnverifiableError(
+                "Lean process timed out after 60s while compiling",
+                failure_kind=FailureKind.TIMEOUT,
+            )
+        return LocalCertificate(
+            artifact_ref=node.artifact_ref,
+            identity=identity,
+            role=node.spec.role,
+            declaration=node.spec.declaration,
+            target=node.target,
             axioms=(),
-            transitive_assumptions=contrib.lean.assumptions,
-            assumption_decl_names=frozenset(),
+            transitive_assumptions=node.transitive_assumptions,
         )
 
-    with (
-        LeanVerifier() as mock_verifier,
-        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
-    ):
+    runtime = VerifierRuntime(
+        identify_env=lambda: EnvironmentFingerprint(
+            lean_version="4.36.0",
+            mathlib_digest=None,
+            checker_digest="test-checker",
+        ),
+        acquire_node=fake_acquire,
+    )
+    with LeanVerifier(runtime=runtime) as mock_verifier:
         stmt_res = mock_verifier.verify(stmt, store)
         down_res = mock_verifier.verify(downstream, store)
 
@@ -2104,10 +2105,7 @@ def test_review_14_inconclusive_candidate_proof_surfaces_unverifiable() -> None:
         declaration="fastP",
         target=stmt,
     )
-    with (
-        LeanVerifier() as mock_verifier,
-        patch.object(LeanVerifier, "_compile_and_verify_node", fake_compile),
-    ):
+    with LeanVerifier(runtime=runtime) as mock_verifier:
         assert mock_verifier.verify(stmt, store).status is VerificationStatus.VERIFIED
         assert mock_verifier.verify(downstream, store).status is VerificationStatus.VERIFIED
 

@@ -16,10 +16,10 @@ from discovery_net.verification.process_limits import (
     run_lean_process,
 )
 from discovery_net.verification.sandbox import SandboxPaths, wrap_with_os_sandbox
-from discovery_net.verification.workspace import CompilationWorkspace, TrustedArtifactSlot
+from discovery_net.verification.workspace import CheckerWorkspace, CompilationWorkspace
 
 if TYPE_CHECKING:
-    from discovery_net.verification.toolchain import ToolchainInfo
+    from discovery_net.verification.toolchain import CheckerRuntime, ToolchainPaths
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -93,7 +93,7 @@ class ExecutionPlan:
         cls,
         *,
         workspace: CompilationWorkspace,
-        toolchain: ToolchainInfo,
+        toolchain: ToolchainPaths,
         policy: ResourcePolicy,
         timeout_override: float | None = None,
     ) -> ExecutionPlan:
@@ -102,7 +102,7 @@ class ExecutionPlan:
         Preserves exact Lean search precedence (`libdir`, pinned Mathlib, read-only
         dependencies, then untrusted output) while granting write access strictly to
         `workspace.work` and keeping `workspace.sources` and `workspace.dependencies`
-        read-only.
+        read-only and separate from import eligibility.
         """
         return cls(
             cwd=workspace.work,
@@ -133,8 +133,9 @@ class ExecutionPlan:
     def for_checker(
         cls,
         *,
-        slot: TrustedArtifactSlot,
-        toolchain: ToolchainInfo,
+        checker_ws: CheckerWorkspace,
+        toolchain: ToolchainPaths,
+        runtime: CheckerRuntime,
         policy: ResourcePolicy,
         timeout_override: float | None = None,
     ) -> ExecutionPlan:
@@ -144,21 +145,21 @@ class ExecutionPlan:
         Mathlib) and shared library lookup without mixing untrusted source directories.
         """
         return cls(
-            cwd=toolchain.checker_dir,
+            cwd=runtime.checker_dir,
             search_paths=(
                 toolchain.libdir,
-                toolchain.checker_dir,
+                runtime.checker_dir,
                 *toolchain.library_paths,
             ),
-            home=slot.checker_home,
-            temporary=slot.checker_temporary,
+            home=checker_ws.home,
+            temporary=checker_ws.temporary,
             shared_lib_dir=toolchain.libdir,
             sandbox=None,
             policy=policy,
             mathlib_configured=toolchain.mathlib.is_configured,
             failure_is_unverifiable=True,
             timeout_override=timeout_override,
-            redact_paths=(slot.checker_work_dir, slot.root),
+            redact_paths=(checker_ws.root, runtime.checker_dir),
         )
 
     @classmethod

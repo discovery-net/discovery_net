@@ -9,20 +9,26 @@ from unittest.mock import patch
 
 import pytest
 
+from discovery_net.knowledge_graph import ArtifactRef, LeanRole
 from discovery_net.knowledge_graph.models import MAX_LEAN_FILENAME_BYTES
 from discovery_net.verification._mathlib import EMPTY_MATHLIB, MathlibInstallation
 from discovery_net.verification.artifacts import (
     OLEAN_SIDECAR_SUFFIXES,
-    CompiledArtifactBundle,
     LeanModuleLayout,
     file_sha256,
     materialize_oleans,
     validate_artifact_integrity,
 )
 from discovery_net.verification.certificates import (
+    DEFAULT_COMPILER_FLAGS,
+    ArtifactIntegrityError,
+    CompiledBundle,
+    EvidenceIdentity,
+    ExpectedBundleManifest,
     FailureKind,
     OleanEntry,
     OleanSidecar,
+    PipelineCounters,
     ResourcePolicy,
     UnverifiableError,
     VerificationFailure,
@@ -38,11 +44,15 @@ from discovery_net.verification.sandbox import (
     macos_seatbelt_profile,
     wrap_with_os_sandbox,
 )
-from discovery_net.verification.toolchain import ToolchainInfo
-from discovery_net.verification.workspace import CompilationWorkspace, SessionStorageLayout
+from discovery_net.verification.toolchain import CheckerRuntime, ToolchainPaths
+from discovery_net.verification.workspace import CheckerWorkspace, CompilationWorkspace
 
 
-def _fake_toolchain(tmp_path: Path, *, with_mathlib: bool = False) -> ToolchainInfo:
+def _fake_toolchain(
+    tmp_path: Path,
+    *,
+    with_mathlib: bool = False,
+) -> tuple[ToolchainPaths, CheckerRuntime]:
     sysroot = tmp_path / "sysroot"
     libdir = sysroot / "lib" / "lean"
     checker_dir = tmp_path / "checker"
@@ -58,23 +68,26 @@ def _fake_toolchain(tmp_path: Path, *, with_mathlib: bool = False) -> ToolchainI
         if with_mathlib
         else EMPTY_MATHLIB
     )
-    return ToolchainInfo(
+    toolchain = ToolchainPaths(
         version="4.36.0",
         sysroot=sysroot,
         libdir=libdir,
         lean_exe=str(sysroot / "bin" / "lean"),
+        mathlib=mathlib,
+    )
+    runtime = CheckerRuntime(
         checker_dir=checker_dir,
         checker_runner=checker_dir / "RunChecker.lean",
         checker_executable=checker_dir / "discovery_verify_checker",
-        mathlib=mathlib,
         checker_digest="checker-digest-v1",
     )
+    return toolchain, runtime
 
 
 def test_compiler_execution_plan_search_order_and_read_import_separation(tmp_path: Path) -> None:
     """Compiler plan must preserve search precedence and keep readable sources non-importable."""
     workspace = CompilationWorkspace(root=tmp_path / "ws")
-    toolchain = _fake_toolchain(tmp_path, with_mathlib=True)
+    toolchain, _runtime = _fake_toolchain(tmp_path, with_mathlib=True)
     policy = ResourcePolicy(timeout_seconds=45.0, total_timeout_seconds=180.0)
 
     plan = ExecutionPlan.for_compilation(
@@ -96,7 +109,7 @@ def test_compiler_execution_plan_search_order_and_read_import_separation(tmp_pat
     assert plan.sandbox.writable_dir == workspace.work
     assert plan.sandbox.ro_deps_dir == workspace.dependencies
     assert workspace.sources in plan.sandbox.extra_ro_paths
-    assert plan.sandbox.library_paths == toolchain.library_paths
+    assert plan.sandbox.library_paths == tuple(p.resolve() for p in toolchain.library_paths)
     assert plan.home == workspace.home
     assert plan.temporary == workspace.temporary
     assert plan.mathlib_configured is True
@@ -113,25 +126,31 @@ def test_compiler_execution_plan_search_order_and_read_import_separation(tmp_pat
 
 def test_checker_execution_plan_is_distinct_from_compiler_plan(tmp_path: Path) -> None:
     """Checker plan must use trusted search order, shared libs, scoped HOME/TMPDIR, no sandbox."""
-    storage = SessionStorageLayout(root=tmp_path / "session")
-    slot = storage.slot_for(0, "ref-check")
-    toolchain = _fake_toolchain(tmp_path, with_mathlib=False)
+    checker_ws = CheckerWorkspace(root=tmp_path / "checker_run")
+    toolchain, runtime = _fake_toolchain(tmp_path, with_mathlib=False)
     policy = ResourcePolicy(timeout_seconds=30.0)
 
-    plan = ExecutionPlan.for_checker(slot=slot, toolchain=toolchain, policy=policy)
-    assert plan.cwd == toolchain.checker_dir
-    assert plan.search_paths == (toolchain.libdir, toolchain.checker_dir)
-    assert plan.home == slot.checker_home
-    assert plan.temporary == slot.checker_temporary
+    plan = ExecutionPlan.for_checker(
+        checker_ws=checker_ws,
+        toolchain=toolchain,
+        runtime=runtime,
+        policy=policy,
+    )
+    assert plan.cwd == runtime.checker_dir
+    assert plan.search_paths == (toolchain.libdir, runtime.checker_dir)
+    assert plan.home == checker_ws.home
+    assert plan.temporary == checker_ws.temporary
     assert plan.shared_lib_dir == toolchain.libdir
     assert plan.sandbox is None
     assert plan.mathlib_configured is False
     assert plan.failure_is_unverifiable is True
     assert plan.effective_timeout_seconds == 30.0
+    assert checker_ws.root in plan.redact_paths
+    assert runtime.checker_dir in plan.redact_paths
 
     env = plan.build_env()
-    assert env["HOME"] == str(slot.checker_home)
-    assert env["TMPDIR"] == str(slot.checker_temporary)
+    assert env["HOME"] == str(checker_ws.home)
+    assert env["TMPDIR"] == str(checker_ws.temporary)
     assert env["LD_LIBRARY_PATH"] == str(toolchain.libdir)
     assert env["DYLD_LIBRARY_PATH"] == str(toolchain.libdir)
 
@@ -139,7 +158,7 @@ def test_checker_execution_plan_is_distinct_from_compiler_plan(tmp_path: Path) -
 def test_sandbox_probe_plan_mirrors_compilation_isolation(tmp_path: Path) -> None:
     """Sandbox probe must exercise the same writable/read-only mounts as compilation."""
     workspace = CompilationWorkspace(root=tmp_path / "probe_ws")
-    toolchain = _fake_toolchain(tmp_path)
+    toolchain, _runtime = _fake_toolchain(tmp_path)
     policy = ResourcePolicy(timeout_seconds=60.0)
 
     plan = ExecutionPlan.for_sandbox_probe(
@@ -154,7 +173,7 @@ def test_sandbox_probe_plan_mirrors_compilation_isolation(tmp_path: Path) -> Non
     assert plan.sandbox.writable_dir == workspace.work
     assert plan.sandbox.ro_deps_dir == workspace.dependencies
     assert plan.sandbox.extra_ro_paths == (workspace.sources,)
-    assert plan.sandbox.sysroot == toolchain.sysroot
+    assert plan.sandbox.sysroot == toolchain.sysroot.resolve()
     assert plan.failure_is_unverifiable is True
     assert plan.effective_timeout_seconds == 15.0
 
@@ -162,7 +181,7 @@ def test_sandbox_probe_plan_mirrors_compilation_isolation(tmp_path: Path) -> Non
 def test_sandbox_wrappers_keep_sources_and_deps_readonly(tmp_path: Path) -> None:
     """Darwin Seatbelt and Linux bwrap must grant write access strictly to `workspace.work`."""
     workspace = CompilationWorkspace(root=tmp_path / "ws")
-    toolchain = _fake_toolchain(tmp_path, with_mathlib=True)
+    toolchain, _runtime = _fake_toolchain(tmp_path, with_mathlib=True)
     paths = SandboxPaths(
         writable_dir=workspace.work,
         ro_deps_dir=workspace.dependencies,
@@ -176,6 +195,15 @@ def test_sandbox_wrappers_keep_sources_and_deps_readonly(tmp_path: Path) -> None
     assert f'(subpath "{workspace.sources}")' in profile
     assert f'(subpath "{workspace.dependencies}")' in profile
 
+    # Control characters in paths must be rejected instead of breaking Seatbelt syntax.
+    bad_paths = SandboxPaths(
+        writable_dir=tmp_path / "bad\nws",
+        ro_deps_dir=workspace.dependencies,
+        sysroot=toolchain.sysroot,
+    )
+    with pytest.raises(ValueError, match="control character"):
+        macos_seatbelt_profile(bad_paths)
+
     bwrap_cmd = wrap_with_os_sandbox(
         ("lean", "--version"),
         paths=paths,
@@ -188,14 +216,14 @@ def test_sandbox_wrappers_keep_sources_and_deps_readonly(tmp_path: Path) -> None
     assert str(workspace.sources) in ro_binds
     assert str(workspace.dependencies) in ro_binds
     assert str(toolchain.sysroot.resolve()) in ro_binds
-    for lib in toolchain.library_paths:
+    for lib in paths.library_paths:
         assert str(lib) in ro_binds
 
 
 def test_sandbox_wrapper_fails_closed_when_unavailable(tmp_path: Path) -> None:
     """Missing OS sandbox must raise SANDBOX_UNAVAILABLE unless allow_unsandboxed=True."""
     workspace = CompilationWorkspace(root=tmp_path / "ws")
-    toolchain = _fake_toolchain(tmp_path)
+    toolchain, _runtime = _fake_toolchain(tmp_path)
     paths = SandboxPaths(
         writable_dir=workspace.work,
         ro_deps_dir=workspace.dependencies,
@@ -249,7 +277,7 @@ def test_planned_process_redacts_workspace_paths_in_diagnostics(tmp_path: Path) 
     """Compiler failure diagnostics must redact temporary workspace paths."""
     workspace = CompilationWorkspace(root=tmp_path / "secret_ws")
     workspace.initialize()
-    toolchain = _fake_toolchain(tmp_path)
+    toolchain, _runtime = _fake_toolchain(tmp_path)
     policy = ResourcePolicy(timeout_seconds=10.0, allow_unsandboxed=True)
     plan = ExecutionPlan.for_compilation(workspace=workspace, toolchain=toolchain, policy=policy)
     script = f"import sys; sys.stderr.write('boom at {workspace.sources}/Bad.lean'); sys.exit(1)"
@@ -336,48 +364,205 @@ def _write_entry(
     )
 
 
+def _manifest_for(
+    self_entries: tuple[OleanEntry, ...],
+    *,
+    dep_entries: tuple[OleanEntry, ...] = (),
+    build_digest: str = "build-digest-1",
+    checker_digest: str = "checker-v1",
+    role: LeanRole = LeanRole.PROOF,
+    entrypoint_module: str | None = None,
+) -> ExpectedBundleManifest:
+    identity = EvidenceIdentity(
+        artifact_digest="artifact-digest-1",
+        toolchain_digest="toolchain-digest-1",
+        mathlib_digest=None,
+        checker_digest=checker_digest,
+        compiler_flags=DEFAULT_COMPILER_FLAGS,
+        dependency_digests=tuple(entry.sha256 for entry in dep_entries),
+    )
+    ep = entrypoint_module or self_entries[-1].module
+    return ExpectedBundleManifest(
+        artifact_ref=ArtifactRef("a" * 64),
+        identity=identity,
+        build_digest=build_digest,
+        role=role,
+        declaration="p",
+        target_ref=None,
+        target_identity_digest=None,
+        target_declaration=None,
+        expected_dep_entries=tuple((entry.module, entry.sha256) for entry in dep_entries),
+        expected_self_modules=frozenset(entry.module for entry in self_entries),
+        entrypoint_module=ep,
+        transitive_assumptions=(),
+        assumption_decl_names=frozenset(),
+    )
+
+
 def test_validate_artifact_integrity_accepts_plain_and_module_system(tmp_path: Path) -> None:
-    """Integrity validation must accept valid plain and module-system compiled bundles."""
+    """Integrity validation must accept valid plain, module-system, and sealed bundles."""
     plain = _write_entry(tmp_path / "plain", "Pkg.Plain", with_companions=False)
     modsys = _write_entry(tmp_path / "modsys", "Pkg.Sub.ModSys", with_companions=True)
+    sealed = _write_entry(tmp_path / "sealed", "Pkg.Plain", body=b"sealed-olean")
+    counters = PipelineCounters()
 
+    plain_manifest = _manifest_for((plain,), role=LeanRole.STATEMENT)
     checked_plain = validate_artifact_integrity(
-        CompiledArtifactBundle(dep_oleans=(), self_oleans=(plain,))
+        CompiledBundle(
+            build_digest=plain_manifest.build_digest,
+            dep_oleans=(),
+            self_oleans=(plain,),
+            sealed_entrypoint=sealed,
+            sealed_checker_digest="checker-v1",
+        ),
+        plain_manifest,
+        require_sealed=True,
+        counters=counters,
     )
     assert checked_plain.self_oleans == (plain,)
+    assert checked_plain.sealed_entrypoint == sealed
+
+    modsys_manifest = _manifest_for((modsys,), dep_entries=(plain,))
     checked_modsys = validate_artifact_integrity(
-        CompiledArtifactBundle(dep_oleans=(plain,), self_oleans=(modsys,))
+        CompiledBundle(
+            build_digest=modsys_manifest.build_digest,
+            dep_oleans=(plain,),
+            self_oleans=(modsys,),
+        ),
+        modsys_manifest,
+        counters=counters,
     )
     assert checked_modsys.self_oleans == (modsys,)
+    assert counters.integrity_checks == 2
 
 
-def test_validate_artifact_integrity_rejects_corrupt_missing_and_non_adjacent_companions(
+def test_validate_artifact_integrity_rejects_tampered_unlisted_and_mismatched_bundles(
     tmp_path: Path,
 ) -> None:
-    """Corrupt, missing, non-adjacent companions, or mismatched paths must fail closed."""
+    """Corrupt, missing, zero-size, unlisted companions, or manifest mismatches must fail closed."""
     plain = _write_entry(tmp_path / "plain", "Pkg.Plain", with_companions=False)
     modsys = _write_entry(tmp_path / "modsys", "Pkg.Sub.ModSys", with_companions=True)
+    modsys_manifest = _manifest_for((modsys,))
+    plain_manifest = _manifest_for((plain,))
 
+    # 1. Tampered companion digest
     server_path = modsys.sidecars[0].path
     server_path.write_bytes(b"tampered")
-    with pytest.raises(VerificationFailure, match=r"\.server"):
-        validate_artifact_integrity(CompiledArtifactBundle(dep_oleans=(), self_oleans=(modsys,)))
+    with pytest.raises(ArtifactIntegrityError, match=r"\.server"):
+        validate_artifact_integrity(
+            CompiledBundle(
+                build_digest=modsys_manifest.build_digest, dep_oleans=(), self_oleans=(modsys,)
+            ),
+            modsys_manifest,
+        )
 
+    # 2. Missing companion file
     server_path.unlink()
-    with pytest.raises(VerificationFailure, match=r"\.server"):
-        validate_artifact_integrity(CompiledArtifactBundle(dep_oleans=(), self_oleans=(modsys,)))
+    with pytest.raises(ArtifactIntegrityError, match=r"\.server"):
+        validate_artifact_integrity(
+            CompiledBundle(
+                build_digest=modsys_manifest.build_digest, dep_oleans=(), self_oleans=(modsys,)
+            ),
+            modsys_manifest,
+        )
 
+    # 3. Non-adjacent companion file
     stray = tmp_path / "stray.olean.server"
     stray.write_bytes(b"sidecar-.server")
     bad_sidecar = OleanSidecar(".server", stray, file_sha256(stray), stray.stat().st_size)
     bad_entry = OleanEntry(plain.module, plain.path, plain.sha256, (bad_sidecar,), plain.size_bytes)
-    with pytest.raises(VerificationFailure, match="not adjacent"):
-        validate_artifact_integrity(CompiledArtifactBundle(dep_oleans=(), self_oleans=(bad_entry,)))
-
-    mismatched = OleanEntry("Pkg.OtherName", plain.path, plain.sha256, (), plain.size_bytes)
-    with pytest.raises(VerificationFailure, match="does not match"):
+    with pytest.raises(ArtifactIntegrityError, match="not adjacent"):
         validate_artifact_integrity(
-            CompiledArtifactBundle(dep_oleans=(), self_oleans=(mismatched,))
+            CompiledBundle(
+                build_digest=plain_manifest.build_digest, dep_oleans=(), self_oleans=(bad_entry,)
+            ),
+            plain_manifest,
+        )
+
+    # 4. Unlisted companion present on disk next to an entry claiming no sidecars
+    unlisted_companion = LeanModuleLayout.from_module_name(plain.module).companion_path(
+        tmp_path / "plain", ".server"
+    )
+    unlisted_companion.write_bytes(b"rogue-server-sidecar")
+    with pytest.raises(ArtifactIntegrityError, match="unlisted"):
+        validate_artifact_integrity(
+            CompiledBundle(
+                build_digest=plain_manifest.build_digest, dep_oleans=(), self_oleans=(plain,)
+            ),
+            plain_manifest,
+        )
+    unlisted_companion.unlink()
+
+    # 5. Zero-byte declared size must not bypass size validation
+    zero_size_entry = OleanEntry(plain.module, plain.path, plain.sha256, (), size_bytes=0)
+    with pytest.raises(ArtifactIntegrityError, match="invalid expected size"):
+        validate_artifact_integrity(
+            CompiledBundle(
+                build_digest=plain_manifest.build_digest,
+                dep_oleans=(),
+                self_oleans=(zero_size_entry,),
+            ),
+            plain_manifest,
+        )
+
+    # 6. Mismatched module name vs path
+    mismatched = OleanEntry("Pkg.OtherName", plain.path, plain.sha256, (), plain.size_bytes)
+    mismatched_manifest = _manifest_for((mismatched,))
+    with pytest.raises(ArtifactIntegrityError, match="does not match"):
+        validate_artifact_integrity(
+            CompiledBundle(
+                build_digest=mismatched_manifest.build_digest,
+                dep_oleans=(),
+                self_oleans=(mismatched,),
+            ),
+            mismatched_manifest,
+        )
+
+    # 7. Wrong build_digest
+    with pytest.raises(ArtifactIntegrityError, match="build digest"):
+        validate_artifact_integrity(
+            CompiledBundle(build_digest="wrong-digest", dep_oleans=(), self_oleans=(plain,)),
+            plain_manifest,
+        )
+
+    # 8. Missing/extra self modules vs manifest
+    extra_manifest = _manifest_for((plain, _write_entry(tmp_path / "extra", "Pkg.Extra")))
+    with pytest.raises(ArtifactIntegrityError, match="self modules do not match"):
+        validate_artifact_integrity(
+            CompiledBundle(
+                build_digest=extra_manifest.build_digest, dep_oleans=(), self_oleans=(plain,)
+            ),
+            extra_manifest,
+        )
+
+    # 9. Wrong upstream (module, sha256)
+    other_dep = _write_entry(tmp_path / "other_dep", "Pkg.Dep", body=b"dep-v1")
+    wrong_dep_manifest = _manifest_for((plain,), dep_entries=(other_dep,))
+    tampered_dep = _write_entry(tmp_path / "tampered_dep", "Pkg.Dep", body=b"dep-v2")
+    with pytest.raises(ArtifactIntegrityError, match="dependency modules"):
+        validate_artifact_integrity(
+            CompiledBundle(
+                build_digest=wrong_dep_manifest.build_digest,
+                dep_oleans=(tampered_dep,),
+                self_oleans=(plain,),
+            ),
+            wrong_dep_manifest,
+        )
+
+    # 10. Sealed entrypoint produced by an older checker digest must be rejected
+    sealed = _write_entry(tmp_path / "sealed2", "Pkg.Plain", body=b"sealed-v1")
+    v2_manifest = _manifest_for((plain,), role=LeanRole.STATEMENT, checker_digest="checker-v2")
+    with pytest.raises(ArtifactIntegrityError, match="different checker"):
+        validate_artifact_integrity(
+            CompiledBundle(
+                build_digest=v2_manifest.build_digest,
+                dep_oleans=(),
+                self_oleans=(plain,),
+                sealed_entrypoint=sealed,
+                sealed_checker_digest="checker-v1",
+            ),
+            v2_manifest,
+            require_sealed=True,
         )
 
 

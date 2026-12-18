@@ -24,8 +24,10 @@ from discovery_net.verification.certificates import (
     VerificationFailure,
 )
 from discovery_net.verification.workspace import (
+    CheckerWorkspace,
     CompilationWorkspace,
     SessionStorageLayout,
+    checker_workspace,
     compilation_workspace,
 )
 
@@ -58,30 +60,59 @@ def test_workspace_derived_paths_and_containment(tmp_path: Path) -> None:
 
 
 def test_session_storage_layout_and_trusted_slots_stay_distinct(tmp_path: Path) -> None:
-    """Trusted session storage slots must separate compiled, sealed, and checker paths."""
+    """Trusted session storage slots must key deterministically by evidence identity."""
     storage = SessionStorageLayout(root=tmp_path / "session")
     storage.prepare()
     assert storage.trusted_oleans_dir.is_dir()
+    assert storage.checker_runs_dir.is_dir()
 
-    slot_a = storage.slot_for(0, "artifact-ref-aaaa1111")
-    slot_b = storage.slot_for(1, "artifact-ref-bbbb2222")
+    slot_a = storage.slot_for_identity("a" * 64)
+    slot_b = storage.slot_for_identity("b" * 64)
+    assert slot_a == storage.slot_for_identity("a" * 64)
     assert slot_a.root != slot_b.root
-    assert slot_a.checker_work_dir != slot_b.checker_work_dir
     assert slot_a.compiled_dir == slot_a.root / "compiled"
     assert slot_a.sealed_dir == slot_a.root / "sealed"
-    assert slot_a.checker_home == slot_a.checker_work_dir / "checker_home"
-    assert slot_a.checker_temporary == slot_a.checker_work_dir / "checker_tmp"
-    assert slot_a.checker_request_path == slot_a.checker_work_dir / "checker_request.json"
-    assert slot_a.checker_response_path == slot_a.checker_work_dir / "checker_response.json"
-    assert slot_a.verified_deps_dir == slot_a.checker_work_dir / "verified_deps_for_seal"
 
     layout = LeanModuleLayout.from_source_path("Pkg/Stmt.lean")
     assert slot_a.sealed_olean_path(layout) == slot_a.sealed_dir / "Pkg" / "Stmt.olean"
     slot_a.prepare()
-    slot_a.prepare_checker_dirs()
     assert slot_a.root.is_dir()
-    assert slot_a.checker_home.is_dir()
-    assert slot_a.checker_temporary.is_dir()
+
+    with pytest.raises(ValueError, match="alphanumeric"):
+        storage.slot_for_identity("!!!")
+
+
+def test_checker_workspace_lifecycle_is_ephemeral_and_isolated(tmp_path: Path) -> None:
+    """Ephemeral checker workspaces must create distinct roots and clean up after errors."""
+    parent = tmp_path / "checker_runs"
+    with (
+        checker_workspace(parent_dir=parent) as ws_a,
+        checker_workspace(parent_dir=parent) as ws_b,
+    ):
+        assert isinstance(ws_a, CheckerWorkspace)
+        assert ws_a.root != ws_b.root
+        assert ws_a.home.is_dir()
+        assert ws_a.temporary.is_dir()
+        assert ws_a.verified_deps_dir.is_dir()
+        assert ws_a.sealed_staging_dir.is_dir()
+        assert ws_a.request_path == ws_a.root / "checker_request.json"
+        assert ws_a.response_path == ws_a.root / "checker_response.json"
+        ws_a.response_path.write_text('{"ok": true}', encoding="utf-8")
+        assert not ws_b.response_path.exists()
+        root_a, root_b = ws_a.root, ws_b.root
+
+    assert not root_a.exists()
+    assert not root_b.exists()
+
+    failed_root: list[Path] = []
+    with (
+        pytest.raises(RuntimeError, match="checker failed"),
+        checker_workspace(parent_dir=parent) as ws_fail,
+    ):
+        failed_root.append(ws_fail.root)
+        raise RuntimeError("checker failed")
+    assert len(failed_root) == 1
+    assert not failed_root[0].exists()
 
 
 def test_concurrent_workspaces_remain_isolated(tmp_path: Path) -> None:
@@ -112,7 +143,7 @@ def test_workspace_cleans_up_on_success_and_keeps_trusted_output(tmp_path: Path)
     """Workspace teardown must remove temporary roots while keeping copied trusted outputs."""
     storage = SessionStorageLayout(root=tmp_path / "session")
     storage.prepare()
-    slot = storage.slot_for(0, "ref-1")
+    slot = storage.slot_for_identity("1" * 64)
     slot.prepare()
     layout = LeanModuleLayout.from_source_path("Pkg/Mod.lean")
     src = (SourceFile(path="Pkg/Mod.lean", content="def x := 1\n"),)
@@ -170,7 +201,7 @@ def test_workspace_cleans_up_on_partial_initialization_failure(tmp_path: Path) -
     src = (SourceFile(path="Main.lean", content="def x := 1\n"),)
 
     with (
-        pytest.raises(FileNotFoundError),
+        pytest.raises(VerificationFailure, match="regular olean"),
         compilation_workspace(src, (missing_dep,), parent_dir=parent),
     ):
         pytest.fail("workspace should not yield when dependency staging fails")
@@ -244,6 +275,21 @@ def test_permission_helpers_do_not_follow_untrusted_symlinks(tmp_path: Path) -> 
     set_tree_writable(tree)
     assert stat.S_IMODE(external.stat().st_mode) == 0o400
     assert stat.S_IMODE(regular.stat().st_mode) == 0o644
+
+
+def test_workspace_cleanup_handles_chmod_000_subdirectories(tmp_path: Path) -> None:
+    """Untrusted code creating a `0o000` subdirectory in `work` must not break cleanup."""
+    src = (SourceFile(path="Main.lean", content="def x := 1\n"),)
+    with compilation_workspace(src, (), parent_dir=tmp_path) as workspace:
+        ws_root = workspace.root
+        locked_dir = workspace.output / "locked_subdir"
+        locked_dir.mkdir()
+        inner_file = locked_dir / "trapped.txt"
+        inner_file.write_text("cannot trap cleanup", encoding="utf-8")
+        os.chmod(inner_file, 0o000)
+        os.chmod(locked_dir, 0o000)
+
+    assert not ws_root.exists()
 
 
 def test_copy_regular_file_nofollow_rejects_symlinks_and_avoids_fd_leaks(tmp_path: Path) -> None:

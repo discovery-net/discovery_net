@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from discovery_net.verification.certificates import (
     ContributionLookup,
+    ContributionSource,
     FailureKind,
     ResourcePolicy,
     VerificationResult,
@@ -13,7 +14,7 @@ from discovery_net.verification.certificates import (
 )
 
 if TYPE_CHECKING:
-    from discovery_net.verification.lean4 import ContributionSource, LeanVerifier
+    from discovery_net.verification.lean4 import LeanVerifier
 
 __all__ = [
     "ContributionLookup",
@@ -27,8 +28,8 @@ __all__ = [
 
 
 def __getattr__(name: str) -> object:
-    if name in {"ContributionSource", "LeanVerifier"}:
+    if name == "LeanVerifier":
         from discovery_net.verification import lean4
 
-        return getattr(lean4, name)
+        return lean4.LeanVerifier
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

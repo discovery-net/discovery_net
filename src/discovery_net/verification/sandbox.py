@@ -36,6 +36,17 @@ class SandboxPaths:
     library_paths: tuple[Path, ...] = ()
     extra_ro_paths: tuple[Path, ...] = ()
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "writable_dir", self.writable_dir.resolve())
+        object.__setattr__(self, "ro_deps_dir", self.ro_deps_dir.resolve())
+        object.__setattr__(self, "sysroot", self.sysroot.resolve())
+        object.__setattr__(
+            self, "library_paths", tuple(path.resolve() for path in self.library_paths)
+        )
+        object.__setattr__(
+            self, "extra_ro_paths", tuple(path.resolve() for path in self.extra_ro_paths)
+        )
+
 
 def wrap_with_os_sandbox(
     args: tuple[str, ...],
@@ -132,7 +143,10 @@ def _append_system_mount(bwrap_args: list[str], system_path: str) -> None:
 
 
 def _seatbelt_quote(path: Path) -> str:
-    escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    raw = str(path)
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"unsafe control character in sandbox path: {raw!r}")
+    escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
 

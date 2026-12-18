@@ -1,73 +1,92 @@
-# Lean Verification Pipeline Architecture
+# Lean Verification Engine Architecture
 
-This document maps the internal pipeline, trust boundaries, and module ownership of `discovery_net.verification` (tracking [#130](https://github.com/discovery-net/discovery_net/issues/130), [#105](https://github.com/discovery-net/discovery_net/issues/105), and [#69](https://github.com/discovery-net/discovery_net/issues/69)).
+This document describes the clean-room architecture, trust boundaries, stage contracts, and module ownership of `discovery_net.verification` (tracking [#130](https://github.com/discovery-net/discovery_net/issues/130), [#105](https://github.com/discovery-net/discovery_net/issues/105), and [#69](https://github.com/discovery-net/discovery_net/issues/69)).
 
-All verification outcomes produced by this package are **off-consensus local evidence**. Canonical wire bytes, signed artifact identities, graph grammar validation, transaction acceptance, ledger replay, and application hashes are untouched.
+All outcomes produced by this package are **off-consensus local evidence**. Canonical wire bytes, signed artifact identities, consensus grammar validation, transaction acceptance, deterministic ledger replay, and application hashes remain untouched.
 
 ## Pipeline flow
 
 ```mermaid
 flowchart TD
-    A[Signed contribution + ContributionLookup / LedgerSnapshot] --> B[closure.check_closure_invariants]
-    B --> C[lean4.resolve_evidence_identity]
-    C --> D{Eligible cached VerifiedNode?}
-    D -->|Match: identical EvidenceIdentity| R[Reuse VerifiedNode without workspace allocation]
-    D -->|Miss or explicit source reproduction| E[workspace.compilation_workspace]
-    E --> F[execution.ExecutionPlan.for_compilation]
-    F --> G[compiler.compile_artifact_files]
-    G --> H[artifacts.validate_artifact_integrity]
-    H -->|IntegrityCheckedArtifact| I[execution.ExecutionPlan.for_checker]
-    I --> J[checker.replay_artifact]
-    J --> K[VerifiedNode with EvidenceIdentity]
-    K --> L[lean4 assumption discharge & VerificationResult]
+    S["Signed contribution + ContributionSource"] --> N["planner.normalize_snapshot → VerificationSnapshot"]
+    N --> P["planner.plan_closure (iterative O(V + E)) → VerificationPlan"]
+    P --> I["evidence.resolve_plan_identities → EvidenceIdentity + build_digest"]
+    I --> R{"EvidenceStore lookup (unless reproduce_from_source)"}
+
+    R -->|"Certificate hit (exact EvidenceIdentity)"| CERT["LocalCertificate (0 compile, 0 replay, 0 workspace)"]
+    R -->|"Compiled bundle hit (same build_digest, new checker)"| INT["artifacts.validate_artifact_integrity (manifest-bound)"]
+    R -->|"Miss or explicit source reproduction"| COMP["compiler.compile_artifact_files (CompilationWorkspace + OS sandbox)"]
+
+    COMP --> INT
+    INT -->|"IntegrityCheckedBundle"| REP["checker.replay_certificate (ephemeral CheckerWorkspace)"]
+    REP --> CERT
+
+    CERT --> EV["evaluator.evaluate(snapshot, certificates, attempts, target_ref)"]
+    EV -->|"demands empty or budget exhausted"| RES["VerificationResult"]
+    EV -->|"EvidenceDemand (open statement witness)"| EXT["plan.extend(witness_ref) → acquire witness"]
+    EXT --> I
 ```
 
 ### Tracing the four execution paths
 
-1. **Cold build (source reproduction):** `LeanVerifier._compile_and_verify_node` validates the closure (`closure.py`), resolves `EvidenceIdentity` (`lean4.resolve_evidence_identity`), and calls `compile_and_verify_artifact`. That allocates a disposable `CompilationWorkspace`, compiles each ordered `.lean` file under `ExecutionPlan.for_compilation`, copies regular outputs into a `TrustedArtifactSlot`, validates them with `validate_artifact_integrity`, and runs `replay_artifact` under `ExecutionPlan.for_checker`.
-2. **In-session certificate hit:** Before allocating a workspace, `_try_reuse_cached_node` verifies that the cached `VerifiedNode.evidence_identity` matches the newly resolved `EvidenceIdentity` (signed artifact inputs, toolchain, Mathlib fingerprint, checker digest, compiler flags, and upstream identities). If compatible, the node is returned immediately with zero workspace allocations, compiler invocations, or kernel replays. If the checker digest or any semantic input changed, reuse is rejected fail-closed.
-3. **Compiled-file validation & independent kernel replay:** A caller holding compiled `.olean` files (such as a future persistent artifact cache or independent auditor) validates layout, regular file types, companion adjacency (`.olean.server`, `.olean.private`), sizes, and SHA-256 digests via `artifacts.validate_artifact_integrity(bundle)` without invoking Lean. Passing integrity yields an `IntegrityCheckedArtifact` (file authenticity only, not mathematical truth), which is passed directly to `checker.replay_artifact(...)` without importing or calling `compiler.py`.
-4. **Explicit source reproduction:** Calling `compile_and_verify_artifact(SourceReproductionRequest(...))` always compiles pinned source in a fresh `CompilationWorkspace`, runs `validate_artifact_integrity`, and runs `replay_artifact` without consulting any cached verdict.
+1. **Eligible certificate hit:** `LeanVerifier.verify` normalizes the source into a `VerificationSnapshot`, builds the required closure once via `plan_closure`, resolves `EvidenceIdentity` and `build_digest` via `resolve_plan_identities`, and checks `EvidenceStore.lookup_certificate`. On an exact match (same artifact, upstream identities, Lean version, Mathlib fingerprint, checker digest, and compiler flags) when all referenced artifacts remain present in the snapshot, the `LocalCertificate` is reused with **zero compilation, zero kernel replay, zero workspace allocation, and zero checker build**.
+2. **Compiled bundle reuse (e.g., checker upgrade):** Because `EvidenceIdentity` includes `checker_digest` while `build_digest` intentionally excludes `checker_digest` and `target`, upgrading the trusted kernel checker misses `LocalCertificate` but hits `CompiledBundle` in `EvidenceStore`. The coordinator validates the bundle against the newly derived `ExpectedBundleManifest` via `validate_artifact_integrity` and runs `replay_certificate` under the new checker with **zero Lean compilation and zero compilation workspace allocation**. If a cached bundle fails integrity validation on disk, it is evicted once and rebuilt cleanly from source; fresh build integrity failures stop immediately without retrying.
+3. **Cold build / explicit source reproduction:** Missing both caches—or calling `LeanVerifier.verify(..., reproduce_from_source=True)` or `evidence.compile_and_verify(SourceBuildRequest(...))`—allocates a fresh `CompilationWorkspace`, compiles ordered `.lean` files under `ExecutionPlan.for_compilation` (OS-sandboxed), copies regular outputs without following symlinks into a content-keyed `TrustedArtifactSlot`, validates them against `ExpectedBundleManifest` via `validate_artifact_integrity`, and replays them in an ephemeral `CheckerWorkspace` via `replay_certificate`.
+4. **Pure mathematical evaluation and demand-driven candidate acquisition:** Once the required closure has local evidence, the coordinator invokes `evaluator.evaluate(snapshot, certificates, attempts, target_ref)`—a 100% pure deterministic Horn-clause fixed-point evaluator with zero filesystem, subprocess, Lean, cache, or clock access. If an open `STATEMENT` (target or assumption) still has unevaluated candidate witnesses (`PROOF` or `REFUTATION`), `evaluate` returns ordered `EvidenceDemand` items; the coordinator transactionally extends the `VerificationPlan` via `plan.extend(witness_ref)`, acquires only the demanded closure, and re-runs `evaluate` until settled or bounded.
 
 ## Execution configuration vs. evidence identity
 
-| Concern | Owner | Invalidates mathematical evidence? |
+| Concern | Owner | Invalidates `EvidenceIdentity`? | Invalidates `build_digest`? |
+| --- | --- | --- | --- |
+| Temporary workspace root, `HOME`, `TMPDIR`, redaction paths | `CompilationWorkspace`, `CheckerWorkspace`, `ExecutionPlan` | No | No |
+| Per-attempt timeout, overall deadline, closure caps, worker ID | `ResourcePolicy`, `ExecutionPlan` | No (operational failure yields `UNVERIFIABLE`, never cached) | No |
+| Signed artifact (`kind`, `LeanSpec`, file contents) | `contribution_evidence_digest` | Yes | Yes |
+| Pinned Lean toolchain version | `EnvironmentFingerprint.toolchain_digest` | Yes | Yes |
+| Pinned Mathlib revision and packages | `EnvironmentFingerprint.mathlib_digest` | Yes | Yes |
+| Semantic compiler flags (`DEFAULT_COMPILER_FLAGS`) | `EnvironmentFingerprint.compiler_flags` | Yes | Yes |
+| Upstream dependencies and assumptions | `ResolvedIdentities` | Yes | Yes |
+| Target statement identity | `EvidenceIdentity.dependency_digests` | Yes | No (re-checked during kernel replay) |
+| Trusted kernel checker source digest | `EnvironmentFingerprint.checker_digest` | Yes | No (enables re-replay without recompiling) |
+
+## Layered module ownership (strictly acyclic DAG)
+
+Dependencies flow strictly downward from Layer 7 to Layer 0. `tools/import_policy.py` enforces that `discovery_net.verification` never imports `entrypoints`, `inspector`, `research`, `graphql`, `indexing`, `node`, or `wire`, and runtime import-boundary tests additionally verify that importing `discovery_net.verification` does not load `discovery_net.ledger` or `grpc`.
+
+| Layer | Module | Single authoritative owner for |
 | --- | --- | --- |
-| Temporary workspace root, `HOME`, `TMPDIR`, redaction paths | `CompilationWorkspace`, `ExecutionPlan` | No |
-| Per-attempt timeout override, overall deadline, resource caps | `ResourcePolicy`, `ExecutionPlan` | No (incomplete attempts yield `UNVERIFIABLE`, never `FAILED`) |
-| Signed artifact (`kind`, `LeanSpec`, file contents) | `EvidenceIdentity.artifact_digest` | Yes |
-| Pinned Lean toolchain version | `EvidenceIdentity.toolchain_digest` | Yes |
-| Pinned Mathlib revision and packages | `EvidenceIdentity.mathlib_digest` | Yes |
-| Trusted kernel checker source digest | `EvidenceIdentity.checker_digest` | Yes |
-| Semantic compiler flags (`DEFAULT_COMPILER_FLAGS`) | `EvidenceIdentity.compiler_flags` | Yes |
-| Role-aware upstream dependencies, assumptions, and target | `EvidenceIdentity.dependency_digests` | Yes |
+| L0 | `certificates.py` | Pure immutable DTOs (`VerificationResult`, `EnvironmentFingerprint`, `EvidenceIdentity`, `ExpectedBundleManifest`, `CompiledBundle`, `IntegrityCheckedBundle`, `LocalCertificate`, `AttemptRecord`, `OleanEntry`, `ResourcePolicy`, `PipelineCounters`, `FailureKind`, `ArtifactIntegrityError`) and structural `ContributionSource` protocols. Zero I/O or subprocesses. |
+| L1 | `_mathlib.py` | Pinned Mathlib installation validation, library roots, reserved namespaces, and fail-closed semantic fingerprint. |
+| L1 | `_checker_source.py` | Trusted Lean kernel checker source loading (`_discovery_verify.lean` and runner wrapper). |
+| L2 | `artifacts.py` | `LeanModuleLayout`, manifest-bound `validate_artifact_integrity` (single-fd `O_RDONLY \| O_NOFOLLOW` + `fstat` + SHA-256 + unlisted disk companion audit), digest-deduped `collect_upstream_oleans`, `materialize_oleans`, `copy_regular_file_nofollow`, and symlink-safe tree permission helpers (handling `0o000` subdirs). |
+| L2 | `sandbox.py` | `SandboxPaths` (with resolved `library_paths` and control-character rejection) and OS sandbox wrapping (macOS Seatbelt / Linux `bwrap`), failing closed unless `allow_unsandboxed=True`. |
+| L2 | `process_limits.py` | `ProcessRunRequest`, wall/deadline clamping, diagnostic path redaction, subprocess execution, and process-group teardown. |
+| L3 | `workspace.py` | `CompilationWorkspace`, `compilation_workspace()`, ephemeral `CheckerWorkspace`, `checker_workspace()`, and content-keyed `SessionStorageLayout` / `TrustedArtifactSlot`. |
+| L3 | `execution.py` | Role-specific `ExecutionPlan` (`for_compilation`, `for_checker`, `for_sandbox_probe`) and `run_planned_process`. Keeps filesystem readability separate from `LEAN_PATH` importability and keeps compiler execution isolated from checker directories. |
+| L4 | `toolchain.py` | Three-stage lazy discovery: `identify_lean_version` / `identify_environment` (cheap metadata), `resolve_toolchain_paths`, `build_checker_runtime` (lazy, skipped on certificate hits), and `ensure_sandbox_probed`. |
+| L4 | `compiler.py` | Iterative intra-artifact import ordering (`order_artifact_lean_files`), output symlink checks, and isolated compilation into trusted slots. |
+| L4 | `checker.py` | Manifest-bound `replay_certificate` (environment/target binding, ephemeral `checker_workspace()`, strict response schema validation, statement sealing). Never imports `compiler.py`. |
+| L5 | `planner.py` | 100% pure `VerificationSnapshot`, `normalize_snapshot`, iterative `O(V + E)` `plan_closure`, and atomic transactional `VerificationPlan.extend()`. Zero filesystem, subprocess, or `artifacts.py` imports. |
+| L5 | `evaluator.py` | 100% pure iterative Horn-clause fixed-point `evaluate(snapshot, certificates, attempts, target_ref) -> EvaluationOutcome(result, demands)`. Zero filesystem, subprocess, cache, or clock dependencies. |
+| L5 | `evidence.py` | `ResolvedIdentities`, `resolve_plan_identities`, `build_expected_manifest`, positive-only `EvidenceStore`, and standalone `compile_and_verify`. |
+| L6 | `lean4.py` | Thin public `LeanVerifier` compatibility facade, `_LazyEnvironment`, `VerifierRuntime` injection hooks, iterative upstream bundle acquisition, and demand-driven evaluation loop. |
+| L7 | `__init__.py` | Stable public SDK re-exports (`__all__`). |
 
-## Module ownership and dependency direction
+## Where to make future changes
 
-Dependencies flow strictly downward (acyclic):
-
-| Module | Single authoritative owner for |
+| Question | Exact module and entry point |
 | --- | --- |
-| `certificates.py` | Immutable result/evidence types (`VerificationResult`, `EvidenceIdentity`, `VerifiedNode`, `OleanEntry`, `ResourcePolicy`, `PipelineCounters`, `FailureKind`). Zero subprocess, SQLite, or filesystem I/O. |
-| `_mathlib.py` | Pinned Mathlib revision verification, library roots, reserved namespaces, and path-independent semantic fingerprint. |
-| `artifacts.py` | `LeanModuleLayout` (module ↔ `.lean`/`.olean`/`.olean.server`/`.olean.private`), `validate_artifact_integrity`, `CompiledArtifactBundle` → `IntegrityCheckedArtifact`, `collect_upstream_oleans`, `materialize_oleans`, `copy_regular_file_nofollow`, and symlink-safe tree permission helpers. |
-| `sandbox.py` | `SandboxPaths` and host OS sandbox wrapping (macOS Seatbelt / Linux `bwrap`), failing closed unless `allow_unsandboxed=True`. |
-| `process_limits.py` | `ProcessRunRequest`, wall/CPU deadline clamping, subprocess execution, diagnostic path redaction, and process-group teardown. |
-| `workspace.py` | `CompilationWorkspace`, `compilation_workspace()` lifecycle context manager (allocation, staging, read-only input lock, symlink-safe restore, guaranteed cleanup), `SessionStorageLayout`, and `TrustedArtifactSlot`. |
-| `execution.py` | Role-specific `ExecutionPlan` (`for_compilation`, `for_checker`, `for_sandbox_probe`) and `run_planned_process`. Keeps filesystem readability independent of `LEAN_PATH` import eligibility. |
-| `toolchain.py` | Lazy Lean/Mathlib discovery, `compute_checker_digest`, OS sandbox probe, and trusted kernel checker build. |
-| `closure.py` | Iterative closure invariant checks (cycles, pinned toolchain parity, module collisions, reserved Mathlib roots). |
-| `compiler.py` | Intra-artifact topological compile ordering and isolated module compilation into trusted output directories. |
-| `checker.py` | Typed checker payloads, `replay_artifact` (including statement sealing), and structured response parsing. Does not import `compiler.py`. |
-| `lean4.py` | Public `LeanVerifier` compatibility facade, `resolve_evidence_identity`, `compile_and_verify_artifact`, and assumption-discharge orchestration. |
-
-## Stage instrumentation
-
-`PipelineCounters` provides lightweight, zero-dependency operation counts (`closure_visits`, `session_cache_hits`, `workspace_allocations`, `compiler_invocations`, `integrity_checks`, `kernel_replays`) so tests and future performance investigations can inspect work per stage independently of wall-clock latency.
+| Where would I change dependency validation? | `planner.py` (`_validate_node_inputs`, `_validate_edge`, `_register_namespaces`, `plan_closure`) |
+| Where would I add a new resource limit? | `certificates.py` (`ResourcePolicy`, `FailureKind`) + enforcement in `planner.py` (graph caps) or `process_limits.py` / `sandbox.py` (process/OS limits) |
+| Where would I implement persistent caching? | `evidence.py` (`EvidenceStore` backed by SQLite/disk) + `workspace.py` (`SessionStorageLayout` persistent root) |
+| Where would I invalidate a certificate? | `certificates.py` (`EVIDENCE_SCHEMA_VERSION`, `EvidenceIdentity`) or `evidence.py` (`EvidenceStore.lookup_certificate`, `resolve_identities`) |
+| Where would I independently replay an artifact? | `artifacts.py` (`validate_artifact_integrity`) followed by `checker.py` (`replay_certificate`) — zero compiler dependency |
+| Where would I change mathematical inference? | `evaluator.py` (`evaluate`, `_compute_graph_state`, `_synthesize_result`, `_collect_demands`) |
+| Where would I introduce parallel execution? | `lean4.py` (`_acquire_refs` executing independent topological levels from `VerificationPlan` into distinct `CompilationWorkspace` / `CheckerWorkspace` instances) |
+| Where would I investigate repeated work? | `certificates.py` (`PipelineCounters.as_dict()`) injected via `VerifierRuntime(counters=...)` |
 
 ## Downstream PR scope
 
-The following `#130` / `#69` capabilities intentionally build on top of this foundation in subsequent PRs rather than living speculatively here:
-- Bounded subprocess streams, memory/PID/tmpfs/cgroup v2 enforcement, separately sandboxed kernel checker, and live Linux CI (next runtime-limits PR).
-- Persistent local certificate store, compiled-bundle `.olean` cache, and pure fixed-point assumption evaluation (certificates/evaluation and cache PRs).
-- Fair candidate scheduling, background worker pool, and read-only cached status queries (workers PR).
+The following `#130` and `#69` follow-ups intentionally remain for dedicated subsequent PRs rather than adding speculative abstractions here:
+- Bounded stdout/stderr streams, memory/PID/tmpfs/cgroup v2 enforcement, separately sandboxed kernel checker execution, and live Linux `bwrap` CI (`#69`).
+- Persistent local certificate and compiled-bundle cache with disk eviction and integrity checks (`#130`).
+- Fair candidate scheduling, bounded background verification worker pools, parallel branch execution, and read-only verification status queries (`#130`).

@@ -1,4 +1,4 @@
-"""Lean source compilation ordering and isolated module compilation orchestration."""
+"""Iterative intra-artifact Lean compilation ordering and isolated compilation."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from discovery_net.verification.certificates import (
     VerificationFailure,
 )
 from discovery_net.verification.execution import ExecutionPlan, run_planned_process
-from discovery_net.verification.toolchain import ToolchainInfo
+from discovery_net.verification.toolchain import ToolchainPaths
 from discovery_net.verification.workspace import CompilationWorkspace, compilation_workspace
 
 _IMPORT_LINE_RE: Final = re.compile(
@@ -36,11 +36,16 @@ class _VisitState(Enum):
     VISITED = auto()
 
 
+class _FramePhase(Enum):
+    ENTER = auto()
+    EXIT = auto()
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CompileContext:
     """Inputs required to compile one artifact's Lean files into trusted storage."""
 
-    toolchain: ToolchainInfo
+    toolchain: ToolchainPaths
     policy: ResourcePolicy
     deadline: float | None
     timeout_override: float | None = None
@@ -62,37 +67,66 @@ def order_artifact_lean_files(
     lean_files: tuple[SourceFile, ...],
     entrypoint: str,
 ) -> tuple[str, ...]:
-    """Return a deterministic topological compile order placing `entrypoint` last."""
+    """Return an iterative deterministic topological compile order placing `entrypoint` last."""
     deps = _intra_artifact_dependencies(lean_files, entrypoint)
-    state: dict[str, _VisitState] = {}
+    if entrypoint not in deps:
+        raise VerificationFailure(f"entrypoint '{entrypoint}' is missing from artifact Lean files")
+    visit_states: dict[str, _VisitState] = {}
     order: list[str] = []
+    roots = [*(f.path for f in lean_files if f.path != entrypoint), entrypoint]
+    for root in roots:
+        _visit_iterative(root, deps, visit_states, order)
+    return tuple(order)
 
-    def visit(path: str) -> None:
-        current = state.get(path, _VisitState.UNVISITED)
+
+def _visit_iterative(
+    start: str,
+    deps: dict[str, tuple[str, ...]],
+    visit_states: dict[str, _VisitState],
+    order: list[str],
+) -> None:
+    if visit_states.get(start, _VisitState.UNVISITED) is _VisitState.VISITED:
+        return
+    stack: list[tuple[str, _FramePhase]] = [(start, _FramePhase.ENTER)]
+    while stack:
+        path, phase = stack.pop()
+        if phase is _FramePhase.EXIT:
+            visit_states[path] = _VisitState.VISITED
+            order.append(path)
+            continue
+        current = visit_states.get(path, _VisitState.UNVISITED)
+        if current is _VisitState.VISITED:
+            continue
         if current is _VisitState.VISITING:
             raise VerificationFailure(f"cyclic intra-artifact Lean import involving '{path}'")
-        if current is _VisitState.VISITED:
-            return
-        state[path] = _VisitState.VISITING
-        for dep_path in deps[path]:
-            visit(dep_path)
-        state[path] = _VisitState.VISITED
-        order.append(path)
+        visit_states[path] = _VisitState.VISITING
+        stack.append((path, _FramePhase.EXIT))
+        _push_unvisited_deps(stack, deps[path], visit_states)
 
-    for source_file in lean_files:
-        if source_file.path != entrypoint:
-            visit(source_file.path)
-    visit(entrypoint)
-    return tuple(order)
+
+def _push_unvisited_deps(
+    stack: list[tuple[str, _FramePhase]],
+    dep_paths: tuple[str, ...],
+    visit_states: dict[str, _VisitState],
+) -> None:
+    for dep_path in reversed(dep_paths):
+        dep_state = visit_states.get(dep_path, _VisitState.UNVISITED)
+        if dep_state is _VisitState.VISITING:
+            raise VerificationFailure(f"cyclic intra-artifact Lean import involving '{dep_path}'")
+        if dep_state is _VisitState.UNVISITED:
+            stack.append((dep_path, _FramePhase.ENTER))
 
 
 def _intra_artifact_dependencies(
     lean_files: tuple[SourceFile, ...],
     entrypoint: str,
 ) -> dict[str, tuple[str, ...]]:
-    mod_to_path = {
-        LeanModuleLayout.from_source_path(f.path).module_name: f.path for f in lean_files
-    }
+    mod_to_path: dict[str, str] = {}
+    for source_file in lean_files:
+        module = LeanModuleLayout.from_source_path(source_file.path).module_name
+        if module in mod_to_path:
+            raise VerificationFailure(f"duplicate Lean module '{module}' in artifact files")
+        mod_to_path[module] = source_file.path
     deps: dict[str, tuple[str, ...]] = {}
     for source_file in lean_files:
         local_deps = tuple(
@@ -166,7 +200,7 @@ def _compile_single_file(
     context: CompileContext,
 ) -> OleanEntry:
     src_file = workspace.source_file(layout)
-    out_olean = workspace.output_olean(layout)
+    out_olean = _safe_output_olean_path(workspace, layout)
     out_olean.parent.mkdir(parents=True, exist_ok=True)
     compiler_args = (
         context.toolchain.lean_exe,
@@ -189,6 +223,22 @@ def _compile_single_file(
         out_dir=workspace.output,
         trusted_out_dir=trusted_out_dir,
     )
+
+
+def _safe_output_olean_path(workspace: CompilationWorkspace, layout: LeanModuleLayout) -> Path:
+    current = workspace.output
+    for part in layout.olean_rel_path.parts:
+        current = current / part
+        if current.is_symlink():
+            raise VerificationFailure(
+                f"untrusted symlink detected in output path for '{layout.rel_path}'"
+            )
+    try:
+        return workspace.output_olean(layout)
+    except ValueError as error:
+        raise VerificationFailure(
+            f"compiled output path for '{layout.rel_path}' escaped workspace: {error}"
+        ) from error
 
 
 def _collect_compiled_outputs(

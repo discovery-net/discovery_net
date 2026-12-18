@@ -9,7 +9,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Final, Protocol, final
 
-from discovery_net.wire import SignedTransaction, decode_transaction
+from discovery_net.knowledge_graph import ArtifactRef, Contribution
+from discovery_net.wire import SignedTransaction, artifact_ref, decode_payload, decode_transaction
 
 _MAX_INT64: Final = (1 << 63) - 1
 _MAX_UINT64: Final = (1 << 64) - 1
@@ -58,6 +59,17 @@ class ArtifactLedgerSnapshot:
             raise TypeError("entries must contain ArtifactLedgerEntry values")
         if any(entry.height > self.height for entry in self.entries):
             raise ValueError("entry height must not exceed snapshot height")
+
+    def all_contributions(self) -> tuple[tuple[ArtifactRef, Contribution], ...]:
+        """Decode and return all committed contributions in snapshot order."""
+        envelopes = (env for entry in self.entries for env in entry.transaction.envelopes)
+        return tuple(
+            (artifact_ref(envelope), payload)
+            for envelope in envelopes
+            if isinstance(
+                (payload := decode_payload(envelope.payload_type, envelope.payload)), Contribution
+            )
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

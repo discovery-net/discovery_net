@@ -12,7 +12,7 @@ _FORBIDDEN = {
     "wire": (*_APPLICATIONS, "node", "verification"),
     "ledger": (*_APPLICATIONS, "node", "verification"),
     "node": (*_APPLICATIONS, "verification"),
-    "verification": (*_APPLICATIONS, "node.runtime", "node.process"),
+    "verification": (*_APPLICATIONS, "indexing", "node", "wire"),
 }
 
 

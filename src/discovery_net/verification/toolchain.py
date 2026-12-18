@@ -1,4 +1,4 @@
-"""Lazy Lean toolchain discovery, Mathlib loading, and trusted checker compilation."""
+"""Lazy Lean environment identification, toolchain path resolution, and checker build."""
 
 from __future__ import annotations
 
@@ -19,7 +19,10 @@ from discovery_net.verification._checker_source import (
 from discovery_net.verification._mathlib import EMPTY_MATHLIB, MathlibInstallation, load_mathlib
 from discovery_net.verification.artifacts import set_tree_readonly, set_tree_writable
 from discovery_net.verification.certificates import (
+    DEFAULT_COMPILER_FLAGS,
+    EnvironmentFingerprint,
     FailureKind,
+    PipelineCounters,
     ResourcePolicy,
     UnverifiableError,
     VerificationFailure,
@@ -46,19 +49,15 @@ def compute_checker_digest() -> str:
     return hasher.hexdigest()
 
 
-@dataclass(frozen=True, slots=True)
-class ToolchainInfo:
-    """Resolved local Lean toolchain and compiled trusted checker paths."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ToolchainPaths:
+    """Filesystem paths of the local Lean toolchain and optional pinned Mathlib build."""
 
     version: str
     sysroot: Path
     libdir: Path
     lean_exe: str
-    checker_dir: Path
-    checker_runner: Path
-    checker_executable: Path | None
-    mathlib: MathlibInstallation
-    checker_digest: str
+    mathlib: MathlibInstallation = EMPTY_MATHLIB
 
     @property
     def library_paths(self) -> tuple[Path, ...]:
@@ -67,14 +66,24 @@ class ToolchainInfo:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ToolchainBuildRequest:
-    """Parameters needed to discover Lean/Mathlib and compile the trusted checker."""
+class CheckerRuntime:
+    """Compiled trusted Lean kernel checker artifacts in a read-only temporary directory."""
+
+    checker_dir: Path
+    checker_runner: Path
+    checker_executable: Path | None
+    checker_digest: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CheckerBuildRequest:
+    """Parameters needed to compile the trusted kernel checker into a temporary directory."""
 
     owner: object
-    lean_binary: str
-    mathlib_root: Path | None
+    toolchain: ToolchainPaths
     policy: ResourcePolicy
     deadline: float | None
+    counters: PipelineCounters | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -134,24 +143,73 @@ def run_simple_lean_query(lean_binary: str, flags: tuple[str, ...]) -> str:
     return completed.stdout
 
 
-def probe_os_sandbox(
+def identify_lean_version(lean_binary: str) -> str:
+    """Discover the local Lean version without loading Mathlib or building the checker."""
+    version_out = run_simple_lean_query(lean_binary, ("--version",))
+    match = _LEAN_VERSION_RE.search(version_out)
+    if match is None:
+        raise UnverifiableError(
+            f"could not parse Lean version from: {version_out.strip()}",
+            failure_kind=FailureKind.TOOLCHAIN_UNAVAILABLE,
+        )
+    return match.group(1)
+
+
+def identify_environment(
+    lean_binary: str,
+    mathlib_root: Path | None = None,
+) -> tuple[EnvironmentFingerprint, MathlibInstallation]:
+    """Identify local Lean, optional Mathlib pin, and checker digest without building Lean."""
+    version = identify_lean_version(lean_binary)
+    mathlib = _load_optional_mathlib(mathlib_root, version)
+    fingerprint = EnvironmentFingerprint(
+        lean_version=version,
+        mathlib_digest=mathlib.effective_digest,
+        mathlib_reserved_roots=mathlib.reserved_roots,
+        checker_digest=compute_checker_digest(),
+        compiler_flags=DEFAULT_COMPILER_FLAGS,
+    )
+    return fingerprint, mathlib
+
+
+def resolve_toolchain_paths(
+    lean_binary: str,
     *,
-    lean_exe: str,
-    sysroot: Path,
-    libdir: Path,
+    version: str,
+    mathlib: MathlibInstallation = EMPTY_MATHLIB,
+) -> ToolchainPaths:
+    """Resolve Lean sysroot, libdir, and executable path lazily before execution."""
+    sysroot = Path(run_simple_lean_query(lean_binary, ("--print-prefix",)).strip()).resolve()
+    libdir = Path(run_simple_lean_query(lean_binary, ("--print-libdir",)).strip()).resolve()
+    direct_lean = sysroot / "bin" / "lean"
+    lean_exe = str(direct_lean) if direct_lean.is_file() else lean_binary
+    return ToolchainPaths(
+        version=version,
+        sysroot=sysroot,
+        libdir=libdir,
+        lean_exe=lean_exe,
+        mathlib=mathlib,
+    )
+
+
+def ensure_sandbox_probed(
+    *,
+    toolchain: ToolchainPaths,
     policy: ResourcePolicy,
     deadline: float | None,
 ) -> None:
     """Verify the host OS sandbox can execute Lean before running untrusted code."""
+    if policy.allow_unsandboxed:
+        return
     with compilation_workspace((), ()) as workspace:
         plan = ExecutionPlan.for_sandbox_probe(
             workspace=workspace,
-            sysroot=sysroot,
-            libdir=libdir,
+            sysroot=toolchain.sysroot,
+            libdir=toolchain.libdir,
             policy=policy,
         )
         run_planned_process(
-            (lean_exe, "--version"),
+            (toolchain.lean_exe, "--version"),
             plan,
             label="probing OS sandbox",
             deadline=deadline,
@@ -163,45 +221,32 @@ def _cleanup_checker_tempdir(tempdir: tempfile.TemporaryDirectory[str]) -> None:
     tempdir.cleanup()
 
 
-def build_toolchain_info(
-    request: ToolchainBuildRequest,
-) -> tuple[ToolchainInfo, weakref.finalize[[tempfile.TemporaryDirectory[str]], object]]:
-    """Discover Lean/Mathlib, probe the sandbox, and compile the trusted checker."""
-    version, sysroot, libdir, lean_exe = _discover_local_lean(request.lean_binary)
-    mathlib = _load_optional_mathlib(request.mathlib_root, version)
-    if not request.policy.allow_unsandboxed:
-        probe_os_sandbox(
-            lean_exe=lean_exe,
-            sysroot=sysroot,
-            libdir=libdir,
-            policy=request.policy,
-            deadline=request.deadline,
-        )
+def build_checker_runtime(
+    request: CheckerBuildRequest,
+) -> tuple[CheckerRuntime, weakref.finalize[[tempfile.TemporaryDirectory[str]], object]]:
+    """Compile the trusted kernel checker into a read-only temporary directory."""
+    if request.counters is not None:
+        request.counters.checker_builds += 1
     tempdir = tempfile.TemporaryDirectory(prefix="discovery_net_checker_")
     checker_dir = Path(tempdir.name).resolve()
     spec = _CheckerBuildSpec(
         checker_dir=checker_dir,
-        lean_exe=lean_exe,
-        sysroot=sysroot,
-        libdir=libdir,
+        lean_exe=request.toolchain.lean_exe,
+        sysroot=request.toolchain.sysroot,
+        libdir=request.toolchain.libdir,
         build_timeout=max(request.policy.timeout_seconds, 60.0),
         deadline=request.deadline,
     )
     checker_runner, checker_exe = _build_checker_in_tempdir(spec, tempdir)
     set_tree_readonly(checker_dir, preserve_executable=True)
     finalizer = weakref.finalize(request.owner, _cleanup_checker_tempdir, tempdir)
-    info = ToolchainInfo(
-        version,
-        sysroot,
-        libdir,
-        lean_exe,
-        checker_dir,
-        checker_runner,
-        checker_exe,
-        mathlib,
-        compute_checker_digest(),
+    runtime = CheckerRuntime(
+        checker_dir=checker_dir,
+        checker_runner=checker_runner,
+        checker_executable=checker_exe,
+        checker_digest=compute_checker_digest(),
     )
-    return info, finalizer
+    return runtime, finalizer
 
 
 def _build_checker_in_tempdir(
@@ -213,22 +258,6 @@ def _build_checker_in_tempdir(
     except Exception:
         _cleanup_checker_tempdir(tempdir)
         raise
-
-
-def _discover_local_lean(lean_binary: str) -> tuple[str, Path, Path, str]:
-    version_out = run_simple_lean_query(lean_binary, ("--version",))
-    match = _LEAN_VERSION_RE.search(version_out)
-    if match is None:
-        raise UnverifiableError(
-            f"could not parse Lean version from: {version_out.strip()}",
-            failure_kind=FailureKind.TOOLCHAIN_UNAVAILABLE,
-        )
-    version = match.group(1)
-    sysroot = Path(run_simple_lean_query(lean_binary, ("--print-prefix",)).strip()).resolve()
-    libdir = Path(run_simple_lean_query(lean_binary, ("--print-libdir",)).strip()).resolve()
-    direct_lean = sysroot / "bin" / "lean"
-    lean_exe = str(direct_lean) if direct_lean.is_file() else lean_binary
-    return version, sysroot, libdir, lean_exe
 
 
 def _load_optional_mathlib(
