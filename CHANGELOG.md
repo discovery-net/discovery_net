@@ -4,6 +4,10 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- A [standalone verification prototype](docs/verification-v2.md) evaluates supplied graphs using synthetic local checks. A separate Lean experiment tests module coverage. Existing verification commands and network behavior are unchanged.
+
 ### Fixed
 
 - Discovery Net’s CometBFT build waits for the peer address book to finish saving on graceful shutdown. A restarted node can reconnect to peers it learned before its original bootstrap peer went offline. Rebuild the node image to pick up the fix.
