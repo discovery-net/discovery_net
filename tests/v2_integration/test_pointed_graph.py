@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
+from itertools import compress, product
 from pathlib import Path
 from typing import Literal
 
@@ -12,6 +13,7 @@ import pytest
 from discovery_net.verification_v2 import InvalidRequest, Kind, LimitExceeded, Source
 from discovery_net.verification_v2.api import Engine, RunOptions, VerificationReport
 from discovery_net.verification_v2.contracts import Discharge, Route
+from discovery_net.verification_v2.evaluation import Fact, evaluate
 from discovery_net.verification_v2.evidence import Incomplete, Rejected
 
 from ._synthetic import (
@@ -350,3 +352,41 @@ assert engine.verify(replace(claim, root=S.ref)).assessment.status == 'verified'
 assert engine.verify(request(B, B)).assessment.status == 'well_formed'
 """
     subprocess.run([sys.executable, "-I", "-S", "-c", script, str(tmp_path)], check=True)
+
+
+def _two_claim_witnesses() -> tuple[Example, ...]:
+    """Each sign can be unconditional or depend on the other claim."""
+    witnesses: list[Example] = []
+    for target, other in ((A, B), (B, A)):
+        for kind, conditional in product((Kind.PROOF, Kind.REFUTATION), (False, True)):
+            name = f"Rule{len(witnesses)}"
+            row = example(
+                name,
+                kind,
+                f"{name}.lean",
+                name,
+                f"-- {name} (synthetic local outcome)",
+                target.proposition,
+                target=target.ref,
+                assumptions=(other.ref,) if conditional else (),
+            )
+            witnesses.append(row)
+    return tuple(witnesses)
+
+
+def test_warm_search_agrees_with_full_evidence_after_every_subset_change() -> None:
+    """Compare discovery against complete information with the same evaluator."""
+    witnesses = _two_claim_witnesses()
+    engine = Engine(SyntheticExecution(A, B, *witnesses))
+    for switches in product((False, True), repeat=len(witnesses)):
+        rows = (A, B, *compress(witnesses, switches))
+        graph = {row.ref: row.artifact for row in rows}
+        facts = {r.ref: Fact("accepted", r.artifact.assumptions, r.ref.encode()) for r in rows}
+        for root in (A, B):
+            full = evaluate(root.ref, graph, facts)
+            result = _report(engine.verify(request(root, *rows)))
+            assert result.within_context_complete
+            assert result.assessment == full.assessment
+            # A disconnected conflict in the other head need never be sought.
+            expected = tuple(c for c in full.conflicts if c.target == root.ref)
+            assert tuple(c for c in result.conflicts if c.target == root.ref) == expected
