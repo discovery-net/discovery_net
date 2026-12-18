@@ -8,8 +8,8 @@ from typing import Protocol
 
 from .contracts import (
     Artifact,
-    Discharge,
     AssessmentView,
+    Discharge,
     InvalidRequest,
     Kind,
     LimitExceeded,
@@ -20,6 +20,7 @@ from .contracts import (
     VerificationContext,
     VerificationRequest,
 )
+from .identity import context_digest, selection_digest
 
 
 class Verifier(Protocol):
@@ -32,8 +33,8 @@ class Verifier(Protocol):
 
 __all__ = [
     "Artifact",
-    "Discharge",
     "AssessmentView",
+    "Discharge",
     "InvalidRequest",
     "Kind",
     "LimitExceeded",
@@ -44,4 +45,6 @@ __all__ = [
     "VerificationContext",
     "VerificationRequest",
     "Verifier",
+    "context_digest",
+    "selection_digest",
 ]
