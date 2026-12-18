@@ -273,3 +273,23 @@ def test_challenge_to_indirect_grounding_removes_its_support() -> None:
     assert result.undischarged_assumptions == (B,)
     items[alternative] = _item("Other", LeanRole.PROOF, target=B)
     assert Coordinator(_plan(items), _accept).verify(ROOT).status is VerificationStatus.VERIFIED
+
+
+def test_evaluator_names_goals_and_scheduler_avoids_redundant_proofs() -> None:
+    items = {
+        A: _item("A", LeanRole.STATEMENT),
+        B: _item("B", LeanRole.PROOF, target=A),
+        ROOT: _item("Other", LeanRole.PROOF, target=A),
+    }
+    plan = _plan(items)
+    claim = plan.extend(A)[0]
+    facts = {A: _accept(claim)}
+    # Knowing the available alternatives is irrelevant to the inference rule.
+    decision = evaluate(A, Evidence(plan.view, facts, {}))
+    assert decision == evaluate(A, Evidence(replace(plan.view, witnesses={}), facts, {}))
+    assert [q.goal for q in decision.questions] == [A]
+    run = Coordinator(_plan(items), _accept)
+    assert run.verify(A).status is VerificationStatus.VERIFIED
+    assert set(run.certificates) == {A, B}
+    settled = evaluate(A, Evidence(plan.view, run.certificates, {}))
+    assert settled.questions[0].challenges_only

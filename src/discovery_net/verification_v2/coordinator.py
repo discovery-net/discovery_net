@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
-from discovery_net.knowledge_graph import ArtifactRef
+from discovery_net.knowledge_graph import ArtifactRef, LeanRole
 
-from .evaluation import Attempt, Evidence, evaluate
+from .evaluation import Attempt, Evidence, Question, evaluate
 from .model import Certificate, FailureKind, Incomplete, Rejected, VerificationResult
 from .plan import Job, Planner
 
 type Acquire = Callable[[Job], Certificate]
+
+# Reconsider live evidence at least this often, even for very wide dependency sets.
+_BATCH_SIZE = 16
 
 
 @dataclass(slots=True)
@@ -22,17 +25,43 @@ class Coordinator:
     certificates: dict[ArtifactRef, Certificate] = field(default_factory=dict, init=False)
     attempts: dict[ArtifactRef, Attempt] = field(default_factory=dict, init=False)
 
+    def _options(self, question: Question) -> Iterator[ArtifactRef]:
+        view = self.plan.view
+        for ref in view.witnesses.get(question.goal, ()):
+            if question.challenges_only and view.spec(ref).role is LeanRole.PROOF:
+                continue
+            if ref not in self.attempts and ref not in self.certificates:
+                yield ref
+
+    def _select(
+        self, questions: tuple[Question, ...], cursors: dict[Question, Iterator[ArtifactRef]]
+    ) -> list[ArtifactRef]:
+        """Try one alternative per goal, preserving snapshot order across passes."""
+        batch: list[ArtifactRef] = []
+        for question in questions:
+            if question not in cursors:
+                cursors[question] = self._options(question)
+            candidate = next(cursors[question], None)
+            if candidate is None:
+                continue
+            batch.append(candidate)
+            if len(batch) == _BATCH_SIZE:
+                break
+        return batch
+
     def verify(self, root: ArtifactRef) -> VerificationResult:
         self._resolve(root)
         facts = Evidence(
             self.plan.view, MappingProxyType(self.certificates), MappingProxyType(self.attempts)
         )
+        cursors: dict[Question, Iterator[ArtifactRef]] = {}
         while True:
             self.plan.counts.evaluations += 1
             decision = evaluate(root, facts)
-            if not decision.requested:
+            batch = self._select(decision.questions, cursors)
+            if not batch:
                 return decision.result
-            for candidate in decision.requested:
+            for candidate in batch:
                 self._try_witness(candidate)
 
     def _try_witness(self, ref: ArtifactRef) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import chain
 
 from discovery_net.knowledge_graph import ArtifactRef, ContributionKind, LeanRole
 
@@ -19,9 +20,17 @@ class Attempt:
 
 
 @dataclass(frozen=True, slots=True)
+class Question:
+    """Which evidence could still matter, independent of available candidates."""
+
+    goal: ArtifactRef
+    challenges_only: bool
+
+
+@dataclass(frozen=True, slots=True)
 class Decision:
     result: VerificationResult
-    requested: tuple[ArtifactRef, ...] = ()
+    questions: tuple[Question, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +38,14 @@ class Evidence:
     view: Snapshot
     certificates: Mapping[ArtifactRef, Certificate]
     attempts: Mapping[ArtifactRef, Attempt]
+
+    def by_target(self) -> dict[ArtifactRef, list[ArtifactRef]]:
+        """Group the actual outcomes without consulting the candidate index."""
+        known: dict[ArtifactRef, list[ArtifactRef]] = defaultdict(list)
+        for ref in chain(self.certificates, self.attempts):
+            if target := self.view.spec(ref).target:
+                known[target].append(ref)
+        return known
 
     def rule(self, witness: ArtifactRef) -> tuple[ArtifactRef, ...]:
         """A proof of a statement must also discharge the statement's own dependencies."""
@@ -83,7 +100,7 @@ def _ground(
 
 @dataclass(frozen=True, slots=True)
 class Search:
-    requested: tuple[ArtifactRef, ...]
+    questions: tuple[Question, ...]
     unknown: Attempt | None
 
 
@@ -93,10 +110,11 @@ def _search(
     proved: Mapping[ArtifactRef, ArtifactRef],
     disproved: set[ArtifactRef],
 ) -> Search:
-    """Report one next alternative per live goal, giving refutations precedence."""
+    """Trace live goals using only known evidence. Scheduling belongs to the coordinator."""
+    known = evidence.by_target()
     pending = deque(goals)
     seen: set[ArtifactRef] = set()
-    requested: list[ArtifactRef] = []
+    questions: list[Question] = []
     unknown = None
     while pending:
         goal = pending.popleft()
@@ -108,7 +126,8 @@ def _search(
         if basis := proved.get(goal):
             pending.extend(evidence.rule(basis))
         grounded = goal in proved or evidence.view.items[goal].kind is ContributionKind.AXIOM
-        for ref in evidence.view.witnesses.get(goal, ()):
+        questions.append(Question(goal, challenges_only=grounded))
+        for ref in known.get(goal, ()):
             if grounded and evidence.view.spec(ref).role is LeanRole.PROOF:
                 continue
             if ref in evidence.certificates:
@@ -116,13 +135,10 @@ def _search(
                 if not disproved.intersection(premises):
                     pending.extend(premises)
                 continue
-            attempt = evidence.attempts.get(ref)
-            if attempt is None:
-                requested.append(ref)
-                break
+            attempt = evidence.attempts[ref]
             if attempt.kind is not None and unknown is None:
                 unknown = attempt
-    return Search(tuple(requested), unknown)
+    return Search(tuple(questions), unknown)
 
 
 def evaluate(root: ArtifactRef, evidence: Evidence) -> Decision:
@@ -168,4 +184,4 @@ def evaluate(root: ArtifactRef, evidence: Evidence) -> Decision:
         reason=reason,
         failure_kind=kind,
     )
-    return Decision(result, search.requested)
+    return Decision(result, search.questions)

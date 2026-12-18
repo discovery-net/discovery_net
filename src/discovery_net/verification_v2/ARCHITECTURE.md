@@ -30,7 +30,9 @@ flowchart TD
    compiler import simply because a proof names it.
 3. [The coordinator](coordinator.py) walks each new batch in prerequisite order.
    It hands the [evaluator](evaluation.py) certificates and explicit attempts.
-   It can request more jobs without calling the public verifier recursively.
+   It selects one alternative per live goal in snapshot order, up to 16 per
+   pass. Only the coordinator reads the candidate index. The evaluator traces
+   known evidence and reports which goals are still open to proof or challenge.
 4. [The resolver](evidence.py) alone chooses between reuse, kernel replay and
    compilation. Only a successful locally checked result enters the private
    store. Its lifetime ends at `close()`. Replacing the ledger causes a new
