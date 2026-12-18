@@ -1,7 +1,7 @@
 """Values for asking a mathematical question about a finite Lean graph.
 
 Construction records caller input only. Admission, including runtime type,
-resource and graph checks, belongs to the eventual verifier.
+resource and graph checks, belongs to the verifier.
 """
 
 from dataclasses import dataclass
@@ -112,3 +112,20 @@ class ReportView(Protocol):
     def within_context_complete(self) -> bool:
         """Tracks relevant work in this context only. Outside evidence is out of scope."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class Discharge:
+    """Require one particular witness for a premise of a named consumer."""
+
+    consumer: Ref
+    premise: Ref
+    witness: Ref
+
+
+@dataclass(frozen=True, slots=True)
+class Route:
+    """The selected derivation, independent of alternative support for the root."""
+
+    root_witness: Ref
+    discharges: tuple[Discharge, ...] = ()
