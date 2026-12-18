@@ -236,3 +236,40 @@ def test_partial_setup_cleanup_and_file_containment(tmp_path: Path) -> None:
     link.symlink_to(path)
     with pytest.raises(OleanIntegrityError):
         read_module(tmp_path, link, 100)
+
+
+def test_evaluation_and_replay_import_without_source_compiler() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import discovery_net.verification_v2.evaluation
+assert "discovery_net.verification_v2.execution" not in sys.modules
+import discovery_net.verification_v2.replay
+assert "discovery_net.verification_v2.compiler" not in sys.modules
+assert "discovery_net.verification" not in sys.modules
+""",
+        ],
+        check=True,
+    )
+
+
+def test_challenge_to_indirect_grounding_removes_its_support() -> None:
+    step, seed, challenge, alternative = map(ArtifactRef, ("step", "seed", "challenge", "other"))
+    items = {
+        ROOT: _item("Down", LeanRole.PROOF, assumptions=(B,)),
+        A: _item("A", LeanRole.STATEMENT),
+        B: _item("B", LeanRole.STATEMENT),
+        step: _item("Step", LeanRole.PROOF, target=B, assumptions=(A,)),
+        seed: _item("Seed", LeanRole.PROOF, target=A),
+    }
+    assert Coordinator(_plan(items), _accept).verify(ROOT).status is VerificationStatus.VERIFIED
+    # Synthetic contradictory local evidence exercises the evaluator independently of Lean.
+    items[challenge] = _item("Challenge", LeanRole.REFUTATION, target=A)
+    result = Coordinator(_plan(items), _accept).verify(ROOT)
+    assert result.status is VerificationStatus.CONDITIONAL
+    assert result.undischarged_assumptions == (B,)
+    items[alternative] = _item("Other", LeanRole.PROOF, target=B)
+    assert Coordinator(_plan(items), _accept).verify(ROOT).status is VerificationStatus.VERIFIED

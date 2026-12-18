@@ -43,7 +43,7 @@ class Evidence:
 
 def _ground(
     evidence: Evidence, blocked: set[ArtifactRef]
-) -> tuple[set[ArtifactRef], set[ArtifactRef]]:
+) -> tuple[dict[ArtifactRef, ArtifactRef], set[ArtifactRef]]:
     """A witness fires once its last premise becomes true. Cycles need an external seed."""
     waiting: dict[ArtifactRef, list[ArtifactRef]] = defaultdict(list)
     remaining: dict[ArtifactRef, int] = {}
@@ -57,7 +57,7 @@ def _ground(
             ready.append(ref)
         for assumption in needs:
             waiting[assumption].append(ref)
-    proved: set[ArtifactRef] = set()
+    proved: dict[ArtifactRef, ArtifactRef] = {}
     disproved: set[ArtifactRef] = set()
     while ready:
         witness = ready.popleft()
@@ -73,7 +73,7 @@ def _ground(
             or evidence.view.items[target].kind is ContributionKind.AXIOM
         ):
             continue
-        proved.add(target)
+        proved[target] = witness
         for waiting_ref in waiting[target]:
             remaining[waiting_ref] -= 1
             if remaining[waiting_ref] == 0:
@@ -90,7 +90,7 @@ class Search:
 def _search(
     evidence: Evidence,
     goals: tuple[ArtifactRef, ...],
-    proved: set[ArtifactRef],
+    proved: Mapping[ArtifactRef, ArtifactRef],
     disproved: set[ArtifactRef],
 ) -> Search:
     """Report one next alternative per live goal, giving refutations precedence."""
@@ -103,6 +103,10 @@ def _search(
         if goal in seen or goal in disproved:
             continue
         seen.add(goal)
+        # Follow the actual grounding witness to retain challenges to its premises.
+        # Alternative positive routes are only needed if this route stops working.
+        if basis := proved.get(goal):
+            pending.extend(evidence.rule(basis))
         grounded = goal in proved or evidence.view.items[goal].kind is ContributionKind.AXIOM
         for ref in evidence.view.witnesses.get(goal, ()):
             if grounded and evidence.view.spec(ref).role is LeanRole.PROOF:
@@ -126,11 +130,10 @@ def evaluate(root: ArtifactRef, evidence: Evidence) -> Decision:
     spec = evidence.view.spec(root)
     cert = evidence.certificates[root]
     proved, disproved = _ground(evidence, set())
-    if proved & disproved:
+    if proved.keys() & disproved:
         # Never use a disputed premise as the sole foundation of another conclusion.
         proved, _ = _ground(evidence, disproved)
-    statement = spec.role is LeanRole.STATEMENT
-    goals = cert.premises + ((root,) if statement else ())
+    goals = cert.premises + ((root,) if spec.role is LeanRole.STATEMENT else ())
     failed = tuple(x for x in goals if x in disproved)
     open_refs = tuple(x for x in cert.premises if x not in proved and x not in disproved)
     closed = tuple(x for x in cert.premises if x in proved)
@@ -140,13 +143,17 @@ def evaluate(root: ArtifactRef, evidence: Evidence) -> Decision:
     kind = None
     if failed:
         status = VerificationStatus.FAILED
-        reason = "assumed statement refuted: " + ", ".join(failed)
+        reason = (
+            f"statement '{root}' was refuted"
+            if root in failed
+            else "assumed statement refuted: " + ", ".join(failed)
+        )
     elif search.unknown:
         status = VerificationStatus.UNVERIFIABLE
         reason, kind = search.unknown.reason, search.unknown.kind
     elif open_refs:
         status = VerificationStatus.CONDITIONAL
-    elif spec.role is LeanRole.CONTEXT or (statement and root not in proved):
+    elif spec.role is LeanRole.CONTEXT or (spec.role is LeanRole.STATEMENT and root not in proved):
         status = VerificationStatus.WELL_FORMED
     result = VerificationResult(
         artifact_ref=root,

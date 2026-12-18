@@ -46,8 +46,12 @@ class Toolchain:
             raise Incomplete(f"failed to query Lean: {error}") from error
 
     @cached_property
+    def _build_version(self) -> str:
+        return self._query("--version")
+
+    @cached_property
     def version(self) -> str:
-        match = re.search(r"version\s+([\w.-]+)", self._query("--version"))
+        match = re.search(r"version\s+([\w.-]+)", self._build_version)
         if not match:
             raise Incomplete("unrecognized Lean version")
         return match[1]
@@ -73,7 +77,7 @@ class Toolchain:
             else None
         )
         fingerprint = Environment(
-            digest(self.version, self._query("--version")),
+            digest(self.version, self._build_version),
             revision,
             hashlib.sha256(self.source.encode()).hexdigest(),
             mathlib.reserved_roots if mathlib else frozenset(),

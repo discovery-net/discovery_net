@@ -58,6 +58,9 @@ class Coordinator:
             except (Incomplete, Rejected) as error:
                 self._record_failure(job, error)
                 continue
+            except OSError as error:
+                self._record_failure(job, Incomplete(str(error)))
+                continue
             if certified.identity != job.identity:
                 raise Incomplete("certificate identity mismatch")
             self.certificates[job.ref] = certified

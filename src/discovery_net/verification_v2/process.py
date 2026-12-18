@@ -46,7 +46,6 @@ class BoundedProcessResult:
     returncode: int
     stdout: str
     stderr: str
-    total_output_bytes: int
     timed_out: bool = False
     output_limit_exceeded: bool = False
     oom_killed: bool = False
@@ -78,10 +77,12 @@ class CgroupV2Scope:
         """Create and configure the leaf cgroup; returns False if unavailable."""
         try:
             self._leaf_dir.mkdir(parents=False, exist_ok=False)
-            self._write_optional("memory.max", str(self._memory_max_bytes))
+            (self._leaf_dir / "memory.max").write_text(
+                str(self._memory_max_bytes), encoding="ascii"
+            )
             self._write_optional("memory.swap.max", "0")
             self._write_optional("memory.oom.group", "1")
-            self._write_optional("pids.max", str(self._pids_max))
+            (self._leaf_dir / "pids.max").write_text(str(self._pids_max), encoding="ascii")
         except OSError:
             self.cleanup()
             return False
@@ -140,9 +141,7 @@ def resolve_default_cgroup_root() -> Path | None:
     if not raw:
         return None
     candidate = Path(raw)
-    if candidate.is_dir():
-        return candidate
-    return None
+    return candidate
 
 
 def wrap_with_prlimit(
@@ -294,7 +293,6 @@ def _collect(
         returncode=code if code is not None else -1,
         stdout=out.decode(errors="replace"),
         stderr=err.decode(errors="replace"),
-        total_output_bytes=total,
         timed_out=time.monotonic() >= deadline,
         output_limit_exceeded=total > limits.max_output_bytes,
         oom_killed=oom,
