@@ -495,7 +495,7 @@ def _reject_reserved_roots(
         root_segment = module.partition(".")[0]
         if root_segment.casefold() in reserved_roots:
             raise VerificationFailure(
-                f"Lean module '{module}' collides with reserved library root '{root_segment}'"
+                f"Lean module '{module}' shadows reserved library root '{root_segment}'"
             )
 
 
