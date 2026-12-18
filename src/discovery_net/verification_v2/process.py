@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import math
 import os
 import selectors
 import shutil
@@ -14,7 +15,7 @@ import time
 import types
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Final
 
@@ -103,10 +104,10 @@ class CgroupV2Scope:
             return False
         for line in raw.splitlines():
             key, _, raw_val = line.partition(" ")
-            if key in {"oom_kill", "oom_group_kill"}:
-                with contextlib.suppress(ValueError):
-                    if int(raw_val.strip()) > 0:
-                        return True
+            if key not in {"oom_kill", "oom_group_kill"}:
+                continue
+            if raw_val.strip().isdigit() and int(raw_val) > 0:
+                return True
         return False
 
     def kill_all(self) -> None:
@@ -227,19 +228,17 @@ class Limits:
     cgroup_root: Path | None = None
 
     def __post_init__(self) -> None:
-        import math
-        from dataclasses import fields
-
         if type(self.allow_unsandboxed) is not bool:
             raise TypeError("allow_unsandboxed must be a bool")
         for key in fields(self):
             value = getattr(self, key.name)
-            if key.name.endswith("_seconds"):
-                if type(value) not in (int, float) or value <= 0 or not math.isfinite(value):
-                    raise ValueError(f"{key.name} must be a finite positive number")
-            elif key.name not in ("allow_unsandboxed", "cgroup_root") and (
-                type(value) is not int or value <= 0
+            if key.name in ("allow_unsandboxed", "cgroup_root"):
+                continue
+            if key.name.endswith("_seconds") and (
+                type(value) not in (int, float) or value <= 0 or not math.isfinite(value)
             ):
+                raise ValueError(f"{key.name} must be a finite positive number")
+            if not key.name.endswith("_seconds") and (type(value) is not int or value <= 0):
                 raise ValueError(f"{key.name} must be a positive integer")
 
 
@@ -286,8 +285,8 @@ def _collect(
             if sys.platform == "darwin" and now - last_poll >= _MACOS_RSS_POLL_INTERVAL_SECONDS:
                 last_poll = now
                 oom = _macos_pgid_rss_bytes(proc.pid) > limits.memory_max_bytes
-                if oom:
-                    break
+            if oom:
+                break
             for key, _ in selector.select(min(deadline - now, _MACOS_RSS_POLL_INTERVAL_SECONDS)):
                 total += _read(selector, key)
     code = proc.poll()
@@ -321,10 +320,8 @@ def run_bounded_process(
     args: tuple[str, ...], cwd: Path, env: dict[str, str], limits: Limits, timeout: float
 ) -> BoundedProcessResult:
     """Drain both pipes without buffering their full contents, including after exit."""
-    from dataclasses import replace
-    from math import ceil
 
-    cpu, size = max(1, ceil(timeout)), max(limits.max_olean_bytes, limits.max_tmpfs_bytes)
+    cpu, size = max(1, math.ceil(timeout)), max(limits.max_olean_bytes, limits.max_tmpfs_bytes)
     command = wrap_with_prlimit(args, cpu_seconds=cpu, fsize_bytes=size)
     deadline = time.monotonic() + timeout
     with contextlib.ExitStack() as cleanup:

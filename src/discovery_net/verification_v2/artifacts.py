@@ -23,7 +23,9 @@ class Part:
     sha256: str
     size: int
 
-    def check(self) -> None:
+    def check(self, limit: int) -> None:
+        if self.size > limit:
+            raise OleanSizeLimitError("compiled file exceeds limit")
         if len(self.data) != self.size or hashlib.sha256(self.data).hexdigest() != self.sha256:
             raise Rejected("corrupt compiled module or companion")
 
@@ -103,7 +105,5 @@ def validate_integrity(job: Job, bundle: Bundle, limits: Limits, counts: Counts)
         if len(mod.companions) not in (0, len(_COMPANIONS)):
             raise Rejected("incomplete module companions")
         for part in (mod.main, *mod.companions):
-            part.check()
-            if part.size > limits.max_olean_bytes:
-                raise OleanSizeLimitError("compiled file exceeds limit")
+            part.check(limits.max_olean_bytes)
     return Checked(job, bundle)

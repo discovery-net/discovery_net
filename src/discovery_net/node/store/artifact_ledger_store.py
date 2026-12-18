@@ -31,15 +31,15 @@ class ArtifactLedgerSnapshot:
         """Decode once in ledger order, preserving the duplicate-reference check."""
         seen: set[ArtifactRef] = set()
         items = []
-        for entry in self.entries:
-            for envelope in entry.transaction.envelopes:
-                ref = artifact_ref(envelope)
-                if ref in seen:
-                    raise ValueError("snapshot must not contain duplicate artifacts")
-                seen.add(ref)
-                item = decode_payload(envelope.payload_type, envelope.payload)
-                if isinstance(item, Contribution):
-                    items.append((ref, item))
+        envelopes = (e for entry in self.entries for e in entry.transaction.envelopes)
+        for envelope in envelopes:
+            ref = artifact_ref(envelope)
+            if ref in seen:
+                raise ValueError("snapshot must not contain duplicate artifacts")
+            seen.add(ref)
+            item = decode_payload(envelope.payload_type, envelope.payload)
+            if isinstance(item, Contribution):
+                items.append((ref, item))
         return tuple(items)
 
 

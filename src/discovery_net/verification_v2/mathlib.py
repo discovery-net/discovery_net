@@ -58,7 +58,9 @@ def load_mathlib(root: Path, lean_version: str) -> MathlibInstallation:
     for library in libraries:
         if library.resolve(strict=True) != library:
             raise ValueError(f"expected a local Mathlib build directory: {library}")
-        for entry in library.iterdir():
-            if entry.is_dir() or entry.suffix == ".olean":
-                roots.add(entry.stem.casefold())
+        roots.update(
+            entry.stem.casefold()
+            for entry in library.iterdir()
+            if entry.is_dir() or entry.suffix == ".olean"
+        )
     return MathlibInstallation(tuple(libraries), frozenset(roots))

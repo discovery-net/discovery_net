@@ -185,7 +185,7 @@ jobs:
       - name: Provision delegated cgroup v2 subtree for verifier tests
         run: |
           if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
-            sudo mkdir -p /sys/fs/cgroup/discovery-net-ci
+            sudo mkdir -p /sys/fs/cgroup/discovery-net-ci/runner
             echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true
             echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/discovery-net-ci/cgroup.subtree_control || true
             sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/discovery-net-ci
@@ -218,9 +218,12 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e '.[dev]' pytest-xdist
       - name: Run Lean 4 verifier tests in parallel
-        run: >-
-          DISCOVERY_NET_CGROUP_ROOT=/sys/fs/cgroup/discovery-net-ci
-          DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0"
+        run: |
+          # Keep the test runner and the bounded jobs under the same delegation.
+          # Linux checks migration rights at their common ancestor.
+          export DISCOVERY_NET_CGROUP_ROOT=/sys/fs/cgroup/discovery-net-ci
+          echo "$$" | sudo tee "$DISCOVERY_NET_CGROUP_ROOT/runner/cgroup.procs" >/dev/null
+          export DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0"
           pytest -n 2 tests/test_lean4_verifier.py tests/test_lean4_sandbox_dos.py
       - name: Run CLI Lean & Mathlib verification tests
         run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest tests/test_cli.py -k "test_cli_verify or test_mathlib"

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from discovery_net.knowledge_graph import ArtifactRef, LeanRole
 
-from .artifacts import Checked, Module, collect, output_path
+from .artifacts import Bundle, Checked, Module, collect, output_path
 from .execution import ExecutionPlan, Run, Workspace, workspace
 from .files import OleanSizeLimitError, read_bounded_text
 from .model import Certificate, FailureKind, Incomplete, Rejected
@@ -35,12 +35,16 @@ class Inputs:
 @dataclass(frozen=True, slots=True)
 class Accepted:
     certificate: Certificate
-    checked: Checked
+    bundle: Bundle
     sealed: Module | None
 
     @property
+    def size(self) -> int:
+        return self.bundle.size + (self.sealed.size if self.sealed else 0)
+
+    @property
     def exports(self) -> tuple[Module, ...]:
-        raw = self.checked.bundle.modules
+        raw = self.bundle.modules
         return raw if self.sealed is None else (*raw[:-1], self.sealed)
 
 
@@ -70,7 +74,7 @@ def _bind(job: Job, bindings: Bindings) -> Inputs:
             statement.ref,
             declaration,
             imports_for(statement, bindings),
-            accepted.checked.bundle.modules,
+            accepted.bundle.modules,
         )
     parents = job.import_order()
     assumptions = tuple(
@@ -175,4 +179,4 @@ def replay(checked: Checked, bindings: Bindings, toolchain: Toolchain, run: Run)
         if job.spec.role is LeanRole.STATEMENT:
             sealed = collect(layout, job.spec.entrypoint, run.limits)
     cert = Certificate(job.identity, axioms, tuple(ref for ref, _ in inputs.assumptions))
-    return Accepted(cert, checked, sealed)
+    return Accepted(cert, checked.bundle, sealed)

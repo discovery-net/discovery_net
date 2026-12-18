@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -20,11 +23,16 @@ from discovery_net.knowledge_graph import (
     SourceFile,
 )
 from discovery_net.verification_v2 import LeanVerifier, VerificationStatus
+from discovery_net.verification_v2.artifacts import validate_integrity
 from discovery_net.verification_v2.coordinator import Coordinator
+from discovery_net.verification_v2.evidence import Resolver, Store
+from discovery_net.verification_v2.execution import Run
 from discovery_net.verification_v2.model import Certificate, Counts, FailureKind, Incomplete
 from discovery_net.verification_v2.plan import Environment, Job, Planner, Snapshot
 from discovery_net.verification_v2.process import Limits
+from discovery_net.verification_v2.replay import replay
 from discovery_net.verification_v2.sandbox import Grants
+from discovery_net.verification_v2.toolchain import Toolchain
 from discovery_net.wire import artifact_ref, sign_artifact
 
 pytestmark = pytest.mark.skipif(
@@ -1806,7 +1814,6 @@ def test_review_11_deadline_exhaustion_in_candidates_propagates_unverifiable() -
 
 
 def test_review_12_sandbox_fails_closed_and_bwrap_uses_minimal_mounts(tmp_path: Path) -> None:
-    from unittest.mock import patch
 
     with pytest.raises(ValueError, match="finite positive"):
         LeanVerifier(timeout_seconds=float("nan"))
@@ -2074,3 +2081,74 @@ def test_review_15_max_length_lean_filename_verifies_for_plain_and_module_files(
     )
     assert verifier.verify(plain_ref, store).status is VerificationStatus.VERIFIED
     assert verifier.verify(mod_ref, store).status is VerificationStatus.VERIFIED
+
+
+def test_reuse_and_retraction_do_not_recompile_unchanged_evidence(
+    verifier: LeanVerifier, toolchain: str
+) -> None:
+    items: dict[ArtifactRef, Contribution] = {}
+    claim = _register(
+        items,
+        kind=ContributionKind.CLAIM,
+        title="open",
+        toolchain=toolchain,
+        role=LeanRole.STATEMENT,
+        files=(SourceFile(path="Reuse/Claim.lean", content="theorem goal : True := by sorry"),),
+        entrypoint="Reuse/Claim.lean",
+        declaration="goal",
+    )
+    assert verifier.verify(claim, items).status is VerificationStatus.WELL_FORMED
+    witness = _register(
+        items,
+        kind=ContributionKind.PROOF,
+        title="ground",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Reuse/Witness.lean", content="theorem ground : True := trivial"),),
+        entrypoint="Reuse/Witness.lean",
+        declaration="ground",
+        target=claim,
+    )
+    assert verifier.verify(claim, items).status is VerificationStatus.VERIFIED
+    before = replace(verifier.counts)
+    with patch("subprocess.Popen", side_effect=AssertionError("certificate hit executed Lean")):
+        assert verifier.verify(claim, items).status is VerificationStatus.VERIFIED
+        del items[witness]
+        assert verifier.verify(claim, items).status is VerificationStatus.WELL_FORMED
+    assert verifier.counts.certificate_hits == before.certificate_hits + 3
+    assert verifier.counts.compilations == before.compilations
+    assert verifier.counts.replays == before.replays
+    assert verifier.counts.workspaces == before.workspaces
+
+
+def test_real_bundle_replay_and_forced_reproduction(toolchain: str) -> None:
+    items: dict[ArtifactRef, Contribution] = {}
+    ref = _register(
+        items,
+        kind=ContributionKind.PROOF,
+        title="independent",
+        toolchain=toolchain,
+        role=LeanRole.PROOF,
+        files=(SourceFile(path="Independent.lean", content="theorem fresh : True := trivial"),),
+        entrypoint="Independent.lean",
+        declaration="fresh",
+    )
+    tools = Toolchain("lean", None)
+    try:
+        run = Run(Limits(), time.monotonic() + 180, Counts())
+        store = Store(run.limits.max_artifact_olean_bytes)
+        resolver = Resolver(tools, run, store)
+        job = Planner(Snapshot.read(items), tools.pinned[1], run.counts).extend(ref)[0]
+        certificate = resolver(job)
+        cached = store.find(job)
+        assert cached is not None
+        checked = validate_integrity(job, cached.bundle, run.limits, run.counts)
+        with patch(
+            "discovery_net.verification_v2.evidence.compile_sources", side_effect=AssertionError
+        ):
+            assert replay(checked, {}, tools, run).certificate == certificate
+        assert (run.counts.compilations, run.counts.replays) == (1, 2)
+        assert resolver.compile_and_verify(job).certificate == certificate
+        assert (run.counts.compilations, run.counts.replays) == (2, 3)
+    finally:
+        tools.close()

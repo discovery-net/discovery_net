@@ -35,6 +35,7 @@ class Toolchain:
         self.mathlib = mathlib
         self._directory: tempfile.TemporaryDirectory[str] | None = None
         self._checker: Checker | None = None
+        self._probed = False
 
     def _query(self, flag: str) -> str:
         try:
@@ -87,7 +88,7 @@ class Toolchain:
             )
 
     def probe(self, run: Run) -> None:
-        if getattr(self, "_probed", False):
+        if self._probed:
             return
         lean, _ = self.pinned
         with workspace(run.counts) as layout:

@@ -175,6 +175,7 @@ class Planner:
         self.counts = counts
         self._jobs: dict[ArtifactRef, Job] = {}
         self.jobs = MappingProxyType(self._jobs)
+        self._names: set[str] = set()
 
     def extend(self, root: ArtifactRef) -> tuple[Job, ...]:
         if root in self._jobs:
@@ -214,14 +215,17 @@ class Planner:
         # Most closures have no overlapping filenames at all. Only disambiguate
         # scopes if a name could collide. A proof may copy its target's filename.
         paths = [f.path.casefold() for job in added for f in job.files]
-        if len(added) == len(self.jobs) and len(set(paths)) == len(paths):
-            return
-        scopes = dict.fromkeys([root, *(j.target for j in added if j.target)])
-        for scope in scopes:
-            owners = (*scope.import_order(), scope)
-            names = set()
-            for file in (f for job in owners for f in job.files):
-                key = file.path.casefold()
-                if key in names:
-                    raise Rejected(f"Lean module path collision on '{file.path}'")
-                names.add(key)
+        if len(set(paths)) < len(paths) or not self._names.isdisjoint(paths):
+            for scope in dict.fromkeys([root, *(j.target for j in added if j.target)]):
+                _check_scope(scope)
+        self._names.update(paths)
+
+
+def _check_scope(scope: Job) -> None:
+    names: set[str] = set()
+    owners = (*scope.import_order(), scope)
+    for file in (f for job in owners for f in job.files):
+        key = file.path.casefold()
+        if key in names:
+            raise Rejected(f"Lean module path collision on '{file.path}'")
+        names.add(key)

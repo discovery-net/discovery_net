@@ -17,8 +17,9 @@ def compile_sources(job: Job, imports: tuple[Module, ...], lean: Installation, r
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text(file.content, encoding="utf-8")
             source.chmod(0o444)
-        for file in job.files:
-            output = output_path(layout.output, file.path)
+        # Create all host directories before the first untrusted process starts.
+        outputs = tuple(output_path(layout.output, f.path) for f in job.files)
+        for file, output in zip(job.files, outputs, strict=True):
             args = (
                 lean.lean,
                 *FLAGS,
