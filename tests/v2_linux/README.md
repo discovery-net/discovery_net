@@ -31,14 +31,16 @@ sudo systemd-run --quiet --pipe --wait --collect --uid="$(id -un)" \
   /bin/bash -eu -c '
     export DN_V2_CGROUP="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
     mkdir "$DN_V2_CGROUP/main"
-    echo $$ > "$DN_V2_CGROUP/main/cgroup.procs"
+    echo 0 > "$DN_V2_CGROUP/main/cgroup.procs"
     echo "+cpu +memory +pids" > "$DN_V2_CGROUP/cgroup.subtree_control"
     exec .venv/bin/python -m pytest -q tests/test_v2_containment.py tests/v2_linux/
   '
 ```
 
-The process moves into the `main` child before activating controllers on
-its parent. Job groups are siblings of `main`. Do not run tests in parallel
+Writing zero to `cgroup.procs` moves the writing shell into the `main` child
+before it activates controllers on the parent. This avoids passing a shell
+PID expression through systemd expansion. Job groups are siblings of
+`main`. Do not run tests in parallel
 on one scratch mount. With neither environment variable set, live tests skip.
 Setting either one opts in and requires both. A skip gives no Linux assurance.
 
