@@ -7,10 +7,10 @@ must independently enforce the staged import scope and check compiler output.
 
 import re
 from collections import ChainMap, deque
-from collections.abc import Container, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
-from typing import Literal
+from typing import Literal, Protocol
 
 from .context import ContextIndex, folded_name
 from .contracts import Artifact, Kind, Ref, Source
@@ -23,6 +23,7 @@ _STANDARD = {"Init", "Std"}
 
 type _Cause = Literal[
     "missing_input",
+    "rejected_input",
     "invalid_artifact",
     "invalid_edge",
     "cycle",
@@ -182,6 +183,14 @@ class _Job:
     shared: bool
 
 
+class _Observation(Protocol):
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def culprit(self) -> Ref | None: ...
+
+
 class Plan:
     """Intern validated jobs across successive roots of one supplied graph."""
 
@@ -191,17 +200,21 @@ class Plan:
         self._jobs: dict[Ref, _Job] = {}
         self._failures: dict[Ref, PlanningFailure] = {}
 
-    def extend(self, root: Ref) -> tuple[Ref, ...] | PlanningFailure:
-        """Commit only a complete extension, returning new refs in prerequisite order.
+    def extend(
+        self, root: Ref, *, observed: Mapping[Ref, _Observation] | None = None
+    ) -> tuple[Ref, ...] | PlanningFailure:
+        """Commit only a complete extension, in prerequisite order.
 
         Failed and interrupted attempts consume their work allowance.
 
         Args:
             root: A validated label from the request or selected candidates.
+            observed: Local outcomes for this attempt. A prior rejection may
+                have stopped execution before all planned siblings ran.
 
         Returns:
-            New jobs, an empty tuple for an already planned root, or the
-            failure that prevented extending this root.
+            New jobs, or all unchecked jobs when observations are supplied.
+            A failure identifies the input that prevented this extension.
 
         Raises:
             BudgetExceeded: The shared allowance was exhausted or cancelled.
@@ -213,46 +226,58 @@ class Plan:
         pending: dict[Ref, _Job] = {}
         available = ChainMap(pending, self._jobs)
         try:
-            for ref in self._walk(root):
+            order, missing = self._walk(root, observed)
+            new_refs = (ref for ref in order if ref not in self._jobs)
+            for ref in new_refs:
                 pending[ref] = self._job(self._index.by_ref[ref], available)
+            if missing is not None:
+                raise _Invalid(missing, "missing_input")
         except _Invalid as error:
-            self._failures[root] = error.failure
+            # Only structural failures are independent of the supplied observations.
+            if error.failure.cause != "rejected_input":
+                self._failures[root] = error.failure
             return error.failure
         self._budget.check()
         self._jobs.update(pending)
-        return tuple(pending)
-
-    def unobserved(self, root: Ref, observed: Container[Ref]) -> Iterator[Ref]:
-        """Yield necessary, still unchecked jobs from a successful extension.
-
-        A rejected prerequisite may have ended a previous walk before all its
-        siblings ran. Planning therefore never implies execution.
-        """
-        if root not in self._jobs:
-            raise ValueError("root has not been planned")
-        for ref, _ in self._postorder(root, observed):
-            yield ref
+        return order
 
     def sources(self, ref: Ref) -> tuple[Source, ...]:
         """Return the committed job's source files in local compilation order."""
         return self._jobs[ref].sources
 
-    def _walk(self, root: Ref) -> Iterator[Ref]:
-        """Defer absent bindings while checking independent branches for rejection."""
+    def _walk(
+        self, root: Ref, observed: Mapping[Ref, _Observation] | None
+    ) -> tuple[tuple[Ref, ...], Ref | None]:
+        """Find known rejections before parsing headers or dispatching any job.
+
+        Defer absent bindings so independent branches can still be checked.
+        """
+        order: list[Ref] = []
         blocked: set[Ref] = set()
         missing: set[Ref] = set()
-        for ref, parents in self._postorder(root, self._jobs):
+        for ref, parents in self._postorder(root, observed):
             if ref not in self._index.by_ref:
                 missing.add(ref)
                 blocked.add(ref)
             elif not blocked.isdisjoint(parents):
                 blocked.add(ref)
             else:
-                yield ref
-        if missing:
-            raise _Invalid(min(missing), "missing_input")
+                order.append(ref)
+        return tuple(order), min(missing, default=None)
 
-    def _postorder(self, root: Ref, known: Container[Ref]) -> Iterator[tuple[Ref, tuple[Ref, ...]]]:
+    def _covered(self, ref: Ref, observed: Mapping[Ref, _Observation] | None) -> bool:
+        if observed is not None:
+            prior = observed.get(ref)
+            if prior is None:
+                return False
+            if prior.status == "rejected":
+                raise _Invalid(prior.culprit or ref, "rejected_input")
+        # A previous missing-input observation need not have a committed job.
+        return ref in self._jobs
+
+    def _postorder(
+        self, root: Ref, observed: Mapping[Ref, _Observation] | None
+    ) -> Iterator[tuple[Ref, tuple[Ref, ...]]]:
         """Visit each new vertex once, storing only direct edges on the active path."""
         stack: list[Iterator[Ref]] = [iter((root,))]
         active: dict[Ref, tuple[Ref, ...]] = {}
@@ -268,7 +293,7 @@ class Plan:
                 continue
             if ref in active:
                 raise _Invalid(ref, "cycle")
-            if ref in known or ref in seen:
+            if ref in seen or self._covered(ref, observed):
                 continue
             seen.add(ref)
             artifact = self._index.by_ref.get(ref)

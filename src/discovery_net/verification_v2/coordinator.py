@@ -153,7 +153,7 @@ class Coordinator:
 
     def _acquire(self, ref: Ref) -> None:
         self._budget.charge()
-        additions = self._plan.extend(ref)
+        additions = self._plan.extend(ref, observed=self._observations)
         if isinstance(additions, PlanningFailure):
             status: Literal["incomplete", "rejected"] = (
                 "incomplete" if additions.incomplete else "rejected"
@@ -163,7 +163,7 @@ class Coordinator:
                 LocalObservation(status, cause=additions.cause, subject=ref, culprit=additions.ref),
             )
             return
-        for job in self._plan.unobserved(ref, self._facts):
+        for job in additions:
             artifact = self._index.by_ref[job]
             body = self._body(artifact)
             outcome = self._resolve(artifact, selected=ref in self._selected)
@@ -203,13 +203,6 @@ class Coordinator:
         if artifact.target is not None:
             required += (artifact.target,)
         self._budget.charge(1 + len(required))
-        rejected = [parent for parent in required if self._facts[parent].outcome == "rejected"]
-        if rejected:
-            parent = min(rejected)
-            culprit = self._facts[parent].culprit or parent
-            return LocalObservation(
-                "rejected", "rejected_input", subject=artifact.ref, culprit=culprit
-            )
         if any(self._facts[parent].outcome != "accepted" for parent in required):
             return LocalObservation("incomplete", cause="incomplete_input")
         mode = self._query.mode
