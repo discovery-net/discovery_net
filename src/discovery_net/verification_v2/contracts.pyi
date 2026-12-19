@@ -47,7 +47,9 @@ class Discharge:
     witness: Ref
 
 @dataclass(frozen=True, slots=True)
-class Route:
+class Derivation:
+    """A selected root witness and the witnesses chosen to discharge its premises."""
+
     root_witness: Ref
     discharges: tuple[Discharge, ...] = ...
 

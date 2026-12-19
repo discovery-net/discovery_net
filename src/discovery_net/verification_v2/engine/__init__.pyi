@@ -4,8 +4,8 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from ..assessment import Assessment, RouteAssessment
-from ..contracts import Mode, Observation, Ref, Route, VerificationRequest
+from ..contracts import Derivation, Mode, Observation, Ref, VerificationRequest
+from ..evaluation import AssessmentResult, DerivationResult
 from ..resources import Limits
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -21,10 +21,10 @@ class VerificationReport:
     root: Ref
     context_digest: bytes
     policy_digest: bytes
-    purpose: Literal["assessment", "local", "route"]
+    purpose: Literal["assessment", "local", "derivation"]
     local: Observation | None
-    assessment: Assessment
-    route: RouteAssessment | None
+    assessment: AssessmentResult
+    derivation_result: DerivationResult | None
     stop_reason: str
     assurance: Literal["experimental"]
 
@@ -50,8 +50,8 @@ class Verifier(Protocol):
     ) -> Outcome:
         """Check only the mandatory closure."""
         ...
-    def verify_route(
-        self, request: VerificationRequest, route: Route, *, run: RunOptions | None = ...
+    def verify_derivation(
+        self, request: VerificationRequest, derivation: Derivation, *, run: RunOptions | None = ...
     ) -> Outcome:
         """Report the selected derivation separately from ordinary support."""
         ...
