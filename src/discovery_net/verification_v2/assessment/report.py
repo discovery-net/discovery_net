@@ -9,6 +9,7 @@ from ..inference.model import Solver, Truth, Work
 from . import citation, compiler, coverage, verdict
 from .model import (
     Assessment,
+    Completeness,
     Conflict,
     Evaluation,
     Fact,
@@ -62,19 +63,41 @@ def _ranked(state: State, rows: tuple[Support, ...]) -> tuple[Support, ...]:
     return tuple(replace(row, grounding_round=heights.get(row.witness)) for row in ordered)
 
 
-def _conflicts(snapshot: Snapshot, rows: tuple[Support, ...]) -> tuple[Conflict, ...]:
-    work = Work(snapshot.meter)
+def _conflicts(state: State, rows: tuple[Support, ...]) -> tuple[Conflict, ...]:
+    work = Work(state.snapshot.meter)
     work.spend(len(rows) * (2 + len(rows).bit_length()))
     positive: dict[Ref, list[Ref]] = defaultdict(list)
     negative: dict[Ref, list[Ref]] = defaultdict(list)
+    provisional: set[Ref] = set()
     for row in rows:
-        if row.grounding_round is not None:
-            side = positive if row.sign == "positive" else negative
-            side[row.target].append(row.witness)
+        if row.grounding_round is None:
+            continue
+        side = positive if row.sign == "positive" else negative
+        side[row.target].append(row.witness)
+        work.spend(len(row.premises))
+        if any(state.usable(p).lower is not Truth.TRUE for p in row.premises):
+            provisional.add(row.target)
     return tuple(
-        Conflict(ref, tuple(positive[ref]), tuple(negative[ref]))
+        Conflict(
+            ref, tuple(positive[ref]), tuple(negative[ref]), established=ref not in provisional
+        )
         for ref in sorted(positive.keys() & negative.keys())
     )
+
+
+def _rejected_inputs(snapshot: Snapshot) -> tuple[tuple[Ref, Ref], ...]:
+    """Explain derived rejections separately from the original local observations."""
+    work = Work(snapshot.meter)
+    work.spend(len(snapshot.facts))
+    rows = [
+        (ref, fact.culprit)
+        for ref, fact in snapshot.facts.items()
+        if fact.outcome == "rejected"
+        and fact.cause == "rejected_input"
+        and fact.culprit is not None
+    ]
+    work.spend(len(rows) * (1 + len(rows).bit_length()))
+    return tuple(sorted(rows))
 
 
 def assess(snapshot: Snapshot, *, solve: Solver) -> Evaluation:
@@ -83,17 +106,17 @@ def assess(snapshot: Snapshot, *, solve: Solver) -> Evaluation:
     ordinary = verdict.assess(state)
     selected = citation.assess(state)
     scope = coverage.review(state, ordinary, selected)
-    settled = verdict.settled(state, ordinary)
+    if ordinary.completeness.outcome_settled and scope.complete:
+        ordinary = replace(ordinary, completeness=Completeness(True, True))
     supports = _ranked(state, rows)
     return Evaluation(
         assessment=ordinary,
         supports=supports,
         obligations=scope.obligations,
-        conflicts=_conflicts(snapshot, supports),
-        conclusion_settled=settled,
-        within_context_complete=settled and scope.complete,
+        conflicts=_conflicts(state, supports),
         route=selected,
-        questions=scope.questions,
+        outstanding=scope.questions,
+        rejected_inputs=_rejected_inputs(snapshot),
     )
 
 
@@ -111,7 +134,7 @@ def interrupted_route(route: Route, root: Artifact, digest: bytes) -> RouteAsses
         selection_digest=digest,
         sign=sign,
         outcome="incomplete",
-        complete=False,
+        completeness=Completeness(False),
         open_leaves=(),
         defeated=(),
         unexamined=tuple(sorted(selected)),
@@ -128,13 +151,27 @@ def interrupted(
     fact = facts.get(item.ref)
     rejected = fact is not None and fact.outcome == "rejected"
     status: Status = "failed" if rejected else "unverifiable"
-    body = set(item.assumptions)
-    if fact is not None:
+    body = set(item.assumptions) if not rejected else set()
+    if fact is not None and not rejected:
         body.update(fact.premises)
     remaining = tuple(sorted(p for p in body if p in facts and facts[p].outcome == "accepted"))
     assessment = Assessment(
-        item.kind, status, item.declaration, item.target, (), (), remaining, status, None
+        kind=item.kind,
+        status=status,
+        declaration=item.declaration,
+        target=item.target,
+        grounded=(),
+        refuted=(),
+        remaining=remaining,
+        observed_status=status,
+        certified_sign=None,
+        completeness=Completeness(rejected),
     )
     return Evaluation(
-        assessment, (), (Obligation(item.ref, "incomplete", cause),), (), rejected, False, route, ()
+        assessment=assessment,
+        supports=(),
+        obligations=(Obligation(item.ref, "incomplete", cause),),
+        conflicts=(),
+        route=route,
+        outstanding=(),
     )

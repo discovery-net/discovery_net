@@ -168,7 +168,7 @@ def test_closed_citation_forces_only_named_rechecks_and_can_rebuild_the_union() 
     assert result.route and result.route.outcome == "closed"
     assert result.assurance == "experimental"
     assert result.policy_digest == digest_record(
-        "policy", {"inference": "wfs-citation-v2", "assurance": "experimental"}
+        "policy", {"inference": "wfs-citation-v3", "assurance": "experimental"}
     )
     assert result.route.selection_digest == selection_digest(_ROUTE)
     assert result.context_digest == context_digest(graph.context)
@@ -192,6 +192,22 @@ def test_closed_citation_forces_only_named_rechecks_and_can_rebuild_the_union() 
     assert replay.local.cause == "missing_bundle"
     assert replay.route and replay.route.outcome == "incomplete"
     assert not execution.calls
+
+
+def test_rebuild_closure_follows_named_inputs_even_when_a_sibling_is_missing() -> None:
+    both = witness("Both", B, A, C)
+    execution = SyntheticExecution(A, B, both)
+    engine = Engine(execution)
+    engine.verify_local(request(A, A))
+    execution.calls.clear()
+    execution.failures[A.ref] = Rejected("mismatch")
+
+    query = request(both, A, B, both)
+    result = engine.verify_route(query, Route(both.ref), run=RunOptions(mode="rebuild_closure"))
+    assert isinstance(result, VerificationReport)
+    assert both.ref not in execution.calls and execution.calls.count(A.ref) == 1
+    assert dict(result.observations)[A.ref].cause == "discrepancy"
+    assert result.local.cause == "missing_input"
 
 
 def test_named_steps_share_an_assessment_and_stop_at_rejection() -> None:
@@ -220,8 +236,25 @@ def test_named_steps_share_an_assessment_and_stop_at_rejection() -> None:
     execution.failures[selected.ref] = Rejected("wrong_target")
     failed = Engine(execution).verify_route(request(C, *rows), route, run=run)
     assert isinstance(failed, VerificationReport)
-    assert failed.route and failed.route.outcome == "failed" and failed.route.complete
+    assert failed.route and failed.route.outcome == "failed"
+    assert failed.route.completeness.outcome_settled and not failed.route.complete
+    assert set(failed.route.unexamined) == {proof.ref for proof in proofs}
     assert not set(execution.calls).intersection(proof.ref for proof in proofs)
+
+
+def test_reject_an_extraneous_discharge_before_checking_its_witness() -> None:
+    proof = witness("ProofA", A)
+    execution = SyntheticExecution(A, B, S, proof)
+    query = request(B, A, B, S, proof)
+    route = Route(S.ref, (Discharge(S.ref, A.ref, proof.ref),))
+    result = Engine(execution).verify_route(query, route)
+
+    assert isinstance(result, VerificationReport)
+    assert result.assessment.status == "verified"
+    assert result.route and result.route.outcome == "failed"
+    assert result.route.completeness.outcome_settled and not result.route.complete
+    assert result.route.unexamined == (proof.ref,)
+    assert execution.calls == [B.ref, S.ref]
 
 
 def test_hints_affect_bounded_search_but_never_override_a_selection() -> None:
@@ -362,8 +395,9 @@ def test_known_rejection_blocks_only_its_branch_before_any_sibling_work(
     assert execution.calls.count(B.ref) == 1
     assert A.ref not in execution.calls
     assert independent.ref in execution.calls
-    rejection = dict(result.observations)[blocked.ref]
-    assert rejection.cause == "rejected_input" and rejection.culprit == B.ref
+    # Rejection propagates before dispatch, independently of raw observations.
+    assert dict(result.rejected_inputs)[blocked.ref] == B.ref
+    assert blocked.ref not in execution.calls
 
 
 def _chain(length: int) -> list[Example]:

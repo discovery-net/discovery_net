@@ -203,12 +203,38 @@ def test_failure_settles_before_opposing_witness_finishes() -> None:
     result = evaluate(Q, graph, facts)
     assert result.assessment.status == "failed"
     assert result.conclusion_settled and not result.within_context_complete
-    assert not result.conflicts and result.questions == (P,)
+    # P could reveal a conflict. S can still settle the other direct premise.
+    assert not result.conflicts and set(result.questions) == {P, S}
     facts = _accepted(graph)
     complete = evaluate(A, graph, facts)
     assert complete.conflicts == (Conflict(A, (P,), (R,)),)
     assert complete == evaluate(A, dict(reversed(graph.items())), dict(reversed(facts.items())))
     assert complete.within_context_complete
+
+
+def test_provisional_conflict_does_not_certify_premise_defeat() -> None:
+    # The attack on A uses B. Checking X can defeat B and remove that attack.
+    graph = _example()
+    graph[P] = _rule(P, A)
+    graph[Q] = _rule(Q, C, A)
+    graph[R] = _rule(R, A, B, negative=True)
+    graph[X] = _rule(X, B, negative=True)
+    facts = _accepted(graph)
+    route = Route(Q, (Discharge(Q, A, P),))
+
+    pending = evaluate(Q, graph, {**facts, X: Fact("incomplete")}, route=route)
+    assert pending.conflicts == (Conflict(A, (P,), (R,), established=False),)
+    assert pending.assessment.observed_status == "failed"
+    assert pending.assessment.remaining == (A,) and not pending.assessment.refuted
+    assert pending.route and not pending.route.defeated and not pending.route.complete
+
+    sustained = evaluate(Q, graph, {**facts, X: Fact("rejected")}, route=route)
+    assert sustained.conflicts == (Conflict(A, (P,), (R,)),)
+    assert sustained.route and sustained.route.defeated == sustained.assessment.refuted == (A,)
+    restored = evaluate(Q, graph, facts, route=route)
+    assert restored.conflicts == (Conflict(B, (S,), (X,)),)
+    assert restored.assessment.grounded == (A,)
+    assert restored.route and restored.route.outcome == "closed"
 
 
 def test_citation_cannot_substitute_independent_imported_proof() -> None:
@@ -271,7 +297,10 @@ def test_unfinished_alternative_does_not_invalidate_selected_support() -> None:
     del facts[P]
     result = evaluate(C, graph, facts, route=Route(Q, (Discharge(Q, B, S),)))
     assert result.route and result.route.complete and result.route.outcome == "closed"
-    assert result.conclusion_settled and not result.within_context_complete
+    # The independent witness S establishes B. Discovering P cannot affect
+    # this answer or expose a conflict, and P was never selected.
+    assert result.conclusion_settled and result.within_context_complete
+    assert not result.questions and not result.obligations
 
 
 def _partial_challenge_graphs(root: Ref) -> Iterator[dict[Ref, Artifact]]:
@@ -294,21 +323,26 @@ def _partial_challenge_graphs(root: Ref) -> Iterator[dict[Ref, Artifact]]:
             yield {**graph, X: _rule(X, target, negative=negative)}
 
 
-def test_complete_citation_survives_both_resolutions_of_pending_evidence() -> None:
-    """For 3,000 questions compare a timeout with acceptance and rejection of X."""
+@pytest.mark.parametrize(
+    "citation",
+    [Route(Q), Route(Q, (Discharge(Q, A, S),))],
+    ids=["omitted", "discharged"],
+)
+def test_complete_citation_survives_both_resolutions_of_pending_evidence(citation: Route) -> None:
+    """For each selection on 3,000 graphs compare a timeout with both resolutions of X."""
     root = Ref("D")
-    citation = Route(Q, (Discharge(Q, A, S),))
     for graph in _partial_challenge_graphs(root):
         facts = _accepted(graph)
         pending = {**facts, X: Fact("incomplete", cause="timeout")}
         partial = evaluate(root, graph, pending, route=citation).route
         assert partial is not None
-        if not partial.complete and partial.outcome != "failed":
+        if not partial.completeness.outcome_settled:
             continue
         for resolution in (facts[X], Fact("rejected")):
             full = evaluate(root, graph, {**facts, X: resolution}, route=citation).route
             assert full is not None and full.complete
             assert partial.outcome == full.outcome, graph
+            assert not partial.complete or partial == full, graph
 
 
 def test_interruption_cannot_publish_partial_success() -> None:
@@ -408,7 +442,7 @@ def _compiled_model(rules: tuple[Support, ...], axioms: set[Ref]) -> _Truth:
             rule.witness, rule.target, *rule.premises, negative=rule.sign == "negative"
         )
     facts = _accepted(graph)
-    meter = EvaluationOptions()
+    meter = EvaluationOptions().meter
     bodies = compiler.normalize(graph, facts, meter)
     snapshot = Snapshot(graph[A], graph, facts, {}, bodies, False, None, None, meter)
     state, _ = compiler.infer(snapshot, bounds.solve)

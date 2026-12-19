@@ -213,3 +213,124 @@ def test_decisive_challenge_gets_the_last_slot_before_redundant_proofs() -> None
     assert execution.calls == [B.ref, S.ref, challenge.ref]
     assert result.assessment.status == "failed" and result.conclusion_settled
     assert result.route and result.route.outcome == "failed"
+
+
+@pytest.mark.parametrize("negative", [False, True], ids=["proof", "refutation"])
+def test_duplicate_support_cannot_exhaust_the_explanation_budget(negative: bool) -> None:
+    selected = witness("selected", B, negative=negative)
+    challenge = witness("z", B, negative=not negative)
+    duplicates = tuple(witness(f"copy{i}", B, negative=negative) for i in range(256))
+    rows = (B, selected, *duplicates, challenge)
+    execution = SyntheticExecution(*rows)
+    query = request(B, *rows)
+    run = RunOptions(hints=tuple(copy.ref for copy in duplicates))
+    result = _report(Engine(execution).verify_route(query, Route(selected.ref), run=run))
+
+    assert execution.calls == [B.ref, selected.ref, challenge.ref]
+    assert result.stop_reason == "settled" and result.within_context_complete
+    assert result.route and result.route.complete and result.route.outcome == "failed"
+    assert len(result.conflicts) == 1 and result.conflicts[0].established
+    assert {row.witness for row in result.supports} == {challenge.ref, selected.ref}
+
+
+def test_skipping_redundant_proofs_still_checks_an_explicit_selection() -> None:
+    duplicate = witness("Alternative", B)
+    rows = (B, S, duplicate)
+    execution = SyntheticExecution(*rows)
+    engine = Engine(execution)
+    query = request(B, *rows)
+    result = _report(engine.verify(query, run=RunOptions(max_candidates=1)))
+    assert result.within_context_complete and result.stop_reason == "settled"
+    assert execution.calls == [B.ref, duplicate.ref]
+
+    execution.failures[S.ref] = Rejected("wrong_target")
+    cited = _report(engine.verify_route(query, Route(S.ref)))
+    assert execution.calls[-1] == S.ref
+    assert cited.assessment.status == "verified"
+    assert cited.route and cited.route.outcome == "failed"
+
+
+def test_one_structural_failure_excludes_all_uses_of_the_invalid_import() -> None:
+    bad = example("Bad", Kind.PROOF, "Init/Bad.lean", "bad", "-- reserved prefix", "bad")
+    helper = import_proof(witness("Helper", None), bad)
+    direct = import_proof(witness("Direct", B, negative=True), bad)
+    indirect = import_proof(witness("Indirect", B, negative=True), helper)
+    rows = (B, S, bad, helper, direct, indirect)
+    query = request(B, *rows)
+    for first in (direct, indirect):
+        execution = SyntheticExecution(*rows)
+        run = RunOptions(max_candidates=1, hints=(first.ref,))
+        result = _report(Engine(execution).verify_route(query, Route(S.ref), run=run))
+
+        assert execution.calls == [B.ref, S.ref]
+        assert dict(result.observations)[first.ref].culprit == bad.ref
+        assert result.assessment.status == "verified" and result.within_context_complete
+        assert result.route and result.route.outcome == "closed" and result.route.complete
+        assert dict(result.rejected_inputs) == {
+            ref: bad.ref for ref in (direct.ref, helper.ref, indirect.ref)
+        }
+
+
+def test_rejected_witness_does_not_open_its_checked_assumptions() -> None:
+    execution = SyntheticExecution(A, B, P)
+    execution.failures[P.ref] = Rejected("wrong_target")
+    result = _report(Engine(execution).verify_route(request(P, A, B, P), Route(P.ref)))
+
+    assert result.assessment.status == "failed" and not result.assessment.remaining
+    assert result.route and result.route.outcome == "failed" and not result.route.open_leaves
+    assert {row.kind for row in result.route.blockers} == {"rejected_check"}
+
+
+def test_examining_only_one_missing_binding_cannot_change_a_citation() -> None:
+    # The same A is mandatory through either the direct or inherited path.
+    helper = witness("Helper", None, A)
+    inherited = import_proof(witness("X", B, C, negative=True), helper)
+    direct = witness("Y", B, A, C, negative=True)
+    rows = (A, B, S, helper, inherited, direct)
+    for first in (inherited, direct):
+        execution = SyntheticExecution(*rows)
+        run = RunOptions(max_candidates=1, hints=(first.ref,))
+        result = _report(Engine(execution).verify_route(request(B, *rows), Route(S.ref), run=run))
+        assert execution.calls == [B.ref, S.ref]
+        assert result.assessment.status == "unverifiable" and not result.conclusion_settled
+        assert result.route and result.route.outcome == "incomplete"
+
+
+def test_rejecting_an_import_cannot_reopen_a_settled_claim() -> None:
+    # A is absent. Rejecting Bad removes X. It cannot remove C from Y.
+    bad = witness("Bad", None)
+    x = import_proof(witness("X", B, A, C, negative=True), bad)
+    y = witness("Y", B, A, C, negative=True)
+    rows = (B, C, S, x, y, bad)
+    settled = False
+    for limit in range(5):
+        execution = SyntheticExecution(*rows)
+        execution.failures[bad.ref] = Rejected("mismatch")
+        run = RunOptions(max_candidates=limit, hints=(x.ref,))
+        result = _report(Engine(execution).verify_route(request(B, *rows), Route(S.ref), run=run))
+        assert not settled or result.conclusion_settled
+        settled = result.conclusion_settled
+        if settled:
+            assert result.assessment.certified_sign == "positive"
+            assert result.route and result.route.outcome == "closed"
+    assert settled
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_checked_defeat_blocks_all_uses_of_a_shared_import(timeout: bool) -> None:
+    helper = witness("Helper", None, A)
+    middle = import_proof(witness("Middle", None), helper)
+    direct = import_proof(witness("Direct", B, negative=True), helper)
+    indirect = import_proof(witness("Indirect", B, negative=True), middle)
+    rows = (A, B, R, S, helper, middle, direct, indirect)
+    execution = SyntheticExecution(*rows)
+    if timeout:
+        execution.failures[helper.ref] = Incomplete("timeout")
+    result = _report(Engine(execution).verify_route(request(B, *rows), Route(S.ref)))
+
+    assert result.assessment.certified_sign == "positive"
+    assert result.route and result.route.outcome == "closed"
+    assert R.ref in execution.calls and execution.calls.count(helper.ref) == 1
+    assert all(
+        s.target != B.ref or s.witness == S.ref or not s.grounding_round for s in result.supports
+    )

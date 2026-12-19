@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import IntFlag, auto
 from typing import Literal
 
 from ..contracts import Artifact, Kind, Ref, Route, _Status
@@ -17,6 +18,27 @@ type BlockerKind = Literal[
     "pending_check",
     "rejected_check",
 ]
+
+
+class Purpose(IntFlag):
+    """Independent reasons to seek an observation, with no implied priority."""
+
+    SELECTED_ROOT = auto()
+    SELECTED_WITNESS = auto()
+    DECISIVE_CHALLENGE = auto()
+    UNRESOLVED_SUPPORT = auto()
+    REQUIRED_INPUT = auto()
+    EXPLANATION = auto()
+    ROUTE_EXPLANATION = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class Question:
+    """One fresh check can contribute to several parts of the investigation."""
+
+    witness: Ref
+    goal: Ref
+    purposes: Purpose
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,8 +120,24 @@ class State:
 
 
 @dataclass(frozen=True, slots=True)
+class Completeness:
+    """Whether the answer survives further checks and its explanation is finished."""
+
+    outcome_settled: bool
+    explanation_complete: bool = False
+
+    def __post_init__(self) -> None:
+        if self.explanation_complete and not self.outcome_settled:
+            raise ValueError("a complete explanation requires a settled outcome")
+
+
+@dataclass(frozen=True, slots=True)
 class Assessment:
-    """Ordinary outcome with a separate reading of the checked evidence alone."""
+    """Ordinary outcome and the reading of the checked evidence alone.
+
+    Grounded and refuted premises are established across completions. Remaining
+    includes open assumptions and any premises whose status is still uncertain.
+    """
 
     kind: Kind
     status: Status
@@ -110,6 +148,7 @@ class Assessment:
     remaining: tuple[Ref, ...]
     observed_status: Status
     certified_sign: Sign | None
+    completeness: Completeness
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,11 +166,16 @@ class Support:
 
 @dataclass(frozen=True, slots=True)
 class Conflict:
-    """Both sides grounded before applying the endpoint veto."""
+    """Both sides ground on observed evidence before applying the endpoint veto.
+
+    A conflict is established when every listed witness remains grounded across
+    completions. Otherwise the observed list may lose witnesses.
+    """
 
     target: Ref
     positive: tuple[Ref, ...]
     negative: tuple[Ref, ...]
+    established: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,19 +207,27 @@ class RouteBlocker:
 
 @dataclass(frozen=True, slots=True)
 class RouteAssessment:
-    """A signed derivation, independently of alternative support for its target."""
+    """A signed derivation, independently of alternative support for its target.
+
+    Grounding describes the observed derivation before the root veto. Defeated
+    premises have established opposition even if other checks remain pending.
+    """
 
     selection: Route
     selection_digest: bytes
     sign: Sign | None
     outcome: RouteOutcome
-    complete: bool
+    completeness: Completeness
     open_leaves: tuple[Ref, ...]
     defeated: tuple[Ref, ...]
     unexamined: tuple[Ref, ...]
     instances: tuple[tuple[Ref, bytes], ...]
     grounded: bool | None
     blockers: tuple[RouteBlocker, ...]
+
+    @property
+    def complete(self) -> bool:
+        return self.completeness.explanation_complete
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +238,19 @@ class Evaluation:
     supports: tuple[Support, ...]
     obligations: tuple[Obligation, ...]
     conflicts: tuple[Conflict, ...]
-    conclusion_settled: bool
-    within_context_complete: bool
     route: RouteAssessment | None
-    questions: tuple[Ref, ...]
+    outstanding: tuple[Question, ...]
+    rejected_inputs: tuple[tuple[Ref, Ref], ...] = ()
+
+    @property
+    def conclusion_settled(self) -> bool:
+        return self.assessment.completeness.outcome_settled
+
+    @property
+    def within_context_complete(self) -> bool:
+        return self.assessment.completeness.explanation_complete
+
+    @property
+    def questions(self) -> tuple[Ref, ...]:
+        """Expose witness labels for callers that only need the pending references."""
+        return tuple(question.witness for question in self.outstanding)

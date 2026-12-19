@@ -126,7 +126,8 @@ def test_independent_defeat_can_settle_an_unchecked_citation(timeout: bool) -> N
 
     assert result.local.status == "incomplete"
     assert opponent.ref in execution.calls
-    assert result.route and result.route.outcome == "failed" and result.route.complete
+    assert result.route and result.route.outcome == "failed"
+    assert result.route.completeness.outcome_settled and not result.route.complete
     assert P.ref in result.route.unexamined
     blockers = {(row.kind, row.statement) for row in result.route.blockers}
     assert ("opposite_grounded", opponent.artifact.target) in blockers
