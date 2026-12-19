@@ -29,7 +29,7 @@ from .resources import (
 from .selection import validate_route
 
 _MAX_CANDIDATES = 256
-_POLICY = digest_record("policy", {"inference": "grounding-v1", "assurance": "experimental"})
+_POLICY = digest_record("policy", {"inference": "wfs-citation-v2", "assurance": "experimental"})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -200,7 +200,7 @@ class OperationScope(_Requests):
         self._require_owner()
         budget = self._budget
         if run is not self._defaults and (run.limits is not None or run.cancelled is not None):
-            budget = budget.tighten(run.limits or Limits(), cancelled=run.cancelled)
+            budget = budget.tighten(run.limits, cancelled=run.cancelled)
         try:
             with self._calls.admit():
                 return self._process(request, purpose, route, run, budget)
@@ -228,8 +228,8 @@ class OperationScope(_Requests):
             limit = min(run.max_candidates, self._defaults.max_candidates)
             mode = _restrict_mode(self._defaults.mode, run.mode)
             query = Query(request.root, purpose, route, mode, limit, hints)
-            decision = Coordinator(index, query, self._resolver, child).run()
-            return _report(query, digest, decision)
+            with Coordinator(index, query, self._resolver, child).run() as decision:
+                return _report(query, digest, decision)
 
 
 def _restrict_mode(outer: Mode, inner: Mode) -> Mode:

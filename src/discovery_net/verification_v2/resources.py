@@ -112,14 +112,15 @@ class Budget:
 
     def tighten(
         self,
-        limits: Limits,
+        limits: Limits | None,
         *,
         stage: str | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> Budget:
         """Return a view with additional ceilings and shared operation accounting."""
-        child = self._child(limits.work, limits.transient_bytes)
-        if limits.seconds is not None:
+        # A cancellation-only view inherits every meter and the original deadline.
+        child = copy(self) if limits is None else self._child(limits.work, limits.transient_bytes)
+        if limits is not None and limits.seconds is not None:
             child._deadline = min(child._deadline, monotonic() + limits.seconds)
         if stage is not None:
             child._stage = stage

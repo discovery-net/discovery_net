@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 
@@ -14,12 +15,14 @@ from discovery_net.verification_v2 import (
     Route,
     VerificationRequest,
     Verifier,
+    coordinator,
     resources,
 )
 from discovery_net.verification_v2.api import Engine, RunOptions, VerificationReport
 from discovery_net.verification_v2.context import ContextIndex, build_index
+from discovery_net.verification_v2.evaluation import evaluate
 from discovery_net.verification_v2.evidence import Rejected
-from discovery_net.verification_v2.identity import context_digest, selection_digest
+from discovery_net.verification_v2.identity import context_digest, digest_record, selection_digest
 from discovery_net.verification_v2.resources import (
     AdmissionBusy,
     AdmissionDomain,
@@ -34,6 +37,7 @@ from ._synthetic import (
     Example,
     P,
     Q,
+    R,
     S,
     SyntheticExecution,
     example,
@@ -83,6 +87,65 @@ def test_expanded_context_cannot_reset_the_operation_budget() -> None:
     assert not execution.calls
 
 
+def test_call_cancellation_alone_preserves_operation_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The operation permits more work and time than the defaults. A call-level
+    # cancellation predicate must not silently reintroduce either default.
+    now = 0.0
+    monkeypatch.setattr(resources, "monotonic", lambda: now)
+    execution = SyntheticExecution(B)
+    execution.work[B.ref] = Limits().work + 1
+    engine = Engine(execution, limits=Limits(work=2 * Limits().work, seconds=600))
+
+    def cancelled() -> bool:
+        nonlocal now
+        now = 400.0
+        return False
+
+    with engine.operation() as op:
+        result = op.verify(request(B, B), run=RunOptions(cancelled=cancelled))
+        assert isinstance(result, VerificationReport)
+        assert result.assessment.status == "well_formed"
+        with pytest.raises(BudgetExceeded):
+            op.charge(Limits().work)
+    assert execution.calls == [B.ref]
+
+
+def test_cancelled_reassessment_returns_the_settled_observation_prefix() -> None:
+    opposing = witness("opposing", A)
+    execution = SyntheticExecution(A, opposing, R)
+    engine = Engine(execution)
+    with (
+        engine.operation() as op,
+        patch.object(coordinator, "evaluate", wraps=evaluate) as assess,
+    ):
+        held: list[int] = []
+
+        def cancel_reassessment() -> bool:
+            if assess.call_count > len(held):
+                budget = assess.call_args.kwargs["options"].meter
+                assert isinstance(budget, resources.Budget)
+                held.append(budget.transient_bytes)
+            return len(held) == 3
+
+        # The new witness has been recorded. Its inference is still in progress.
+        run = RunOptions(hints=(R.ref,), cancelled=cancel_reassessment)
+        result = op.verify(request(A, A, opposing, R), run=run)
+        assert isinstance(result, VerificationReport)
+        assert result.stop_reason == "cancelled"
+        # No bodies grew. The third assessment also holds the previous result.
+        assert held[2] > held[1]
+        assert result.assessment.status == "failed" and result.conclusion_settled
+        assert not result.within_context_complete and not result.conflicts
+        assert execution.calls == [A.ref, R.ref, opposing.ref]
+        assert tuple(dict(result.observations)) == (A.ref, R.ref)
+        assert tuple(row.witness for row in result.supports) == (R.ref,)
+        # Both in-flight and retained snapshot storage has been released.
+        with op.reserve(Limits().transient_bytes):
+            op.charge()
+
+
 def test_failed_admission_releases_only_transient_capacity() -> None:
     execution = SyntheticExecution(B)
     engine = Engine(execution, limits=Limits(transient_bytes=128 * 1024))
@@ -104,6 +167,9 @@ def test_closed_citation_forces_only_named_rechecks_and_can_rebuild_the_union() 
     assert isinstance(result, VerificationReport)
     assert result.route and result.route.outcome == "closed"
     assert result.assurance == "experimental"
+    assert result.policy_digest == digest_record(
+        "policy", {"inference": "wfs-citation-v2", "assurance": "experimental"}
+    )
     assert result.route.selection_digest == selection_digest(_ROUTE)
     assert result.context_digest == context_digest(graph.context)
     assert set(execution.calls) == {B.ref, C.ref, S.ref, Q.ref}
@@ -126,6 +192,36 @@ def test_closed_citation_forces_only_named_rechecks_and_can_rebuild_the_union() 
     assert replay.local.cause == "missing_bundle"
     assert replay.route and replay.route.outcome == "incomplete"
     assert not execution.calls
+
+
+def test_named_steps_share_an_assessment_and_stop_at_rejection() -> None:
+    premises = tuple(
+        example(f"T{i}", Kind.CLAIM, f"T{i}.lean", f"t{i}", f"-- statement {i}", str(i))
+        for i in range(16)
+    )
+    selected = witness("selected", C, *premises)
+    proofs = tuple(witness(f"close{i}", claim) for i, claim in enumerate(premises))
+    rows = (C, selected, *premises, *proofs)
+    edges = tuple(
+        Discharge(selected.ref, claim.ref, proof.ref)
+        for claim, proof in zip(premises, proofs, strict=True)
+    )
+    route = Route(selected.ref, edges)
+    run = RunOptions(max_candidates=0)
+    execution = SyntheticExecution(*rows)
+    with patch.object(coordinator, "evaluate", wraps=evaluate) as assess:
+        result = Engine(execution).verify_route(request(C, *rows), route, run=run)
+    assert isinstance(result, VerificationReport)
+    assert result.route and result.route.outcome == "closed"
+    assert assess.call_count <= 3
+    assert len(execution.calls) == len(rows)
+
+    execution = SyntheticExecution(*rows)
+    execution.failures[selected.ref] = Rejected("wrong_target")
+    failed = Engine(execution).verify_route(request(C, *rows), route, run=run)
+    assert isinstance(failed, VerificationReport)
+    assert failed.route and failed.route.outcome == "failed" and failed.route.complete
+    assert not set(execution.calls).intersection(proof.ref for proof in proofs)
 
 
 def test_hints_affect_bounded_search_but_never_override_a_selection() -> None:

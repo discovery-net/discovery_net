@@ -228,6 +228,9 @@ def test_named_route_distinguishes_selected_proof_from_available_alternative(
     assert result.assessment.status == "verified"
     assert result.route is not None
     assert result.route.outcome == expected
+    assert result.route.grounded is (None if expected == "incomplete" else expected == "closed")
+    if expected == "failed":
+        assert any(reason.kind == "rejected_check" for reason in result.route.blockers)
     if expected == "conditional":
         assert result.route.open_leaves == (A.ref,)
 
@@ -450,3 +453,51 @@ def test_warm_search_agrees_with_full_evidence_after_every_subset_change() -> No
             # A disconnected conflict in the other head need never be sought.
             expected = tuple(c for c in full.conflicts if c.target == root.ref)
             assert tuple(c for c in result.conflicts if c.target == root.ref) == expected
+
+
+@pytest.mark.parametrize("denied_first", [True, False])
+def test_coverage_of_decisive_defeat_is_independent_of_sibling_order(denied_first: bool) -> None:
+    denied, other = (A, B) if denied_first else (B, A)
+    both = witness("both", C, A, B)
+    blocker = witness("blocker", denied, negative=True)
+    sibling = witness("sibling", other)
+    graph = A, B, C, both, blocker, sibling
+    run = SyntheticExecution(*graph)
+    result = _report(Engine(run).verify(request(both, *graph)))
+
+    # The unrelated sibling contributes no evidence about the defeated premise.
+    assert (sibling.ref in run.calls) != denied_first
+    assert result.assessment.status == "failed"
+    assert result.assessment.refuted == (denied.ref,)
+    assert result.conclusion_settled and result.within_context_complete
+    assert result.stop_reason == "settled"
+    assert not result.obligations
+
+
+def test_pending_attack_can_break_an_indirect_negative_cycle() -> None:
+    # While A holds, B supports C which defeats B. Denying A breaks this loop.
+    attack = witness("denyA", A, negative=True)
+    graph = (
+        A,
+        B,
+        C,
+        S,
+        attack,
+        witness("proveA", A),
+        witness("viaBoth", C, A, B),
+        witness("denyB", B, C, negative=True),
+    )
+    execution = SyntheticExecution(*graph)
+    execution.failures[attack.ref] = Incomplete("timeout")
+    engine = Engine(execution)
+    query = request(B, *graph)
+    pending = _report(engine.verify(query))
+    assert pending.assessment.observed_status == "well_formed"
+    assert pending.assessment.status == "unverifiable"
+    assert not pending.conclusion_settled and not pending.within_context_complete
+
+    del execution.failures[attack.ref]
+    restored = _report(engine.verify(query))
+    assert restored.assessment.certified_sign == "positive"
+    assert restored.assessment.status == "verified"
+    assert restored.conclusion_settled and restored.within_context_complete

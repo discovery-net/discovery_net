@@ -6,6 +6,8 @@ from itertools import product
 
 import pytest
 
+from discovery_net.verification_v2.assessment import compiler
+from discovery_net.verification_v2.assessment.model import Snapshot
 from discovery_net.verification_v2.contracts import Artifact, Discharge, Kind, Ref, Route, Source
 from discovery_net.verification_v2.evaluation import (
     Conflict,
@@ -13,10 +15,11 @@ from discovery_net.verification_v2.evaluation import (
     Fact,
     Obligation,
     Support,
-    _Program,
     evaluate,
     interrupted,
 )
+from discovery_net.verification_v2.inference import bounds
+from discovery_net.verification_v2.inference.model import Truth
 
 A, B, C, P, Q, R, S, X = map(Ref, "ABCPQRSX")
 
@@ -247,7 +250,9 @@ def test_selected_inherited_discharge_and_unfinished_challenge() -> None:
     facts[Q] = Fact("accepted", (A,), b"Q")
     del facts[R]
     result = evaluate(C, graph, facts, route=route)
-    assert result.assessment.status == "verified" and not result.conclusion_settled
+    assert result.assessment.observed_status == "verified"
+    assert result.assessment.status == "unverifiable" and not result.conclusion_settled
+    assert result.assessment.certified_sign is None
     assert result.route and result.route.outcome == "incomplete"
     assert result.questions == (R,)
     inherited = next(rule for rule in result.supports if rule.witness == Q)
@@ -396,14 +401,30 @@ def _three_valued(rules: tuple[Support, ...]) -> _Truth:
         denials = updates
 
 
+def _compiled_model(rules: tuple[Support, ...], axioms: set[Ref]) -> _Truth:
+    graph = {h: _statement(h, Kind.AXIOM if h in axioms else Kind.CLAIM) for h in _HEADS}
+    for rule in rules:
+        graph[rule.witness] = _rule(
+            rule.witness, rule.target, *rule.premises, negative=rule.sign == "negative"
+        )
+    facts = _accepted(graph)
+    meter = EvaluationOptions()
+    bodies = compiler.normalize(graph, facts, meter)
+    snapshot = Snapshot(graph[A], graph, facts, {}, bodies, False, None, None, meter)
+    state, _ = compiler.infer(snapshot, bounds.solve)
+    return (
+        {h for h in _HEADS if state.usable(h).observed == Truth.TRUE},
+        {h for h in _HEADS if state.negative(h).observed == Truth.TRUE},
+        {h for h in _HEADS if state.negative(h).observed == Truth.UNDEFINED},
+    )
+
+
 def test_all_two_head_graphs_match_two_independent_models() -> None:
     count = 0
     for (axiom_a, rules_a), (axiom_b, rules_b) in product(_head_cases(A), _head_cases(B)):
         axioms = {ref for ref, axiom in ((A, axiom_a), (B, axiom_b)) if axiom}
         rules = rules_a + rules_b
-        program = _Program(set(_HEADS), axioms, rules, lambda _work: None)
-        bounds = program.bounds(set(), set())
-        actual = set(bounds.certain), bounds.defeated, bounds.challenged - bounds.defeated
+        actual = _compiled_model(rules, axioms)
         assert actual == _reference(rules, axioms) == _three_valued(rules)
         count += 1
     assert count == 73_984
@@ -473,3 +494,18 @@ def test_standalone_proof_and_local_definition_have_no_statement_rules() -> None
     assert not proof.supports
     assert proof.assessment.status == "verified"
     assert proof.route and proof.route.outcome == "closed"
+
+
+def test_checked_witness_cannot_drop_assumptions_inherited_from_imports() -> None:
+    graph = _example()
+    graph[Q] = replace(graph[Q], dependencies=(P,))
+    facts = _accepted(graph)
+    with pytest.raises(ValueError, match="missing inherited premise"):
+        evaluate(C, graph, facts)
+
+    facts[Q] = replace(facts[Q], premises=(A, B))
+    result = evaluate(C, graph, facts)
+    assert result.assessment.status == "well_formed"
+    row = next(rule for rule in result.supports if rule.witness == Q)
+    assert row.direct_premises == (B,) and row.premises == (A, B)
+    assert row.grounding_round is None

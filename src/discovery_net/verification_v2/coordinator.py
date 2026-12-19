@@ -5,7 +5,8 @@ No input, decision or inverse index is shared between calls.
 """
 
 from collections import Counter
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from typing import Literal
@@ -20,6 +21,7 @@ from .resources import Budget, BudgetExceeded
 
 type Purpose = Literal["assessment", "local", "route"]
 type Mode = Literal["reuse", "rebuild", "rebuild_closure", "replay"]
+_NAMED_BATCH = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,10 +66,15 @@ class Coordinator:
         self._resolver = resolver
         self._budget = budget
         self._retained = ExitStack()
+        self._snapshot = ExitStack()
+        # Fixed report rows, conflicts, obligations, questions and route endpoints.
+        # Expanded bodies and their per-occurrence blockers are added as we learn them.
+        edges = len(query.route.discharges) if query.route is not None else 0
+        self._output_bytes = 1024 + 512 * len(index.by_ref) + 192 * edges
         self._plan = Plan(index, budget=budget)
         self._options = EvaluationOptions(
             local=query.purpose == "local",
-            charge=budget.charge,
+            meter=budget,
             witnesses_by_target=index.witnesses_by_target,
             route_digest=(
                 _selection_digest(query.route, budget=budget) if query.route is not None else None
@@ -78,10 +85,21 @@ class Coordinator:
         self._attempts: Counter[Ref | None] = Counter()
         self._settled: tuple[Evaluation, int] | None = None
 
-    def run(self) -> Decision:
-        """Acquire the mandatory closure and then only relevant alternatives."""
-        with self._retained:
-            return self._assess()
+    @contextmanager
+    def run(self) -> Iterator[Decision]:
+        """Keep the result and its observations reserved through report projection."""
+        # Prepay for canonical observation order and the conservative interruption
+        # report. After cancellation we can no longer request space or charge work.
+        count = len(self._index.by_ref)
+        route = self._query.route
+        edges = len(route.discharges) if route is not None else 0
+        self._budget.charge(count * count.bit_length() + edges * edges.bit_length())
+        with (
+            self._budget.reserve(1024 + 256 * (count + edges)),
+            self._retained,
+            self._snapshot,
+        ):
+            yield self._assess()
 
     def _assess(self) -> Decision:
         try:
@@ -103,8 +121,25 @@ class Coordinator:
             return self._finish(stopped, exc.cause.value)
 
     def _search(self) -> Decision:
-        query = self._query
         while True:
+            step = self._evaluate()
+            if isinstance(step, Decision):
+                return step
+            self._acquire_batch(step)
+
+    def _acquire_batch(self, refs: tuple[Ref, ...]) -> None:
+        """Reassess immediately when a required step rejects the selection."""
+        for ref in refs:
+            # A prior closure in this batch may already have acquired the job.
+            if ref not in self._facts:
+                self._acquire(ref)
+            if self._facts[ref].outcome == "rejected":
+                return
+
+    def _evaluate(self) -> Decision | tuple[Ref, ...]:
+        query = self._query
+        with ExitStack() as output:
+            output.enter_context(self._budget.reserve(self._output_bytes))
             decision = evaluate(
                 query.root,
                 self._index.by_ref,
@@ -113,17 +148,34 @@ class Coordinator:
                 options=self._options,
             )
             self._budget.check()
-            if query.purpose == "local" or not decision.questions:
-                return self._finish(
-                    decision, "settled" if decision.within_context_complete else "incomplete"
-                )
             if decision.conclusion_settled and (decision.route is None or decision.route.complete):
-                # Observations are append-only. Keep just the cursor for a settled snapshot.
+                # Keep only the last coherent result and its append-only observation prefix.
                 self._settled = decision, len(self._observations)
-            witness = self._choose(decision.questions)
-            if not self._admit_candidate(witness):
-                return self._finish(decision, "candidate_limit")
-            self._acquire(witness)
+                self._snapshot.close()
+                self._snapshot.enter_context(output.pop_all())
+            jobs = self._next(decision)
+            if isinstance(jobs, str):
+                self._retained.enter_context(output.pop_all())
+                return self._finish(decision, jobs)
+            return jobs
+
+    def _next(self, decision: Evaluation) -> tuple[Ref, ...] | str:
+        """Dispatch only fresh jobs, prioritizing requested steps over alternatives."""
+        route = decision.route
+        if self._query.purpose == "local" or not decision.questions:
+            complete = decision.within_context_complete and (route is None or route.complete)
+            return "settled" if complete else "incomplete"
+        self._budget.charge(len(decision.questions))
+        fresh = tuple(ref for ref in decision.questions if ref not in self._facts)
+        if not fresh:
+            return "incomplete"
+        if route is not None and not route.complete:
+            named = (ref for ref in fresh if ref in self._selected)
+            batch = tuple(islice(named, _NAMED_BATCH))
+            if batch:
+                return batch
+        witness = self._choose(fresh)
+        return (witness,) if self._admit_candidate(witness) else "candidate_limit"
 
     def _admit_candidate(self, witness: Ref) -> bool:
         if witness in self._selected:
@@ -193,7 +245,7 @@ class Coordinator:
             premises = set(artifact.assumptions)
             for parent in artifact.dependencies:
                 premises.update(self._facts[parent].premises)
-            self._budget.charge(len(premises))
+            self._budget.charge(len(premises) * len(premises).bit_length())
             if premises:
                 self._retained.enter_context(self._budget.reserve(64 * len(premises)))
             return tuple(sorted(premises))
@@ -222,6 +274,10 @@ class Coordinator:
         observation: LocalObservation,
         premises: tuple[Ref, ...] = (),
     ) -> None:
+        # The two support tuples reference existing labels. A selected occurrence
+        # can additionally produce its own blocker even for a shared subderivation.
+        named = self._query.route is not None and ref in self._selected
+        self._output_bytes += (192 if named else 32) * len(premises)
         self._observations[ref] = observation
         self._facts[ref] = Fact(
             observation.status,
