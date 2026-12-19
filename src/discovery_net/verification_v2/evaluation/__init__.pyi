@@ -1,41 +1,38 @@
 """Evaluate mathematical support and named derivations using the same evidence."""
 
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Protocol
 
 from ..contracts import Derivation, Observation, Ref, VerificationRequest
-from ..resources import Budget
+from .investigation import Investigation
+
+class WorkMeter(Protocol):
+    """The accounting operations inference needs from the engine's budget."""
+
+    def check(self) -> None: ...
+    def charge(self, work: int) -> None: ...
+    def reserve(self, transient_bytes: int) -> AbstractContextManager[None]: ...
 
 class Evaluator:
-    """Reason over one immutable snapshot of observations within a single context.
-
-    Both operations may share inference. Neither acquires evidence or schedules work.
-    """
+    """Reason over one fixed snapshot without acquiring evidence or scheduling work."""
 
     def __init__(self, observations: Mapping[Ref, Observation]) -> None: ...
-    def assess(self, request: VerificationRequest, *, budget: Budget) -> AssessmentResult:
+    def assess(self, request: VerificationRequest, *, meter: WorkMeter) -> AssessmentResult:
         """Determine the root's standing across all relevant support and challenges."""
         ...
     def check_derivation(
-        self, request: VerificationRequest, derivation: Derivation, *, budget: Budget
+        self, request: VerificationRequest, derivation: Derivation, *, meter: WorkMeter
     ) -> DerivationResult:
         """Check the selected steps without substituting alternative proofs."""
         ...
-
-class CheckReason(StrEnum):
-    SUPPORT = "support"
-    CHALLENGE = "challenge"
-    SELECTED = "selected"
-    PREREQUISITE = "prerequisite"
-
-@dataclass(frozen=True, slots=True)
-class CandidateCheck:
-    """An artifact whose verification could change the conclusion for a goal."""
-
-    goal_ref: Ref
-    artifact_ref: Ref
-    reason: CheckReason
+    def identify_candidates(
+        self, request: VerificationRequest, *, derivation: Derivation | None = ..., meter: WorkMeter
+    ) -> Investigation:
+        """Identify relevant checks and determine coverage for the requested scope."""
+        ...
 
 class AssessmentStatus(StrEnum):
     VERIFIED = "verified"
@@ -46,14 +43,11 @@ class AssessmentStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class AssessmentResult:
-    """The root's standing and any checks relevant to its assessment."""
+    """The root's standing under the available evidence."""
 
     status: AssessmentStatus
-    outcome_settled: bool
-    explanation_complete: bool
     open_premises: tuple[Ref, ...]
     conflicts: tuple[Ref, ...]
-    candidate_checks: tuple[CandidateCheck, ...]
 
 class DerivationStatus(StrEnum):
     CLOSED = "closed"
@@ -63,9 +57,8 @@ class DerivationStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class DerivationResult:
-    """The outcome and remaining checks for one specific derivation."""
+    """The validity of one specific derivation."""
 
-    outcome: DerivationStatus
+    status: DerivationStatus
     open_premises: tuple[Ref, ...]
     defeated_premises: tuple[Ref, ...]
-    candidate_checks: tuple[CandidateCheck, ...]

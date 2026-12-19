@@ -6,6 +6,7 @@ from typing import Literal, Protocol
 
 from ..contracts import Derivation, Mode, Observation, Ref, VerificationRequest
 from ..evaluation import AssessmentResult, DerivationResult
+from ..evaluation.investigation import Completeness
 from ..resources import Limits
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -25,6 +26,7 @@ class VerificationReport:
     local: Observation | None
     assessment: AssessmentResult
     derivation_result: DerivationResult | None
+    completeness: Completeness
     stop_reason: str
     assurance: Literal["experimental"]
 

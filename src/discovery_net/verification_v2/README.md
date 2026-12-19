@@ -13,15 +13,22 @@ Only the Python standard library and this package belong in the verifier's impor
 Callers use [`Verifier`](engine/__init__.pyi). The engine uses the internal
 [`Evaluator`](evaluation/__init__.pyi) to reason over a fixed snapshot of observations.
 
-- `verify(request)` uses `assess(request, budget=...)` to obtain an `AssessmentResult`.
+- `verify(request)` uses `assess(request, meter=...)` to obtain an `AssessmentResult`.
 - `verify_derivation(request, derivation)` also calls
-  `check_derivation(request, derivation, budget=...)` on the same snapshot. The engine
+  `check_derivation(request, derivation, meter=...)` on the same snapshot. The engine
   adds this separate `DerivationResult` to the verification report.
 - `verify_local(request)` restricts work to mandatory prerequisites and the root.
 
-Each evaluator result identifies its own candidate checks. Only the engine chooses
-work. When new observations arrive, it evaluates the updated snapshot before
-combining results. A claim can be verified by one proof while a cited proof fails.
+Both results expose a `status` and the relevant mathematical premises. Evaluation
+uses only the `WorkMeter` operations of the shared budget to check for interruption,
+charge work and reserve temporary memory.
+
+`identify_candidates()` returns a separate [investigation](evaluation/investigation.pyi)
+for the same snapshot. Only the engine chooses which checks to run. It copies
+`completeness` into the report for the requested scope, including the selected
+derivation when supplied. One defeated premise can settle a failure while another
+premise remains unchecked. Missing evidence can leave no runnable candidates
+even though the outcome is unsettled.
 
 ## Where to implement and test a change
 
