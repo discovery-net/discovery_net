@@ -26,6 +26,77 @@ Here B and S stand for requests with the indicated root. See the
 values. They also cover a refuted premise, a conflicting pair, an independent
 repair and a circular argument.
 
+## Reading a decision
+
+The experimental policy is `wfs-citation-v2`. The context and selected route
+still use their original digests. Interpret each report under its own policy.
+
+- `local` describes the check on the exact artifact. An accepted implication
+  can have an unusable premise.
+- `assessment.observed_status` records what follows from checked evidence.
+  For a full assessment, `assessment.status` is `unverifiable` while outstanding
+  checks could still change the verdict and the evaluator cannot certify it.
+  A local-only request returns the observed reading and grants no signed conclusion.
+- `assessment.certified_sign` is available only for an uncontested statement.
+  A failed positive goal alone says nothing about whether its negation is usable.
+- `conclusion_settled` refers to the ordinary verdict. The explanation can
+  still be missing a conflict check, leaving `within_context_complete` false.
+- `route.grounded` records whether the selected derivation works on observed
+  evidence before applying the endpoint veto. Its value is unknown when a
+  missing check prevents that decision. `route.outcome` answers whether this
+  exact use is safe in context. `route.complete` tracks the route independently.
+
+If a proof and a refutation both ground, retain both witnesses and record a
+conflict. Both signed citations fail at that target, even if neither uses any
+premises. A citation of a refutation can close when the target fails and there
+is no grounded or unresolved opposing proof. An independent proof can settle
+a claim without repairing a failed selection.
+
+In a selected route, omitted discharges remain open assumptions. A fully
+checked but intrinsically unresolved challenge gives a conditional result.
+Inspect `route.blockers` to distinguish these two cases. A pending check that
+could affect the outcome gives an incomplete result. Every selected edge
+must use the exact named witness, including for inherited premises.
+
+## Inference and pending evidence
+
+The compiler assigns each statement three logical atoms. A positive witness
+derives P, a refutation derives N and a claim can discharge a premise only
+through E. The body of each witness requires E for every effective premise.
+An empty checked body is an unconditional fact. A custom axiom has no positive
+seed. Disconnected evidence cannot supply a premise from outside the context.
+
+```text
+P(a) <- E(b), E(c)      a proof using b and c
+N(a) <- E(d)            a refutation using d
+E(a) <- P(a), not N(a)
+```
+
+The [alternating fixpoint](https://www.sciencedirect.com/science/article/pii/002200009390024Q)
+computes a well-founded model. Each reduct removes rules blocked by a default
+negation, erases remaining default tests and takes the least positive closure.
+An unsupported positive cycle never grounds itself. A negative cycle can
+remain undefined after every check finishes. Grounding rounds measure
+positive derivation height in the observed model, independently of the number
+of alternating passes.
+
+The first solve covers accepted evidence. For outstanding checks, a second
+solve bounds all completions of the fixed context in truth order
+`false < undefined < true`. The lower copy contains required rules. The upper
+copy adds possible rules with only guaranteed premises. Positive inputs stay
+on their own side. Default negations read the opposite side. For each set S
+of blockers the lower closure is contained in every admissible closure, which
+is contained in the upper closure. Adding blockers can only remove consequences.
+Induction over alternating passes therefore preserves both inclusions with the
+crossed negative inputs. Matching endpoints certify a value, including
+intrinsic uncertainty. Distinct endpoints can lose correlations and leave an
+invariant answer unresolved, as in [#137](https://github.com/discovery-net/discovery_net/issues/137).
+
+The operation charges repeated evaluations and reserves scratch and retained
+snapshots. Named work is acquired in bounded batches. On interruption the
+coordinator can return a compatible previously settled snapshot with its
+own observations. Partial solver state never becomes a certificate.
+
 ## Review order
 
 All paths below are relative to [the standalone package](../src/discovery_net/verification_v2).
@@ -36,7 +107,9 @@ all graph data before each request. No callback can discover another vertex.
 | --- | --- |
 | `contracts.py`, `context.py`, `selection.py` | Admit immutable inputs, bound sizes, reject ambiguous names and construct the only reverse witness index. |
 | `planning.py` | Check edge roles, mandatory cycles, module scopes and simple Lean import headers for each requested closure. |
-| `evaluation.py` | Compute grounded support, refutations, unresolved challenges, conflicts and exact citations. This is the sole inference implementation. |
+| `evaluation.py` | Bind the solver, accounting port and assessment policy for one snapshot. |
+| `inference/` | Evaluate finite rules and uncertainty bounds using only dense atom IDs and an injected meter. |
+| `assessment/` | Compile signed evidence and derive ordinary verdicts, exact citations, provenance, coverage and outstanding questions. |
 | `identity.py`, `evidence.py`, `storage.py` | Bind synthetic checks to sources and checked parent instances. Cache bounded local observations in memory. Never cache a graph conclusion. |
 | `resources.py`, `api.py`, `coordinator.py` | Share an admission domain and operation budget, acquire relevant observations and return one scoped report. |
 
@@ -53,6 +126,14 @@ From a development checkout, run the Python tests with the default fixture port.
 ```sh
 python -m pytest -q tests/test_verification_v2.py tests/test_v2_*.py tests/v2_integration
 ```
+
+For the extended sweep use `DN_WFS_SWEEP=1 pytest -s tests/test_v2_inference_sweep.py`.
+It groups equivalent conjunctions into 160,000 solver inputs representing
+43,046,721 labelings of 16 signed rules. A separate unfounded-set oracle checks
+the completions. The test records 320,760 labelings with at least one stable
+eligibility value left unresolved. This is a property of the synthetic family.
+The 3,000 selected-route cases separately check that a definitive answer
+survives both acceptance and rejection of a pending witness.
 
 The [fixed Lean experiment](verification-v2-feasibility.md) is opt-in. On a trusted
 checkout with the pinned Lean installation, set `DISCOVERY_NET_RUN_V2_PROBE=1`
