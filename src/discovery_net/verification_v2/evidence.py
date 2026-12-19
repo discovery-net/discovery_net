@@ -57,7 +57,18 @@ class Incomplete:
     cause: str
 
 
+type _Conclusive = Accepted | Rejected
+type _Stored = _Conclusive | Discrepancy[_Conclusive]
+
+
 class Execution(Protocol):
+    """Trusted test port with fixed semantics for one resolver's lifetime.
+
+    A conclusive answer must depend only on the supplied canonical artifact
+    and bound parents. Report operational uncertainty as Incomplete. Charge
+    work through the given budget and let BudgetExceeded propagate.
+    """
+
     def check(
         self, artifact: Artifact, inputs: tuple[CheckedBinding, ...], budget: Budget, /
     ) -> Accepted | Rejected | Incomplete: ...
@@ -130,7 +141,7 @@ def _input_digest(artifact: Artifact, inputs: tuple[CheckedBinding, ...], budget
 def _observation(
     ref: Ref,
     key: bytes,
-    result: Accepted | Rejected | Incomplete | Discrepancy[Accepted | Rejected],
+    result: _Stored | Incomplete,
     *,
     reused: bool,
 ) -> LocalObservation:
@@ -163,7 +174,7 @@ class EvidenceResolver:
 
     def __init__(self, execution: Execution, *, capacity: int = 256) -> None:
         self._execution = execution
-        self._store = MemoryStore[Accepted | Rejected](capacity)
+        self._store = MemoryStore[_Conclusive](capacity)
 
     def resolve(
         self,
@@ -196,13 +207,30 @@ class EvidenceResolver:
             except AttributeError:
                 # An uninitialized slots record can have the right type and missing fields.
                 result = Incomplete("invalid_outcome")
-            budget.check()
-            if isinstance(known, Discrepancy):
-                return _observation(artifact.ref, key, known, reused=False)
-            if isinstance(result, Incomplete):
-                return _observation(artifact.ref, key, result, reused=False)
-            retained = self._store.retain(key, result)
-            return _observation(artifact.ref, key, retained, reused=False)
+            resolved = self._reconcile(key, known, result, budget)
+            return _observation(artifact.ref, key, resolved, reused=False)
+
+    def _reconcile(
+        self,
+        key: bytes,
+        known: _Stored | None,
+        result: Accepted | Rejected | Incomplete,
+        budget: Budget,
+    ) -> _Stored | Incomplete:
+        # A completed contradiction withdraws trust even if the caller just
+        # cancelled. Only a live operation can make new evidence reusable.
+        if (
+            isinstance(known, (Accepted, Rejected))
+            and not isinstance(result, Incomplete)
+            and known != result
+        ):
+            known = self._store.quarantine(key, result)
+        budget.check()
+        if isinstance(known, Discrepancy):
+            return known
+        if known is None and not isinstance(result, Incomplete):
+            self._store.insert(key, result)
+        return result
 
     def clear(self) -> None:
         self._store.clear()

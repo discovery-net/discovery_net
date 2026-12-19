@@ -256,3 +256,37 @@ def test_budget_stop_before_lookup_or_after_execution_leaves_no_record() -> None
     with pytest.raises(BudgetExceeded):
         resolver.resolve(_B, {}, budget=Budget(Limits(work=0), stage="test"))
     assert len(checker.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "disputed"),
+    [
+        (_SUCCESS, Rejected("mismatch"), True),
+        (Rejected("mismatch"), _SUCCESS, True),
+        (_SUCCESS, replace(_SUCCESS, checked_type=b"x" * 32), True),
+        (_SUCCESS, _SUCCESS, False),
+        (_SUCCESS, Incomplete("timeout"), False),
+        (_SUCCESS, Accepted(b"", b""), False),
+    ],
+)
+def test_cancelled_recheck_preserves_only_valid_disagreements(
+    first: Accepted | Rejected, second: Accepted | Rejected | Incomplete, disputed: bool
+) -> None:
+    checker = _Double()
+    resolver = EvidenceResolver(checker)
+    budget = Budget(Limits(), stage="test")
+    checker.result = first
+    original = resolver.resolve(_B, {}, budget=budget)
+
+    checker.result = second
+    cancelled = Budget(Limits(), stage="test", cancelled=lambda: len(checker.calls) == 2)
+    with pytest.raises(BudgetExceeded):
+        resolver.resolve(_B, {}, budget=cancelled, force=True)
+
+    reused = resolver.resolve(_B, {}, budget=budget)
+    assert len(checker.calls) == 2
+    if disputed:
+        assert reused.status == "incomplete" and reused.cause == "discrepancy"
+        assert reused.instance is None
+    else:
+        assert reused == replace(original, reused=True)

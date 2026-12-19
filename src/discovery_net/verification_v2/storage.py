@@ -30,20 +30,21 @@ class MemoryStore[T]:
             return self._records[key]
         return self._disputes.get(key)
 
-    def retain(self, key: bytes, result: T) -> T | Discrepancy[T]:
-        """Check even a forced recheck against previous conclusive observations."""
-        if key in self._disputes:
-            return self._disputes[key]
-        if key in self._records and self._records[key] != result:
-            conflict = Discrepancy(self._records.pop(key), result)
-            self._disputes[key] = conflict
-            return conflict
+    def quarantine(self, key: bytes, result: T) -> Discrepancy[T]:
+        """Replace an existing record with both sides of a confirmed disagreement."""
+        conflict = Discrepancy(self._records.pop(key), result)
+        self._disputes[key] = conflict
+        return conflict
+
+    def insert(self, key: bytes, result: T) -> None:
+        """Publish a new observation under exclusive admission."""
+        if key in self._records or key in self._disputes:
+            raise ValueError("cannot overwrite retained evidence")
         available = self._capacity - len(self._disputes)
         if available:
-            if key not in self._records and len(self._records) == available:
+            if len(self._records) == available:
                 self._records.popitem(last=False)
             self._records[key] = result
-        return result
 
     def clear(self) -> None:
         self._records.clear()

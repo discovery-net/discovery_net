@@ -30,6 +30,7 @@ from ._synthetic import (
     example,
     import_proof,
     request,
+    witness,
 )
 
 
@@ -227,6 +228,9 @@ def test_named_route_distinguishes_selected_proof_from_available_alternative(
     assert result.assessment.status == "verified"
     assert result.route is not None
     assert result.route.outcome == expected
+    assert result.route.grounded is (None if expected == "incomplete" else expected == "closed")
+    if expected == "failed":
+        assert any(reason.kind == "rejected_check" for reason in result.route.blockers)
     if expected == "conditional":
         assert result.route.open_leaves == (A.ref,)
 
@@ -333,6 +337,65 @@ def test_named_route_keeps_unresolved_negative_dependence_as_a_leaf() -> None:
     assert any(row.ref == A.ref and row.kind == "unresolved_negative" for row in result.obligations)
 
 
+# Both graphs cite the proof of D through A. Only the unselected challenge to C varies.
+_D = example("D", Kind.CLAIM, "D.lean", "d", "-- synthetic claim D", "d")
+_VIA_A = witness("viaA", _D, A)
+_PROOF_A = witness("proveA", A)
+_CHALLENGE_C = witness("denyC", C, negative=True)
+_SHARED = (A, C, _D, _PROOF_A, witness("proveC", C), _VIA_A, _CHALLENGE_C)
+_CHAIN = (*_SHARED, witness("denyA", A, C, negative=True))
+_CYCLE = (
+    *_SHARED,
+    B,
+    S,
+    witness("denyA", A, B, negative=True),
+    witness("denyB", B, A, C, negative=True),
+)
+
+
+@pytest.mark.parametrize(
+    ("graph", "challenge", "expected"),
+    [
+        pytest.param(_CHAIN, "accepted", "closed", id="challenge-restores-A"),
+        pytest.param(_CHAIN, "rejected", "failed", id="A-remains-defeated"),
+        pytest.param(_CHAIN, "timeout", "incomplete", id="provisional-defeat"),
+        pytest.param(_CYCLE, "accepted", "failed", id="challenge-restores-B-defeats-A"),
+        pytest.param(_CYCLE, "rejected", "conditional", id="cycle-remains-unresolved"),
+        pytest.param(_CYCLE, "timeout", "incomplete", id="cycle-may-break"),
+        pytest.param((*_CHAIN, R), "timeout", "failed", id="independent-defeat-of-A"),
+        pytest.param(
+            (*_CYCLE, witness("otherDenial", B, A, negative=True)),
+            "timeout",
+            "conditional",
+            id="cycle-independent-of-C",
+        ),
+    ],
+)
+def test_route_coverage_tracks_only_challenges_that_can_change_the_discharge(
+    graph: tuple[Example, ...],
+    challenge: Literal["accepted", "rejected", "timeout"],
+    expected: str,
+) -> None:
+    execution = SyntheticExecution(*graph)
+    if challenge == "timeout":
+        execution.failures[_CHALLENGE_C.ref] = Incomplete("timeout")
+    elif challenge == "rejected":
+        execution.failures[_CHALLENGE_C.ref] = Rejected("type_mismatch")
+
+    citation = Route(_VIA_A.ref, (Discharge(_VIA_A.ref, A.ref, _PROOF_A.ref),))
+    result = _report(Engine(execution).verify_route(request(_D, *graph), citation))
+
+    assert _CHALLENGE_C.ref in execution.calls
+    route = result.route
+    assert route and not route.unexamined
+    assert {ref for ref, _ in route.instances} == {_VIA_A.ref, _PROOF_A.ref}
+    assert (route.outcome, route.complete) == (expected, expected != "incomplete")
+    if expected == "failed":
+        assert route.defeated == (A.ref,)
+    if expected == "conditional":
+        assert route.open_leaves == (A.ref,)
+
+
 def test_worked_requests_run_with_only_copied_package_and_standard_library(tmp_path: Path) -> None:
     src = Path(__file__).parents[2] / "src" / "discovery_net" / "verification_v2"
     shutil.copytree(src, tmp_path / "discovery_net" / "verification_v2")
@@ -390,3 +453,53 @@ def test_warm_search_agrees_with_full_evidence_after_every_subset_change() -> No
             # A disconnected conflict in the other head need never be sought.
             expected = tuple(c for c in full.conflicts if c.target == root.ref)
             assert tuple(c for c in result.conflicts if c.target == root.ref) == expected
+
+
+@pytest.mark.parametrize("denied_first", [True, False])
+def test_coverage_of_decisive_defeat_is_independent_of_sibling_order(denied_first: bool) -> None:
+    denied, other = (A, B) if denied_first else (B, A)
+    both = witness("both", C, A, B)
+    blocker = witness("blocker", denied, negative=True)
+    sibling = witness("sibling", other)
+    graph = A, B, C, both, blocker, sibling
+    run = SyntheticExecution(*graph)
+    result = _report(Engine(run).verify(request(both, *graph)))
+
+    # The verdict can settle early. A complete premise partition still needs
+    # the sibling's support regardless of which side was checked first.
+    assert sibling.ref in run.calls
+    assert result.assessment.status == "failed"
+    assert result.assessment.refuted == (denied.ref,)
+    assert result.assessment.grounded == (other.ref,)
+    assert result.conclusion_settled and result.within_context_complete
+    assert result.stop_reason == "settled"
+    assert not result.obligations
+
+
+def test_pending_attack_can_break_an_indirect_negative_cycle() -> None:
+    # While A holds, B supports C which defeats B. Denying A breaks this loop.
+    attack = witness("denyA", A, negative=True)
+    graph = (
+        A,
+        B,
+        C,
+        S,
+        attack,
+        witness("proveA", A),
+        witness("viaBoth", C, A, B),
+        witness("denyB", B, C, negative=True),
+    )
+    execution = SyntheticExecution(*graph)
+    execution.failures[attack.ref] = Incomplete("timeout")
+    engine = Engine(execution)
+    query = request(B, *graph)
+    pending = _report(engine.verify(query))
+    assert pending.assessment.observed_status == "well_formed"
+    assert pending.assessment.status == "unverifiable"
+    assert not pending.conclusion_settled and not pending.within_context_complete
+
+    del execution.failures[attack.ref]
+    restored = _report(engine.verify(query))
+    assert restored.assessment.certified_sign == "positive"
+    assert restored.assessment.status == "verified"
+    assert restored.conclusion_settled and restored.within_context_complete

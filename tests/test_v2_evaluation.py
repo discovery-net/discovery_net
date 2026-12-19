@@ -1,10 +1,13 @@
 """Check the fixed point, ordinary assessment and exact citations without Lean."""
 
+from collections.abc import Iterator
 from dataclasses import replace
 from itertools import product
 
 import pytest
 
+from discovery_net.verification_v2.assessment import compiler
+from discovery_net.verification_v2.assessment.model import Snapshot
 from discovery_net.verification_v2.contracts import Artifact, Discharge, Kind, Ref, Route, Source
 from discovery_net.verification_v2.evaluation import (
     Conflict,
@@ -12,10 +15,11 @@ from discovery_net.verification_v2.evaluation import (
     Fact,
     Obligation,
     Support,
-    _Program,
     evaluate,
     interrupted,
 )
+from discovery_net.verification_v2.inference import bounds
+from discovery_net.verification_v2.inference.model import Truth
 
 A, B, C, P, Q, R, S, X = map(Ref, "ABCPQRSX")
 
@@ -199,12 +203,38 @@ def test_failure_settles_before_opposing_witness_finishes() -> None:
     result = evaluate(Q, graph, facts)
     assert result.assessment.status == "failed"
     assert result.conclusion_settled and not result.within_context_complete
-    assert not result.conflicts and result.questions == (P,)
+    # P could reveal a conflict. S can still settle the other direct premise.
+    assert not result.conflicts and set(result.questions) == {P, S}
     facts = _accepted(graph)
     complete = evaluate(A, graph, facts)
     assert complete.conflicts == (Conflict(A, (P,), (R,)),)
     assert complete == evaluate(A, dict(reversed(graph.items())), dict(reversed(facts.items())))
     assert complete.within_context_complete
+
+
+def test_provisional_conflict_does_not_certify_premise_defeat() -> None:
+    # The attack on A uses B. Checking X can defeat B and remove that attack.
+    graph = _example()
+    graph[P] = _rule(P, A)
+    graph[Q] = _rule(Q, C, A)
+    graph[R] = _rule(R, A, B, negative=True)
+    graph[X] = _rule(X, B, negative=True)
+    facts = _accepted(graph)
+    route = Route(Q, (Discharge(Q, A, P),))
+
+    pending = evaluate(Q, graph, {**facts, X: Fact("incomplete")}, route=route)
+    assert pending.conflicts == (Conflict(A, (P,), (R,), established=False),)
+    assert pending.assessment.observed_status == "failed"
+    assert pending.assessment.remaining == (A,) and not pending.assessment.refuted
+    assert pending.route and not pending.route.defeated and not pending.route.complete
+
+    sustained = evaluate(Q, graph, {**facts, X: Fact("rejected")}, route=route)
+    assert sustained.conflicts == (Conflict(A, (P,), (R,)),)
+    assert sustained.route and sustained.route.defeated == sustained.assessment.refuted == (A,)
+    restored = evaluate(Q, graph, facts, route=route)
+    assert restored.conflicts == (Conflict(B, (S,), (X,)),)
+    assert restored.assessment.grounded == (A,)
+    assert restored.route and restored.route.outcome == "closed"
 
 
 def test_citation_cannot_substitute_independent_imported_proof() -> None:
@@ -246,7 +276,9 @@ def test_selected_inherited_discharge_and_unfinished_challenge() -> None:
     facts[Q] = Fact("accepted", (A,), b"Q")
     del facts[R]
     result = evaluate(C, graph, facts, route=route)
-    assert result.assessment.status == "verified" and not result.conclusion_settled
+    assert result.assessment.observed_status == "verified"
+    assert result.assessment.status == "unverifiable" and not result.conclusion_settled
+    assert result.assessment.certified_sign is None
     assert result.route and result.route.outcome == "incomplete"
     assert result.questions == (R,)
     inherited = next(rule for rule in result.supports if rule.witness == Q)
@@ -265,7 +297,52 @@ def test_unfinished_alternative_does_not_invalidate_selected_support() -> None:
     del facts[P]
     result = evaluate(C, graph, facts, route=Route(Q, (Discharge(Q, B, S),)))
     assert result.route and result.route.complete and result.route.outcome == "closed"
-    assert result.conclusion_settled and not result.within_context_complete
+    # The independent witness S establishes B. Discovering P cannot affect
+    # this answer or expose a conflict, and P was never selected.
+    assert result.conclusion_settled and result.within_context_complete
+    assert not result.questions and not result.obligations
+
+
+def _partial_challenge_graphs(root: Ref) -> Iterator[dict[Ref, Artifact]]:
+    """Vary the proofs of B and C and one possible negative rule per head."""
+    heads = (A, B, C)
+
+    def challenges(head: Ref) -> tuple[Artifact | None, ...]:
+        left, right = (ref for ref in heads if ref != head)
+        bodies = ((), (left,), (right,), (left, right))
+        rules = (_rule(Ref(f"deny{head}"), head, *body, negative=True) for body in bodies)
+        return None, *rules
+
+    base = {ref: _statement(ref) for ref in (*heads, root)}
+    base[Q] = _rule(Q, root, A)
+    base[S] = _rule(S, A)
+    proofs = ((None, _rule(P, B)), (None, _rule(R, C)))
+    for rules in product(*proofs, *map(challenges, heads)):
+        graph = base | {rule.ref: rule for rule in rules if rule is not None}
+        for target, negative in product(heads, (False, True)):
+            yield {**graph, X: _rule(X, target, negative=negative)}
+
+
+@pytest.mark.parametrize(
+    "citation",
+    [Route(Q), Route(Q, (Discharge(Q, A, S),))],
+    ids=["omitted", "discharged"],
+)
+def test_complete_citation_survives_both_resolutions_of_pending_evidence(citation: Route) -> None:
+    """For each selection on 3,000 graphs compare a timeout with both resolutions of X."""
+    root = Ref("D")
+    for graph in _partial_challenge_graphs(root):
+        facts = _accepted(graph)
+        pending = {**facts, X: Fact("incomplete", cause="timeout")}
+        partial = evaluate(root, graph, pending, route=citation).route
+        assert partial is not None
+        if not partial.completeness.outcome_settled:
+            continue
+        for resolution in (facts[X], Fact("rejected")):
+            full = evaluate(root, graph, {**facts, X: resolution}, route=citation).route
+            assert full is not None and full.complete
+            assert partial.outcome == full.outcome, graph
+            assert not partial.complete or partial == full, graph
 
 
 def test_interruption_cannot_publish_partial_success() -> None:
@@ -358,14 +435,30 @@ def _three_valued(rules: tuple[Support, ...]) -> _Truth:
         denials = updates
 
 
+def _compiled_model(rules: tuple[Support, ...], axioms: set[Ref]) -> _Truth:
+    graph = {h: _statement(h, Kind.AXIOM if h in axioms else Kind.CLAIM) for h in _HEADS}
+    for rule in rules:
+        graph[rule.witness] = _rule(
+            rule.witness, rule.target, *rule.premises, negative=rule.sign == "negative"
+        )
+    facts = _accepted(graph)
+    meter = EvaluationOptions().meter
+    bodies = compiler.normalize(graph, facts, meter)
+    snapshot = Snapshot(graph[A], graph, facts, {}, bodies, False, None, None, meter)
+    state, _ = compiler.infer(snapshot, bounds.solve)
+    return (
+        {h for h in _HEADS if state.usable(h).observed == Truth.TRUE},
+        {h for h in _HEADS if state.negative(h).observed == Truth.TRUE},
+        {h for h in _HEADS if state.negative(h).observed == Truth.UNDEFINED},
+    )
+
+
 def test_all_two_head_graphs_match_two_independent_models() -> None:
     count = 0
     for (axiom_a, rules_a), (axiom_b, rules_b) in product(_head_cases(A), _head_cases(B)):
         axioms = {ref for ref, axiom in ((A, axiom_a), (B, axiom_b)) if axiom}
         rules = rules_a + rules_b
-        program = _Program(set(_HEADS), axioms, rules, lambda _work: None)
-        bounds = program.bounds(set(), set())
-        actual = set(bounds.certain), bounds.defeated, bounds.challenged - bounds.defeated
+        actual = _compiled_model(rules, axioms)
         assert actual == _reference(rules, axioms) == _three_valued(rules)
         count += 1
     assert count == 73_984
@@ -435,3 +528,18 @@ def test_standalone_proof_and_local_definition_have_no_statement_rules() -> None
     assert not proof.supports
     assert proof.assessment.status == "verified"
     assert proof.route and proof.route.outcome == "closed"
+
+
+def test_checked_witness_cannot_drop_assumptions_inherited_from_imports() -> None:
+    graph = _example()
+    graph[Q] = replace(graph[Q], dependencies=(P,))
+    facts = _accepted(graph)
+    with pytest.raises(ValueError, match="missing inherited premise"):
+        evaluate(C, graph, facts)
+
+    facts[Q] = replace(facts[Q], premises=(A, B))
+    result = evaluate(C, graph, facts)
+    assert result.assessment.status == "well_formed"
+    row = next(rule for rule in result.supports if rule.witness == Q)
+    assert row.direct_premises == (B,) and row.premises == (A, B)
+    assert row.grounding_round is None
