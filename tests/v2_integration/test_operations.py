@@ -39,6 +39,7 @@ from ._synthetic import (
     example,
     import_proof,
     request,
+    witness,
 )
 
 _ROUTE = Route(Q.ref, (Discharge(Q.ref, B.ref, S.ref),))
@@ -232,6 +233,41 @@ def test_rejected_input_ends_only_the_affected_walk() -> None:
     assert isinstance(result, VerificationReport)
     assert result.assessment.status == "verified"
     assert execution.calls == [B.ref, A.ref, S.ref]
+
+
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "through-import"])
+@pytest.mark.parametrize("expensive", [False, True], ids=["count-checks", "limited-work"])
+def test_known_rejection_blocks_only_its_branch_before_any_sibling_work(
+    indirect: bool, expensive: bool
+) -> None:
+    # First discovers B is invalid. A sorts before B and the imported helper.
+    # Neither A nor the helper can rescue Blocked, so leave work for Independent.
+    first = witness("First", C, B)
+    independent = witness("Independent", C)
+    rows: tuple[Example, ...]
+    if indirect:
+        helper = witness("Helper", None, B)
+        blocked = import_proof(witness("Blocked", C, A), helper)
+        rows = (A, B, C, first, blocked, independent, helper)
+    else:
+        blocked = witness("Blocked", C, A, B)
+        rows = (A, B, C, first, blocked, independent)
+
+    execution = SyntheticExecution(*rows)
+    execution.failures[B.ref] = Rejected("invalid_declaration")
+    limits = Limits(work=1000)
+    if expensive:
+        execution.work[A.ref] = limits.work
+    run = RunOptions(hints=(first.ref, blocked.ref, independent.ref))
+    result = Engine(execution, limits=limits).verify(request(C, *rows), run=run)
+
+    assert isinstance(result, VerificationReport)
+    assert result.assessment.status == "verified"
+    assert execution.calls.count(B.ref) == 1
+    assert A.ref not in execution.calls
+    assert independent.ref in execution.calls
+    rejection = dict(result.observations)[blocked.ref]
+    assert rejection.cause == "rejected_input" and rejection.culprit == B.ref
 
 
 def _chain(length: int) -> list[Example]:

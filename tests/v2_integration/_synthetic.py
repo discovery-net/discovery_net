@@ -125,6 +125,22 @@ S = example(
 WORKED_EXAMPLE = (A, B, C, P, Q, R, S)
 
 
+def witness(
+    name: str, target: Example | None, *premises: Example, negative: bool = False
+) -> Example:
+    """Describe a rule by its endpoints when only the checker outcome matters."""
+    return example(
+        name,
+        Kind.REFUTATION if negative else Kind.PROOF,
+        f"{name}.lean",
+        name,
+        f"-- synthetic witness {name}",
+        target.proposition if target else name,
+        assumptions=tuple(item.ref for item in premises),
+        target=target.ref if target else None,
+    )
+
+
 def request(root: Example, *vertices: Example) -> VerificationRequest:
     """Build a pointed graph from supplied rows."""
     graph = VerificationContext(tuple(row.artifact for row in vertices))
@@ -155,15 +171,18 @@ class SyntheticExecution:
         self.types = {row.artifact.sources: row.proposition for row in examples}
         self.failures: dict[Ref, Rejected | Incomplete] = {}
         self.calls: list[Ref] = []
+        self.work: dict[Ref, int] = {}
 
     def check(
         self,
         artifact: Artifact,
         inputs: tuple[CheckedBinding, ...],
-        _budget: Budget,
+        budget: Budget,
     ) -> Accepted | Rejected | Incomplete:
         """Return the fixture's type and enforce its designated comparison input."""
         self.calls.append(artifact.ref)
+        if artifact.ref in self.work:
+            budget.charge(self.work[artifact.ref])
         if artifact.ref in self.failures:
             return self.failures[artifact.ref]
         matching_type = sha256(self.types[artifact.sources].encode()).digest()

@@ -30,6 +30,7 @@ from ._synthetic import (
     example,
     import_proof,
     request,
+    witness,
 )
 
 
@@ -331,6 +332,65 @@ def test_named_route_keeps_unresolved_negative_dependence_as_a_leaf() -> None:
     assert result.route is not None and result.route.outcome == "conditional"
     assert A.ref in result.route.open_leaves
     assert any(row.ref == A.ref and row.kind == "unresolved_negative" for row in result.obligations)
+
+
+# Both graphs cite the proof of D through A. Only the unselected challenge to C varies.
+_D = example("D", Kind.CLAIM, "D.lean", "d", "-- synthetic claim D", "d")
+_VIA_A = witness("viaA", _D, A)
+_PROOF_A = witness("proveA", A)
+_CHALLENGE_C = witness("denyC", C, negative=True)
+_SHARED = (A, C, _D, _PROOF_A, witness("proveC", C), _VIA_A, _CHALLENGE_C)
+_CHAIN = (*_SHARED, witness("denyA", A, C, negative=True))
+_CYCLE = (
+    *_SHARED,
+    B,
+    S,
+    witness("denyA", A, B, negative=True),
+    witness("denyB", B, A, C, negative=True),
+)
+
+
+@pytest.mark.parametrize(
+    ("graph", "challenge", "expected"),
+    [
+        pytest.param(_CHAIN, "accepted", "closed", id="challenge-restores-A"),
+        pytest.param(_CHAIN, "rejected", "failed", id="A-remains-defeated"),
+        pytest.param(_CHAIN, "timeout", "incomplete", id="provisional-defeat"),
+        pytest.param(_CYCLE, "accepted", "failed", id="challenge-restores-B-defeats-A"),
+        pytest.param(_CYCLE, "rejected", "conditional", id="cycle-remains-unresolved"),
+        pytest.param(_CYCLE, "timeout", "incomplete", id="cycle-may-break"),
+        pytest.param((*_CHAIN, R), "timeout", "failed", id="independent-defeat-of-A"),
+        pytest.param(
+            (*_CYCLE, witness("otherDenial", B, A, negative=True)),
+            "timeout",
+            "conditional",
+            id="cycle-independent-of-C",
+        ),
+    ],
+)
+def test_route_coverage_tracks_only_challenges_that_can_change_the_discharge(
+    graph: tuple[Example, ...],
+    challenge: Literal["accepted", "rejected", "timeout"],
+    expected: str,
+) -> None:
+    execution = SyntheticExecution(*graph)
+    if challenge == "timeout":
+        execution.failures[_CHALLENGE_C.ref] = Incomplete("timeout")
+    elif challenge == "rejected":
+        execution.failures[_CHALLENGE_C.ref] = Rejected("type_mismatch")
+
+    citation = Route(_VIA_A.ref, (Discharge(_VIA_A.ref, A.ref, _PROOF_A.ref),))
+    result = _report(Engine(execution).verify_route(request(_D, *graph), citation))
+
+    assert _CHALLENGE_C.ref in execution.calls
+    route = result.route
+    assert route and not route.unexamined
+    assert {ref for ref, _ in route.instances} == {_VIA_A.ref, _PROOF_A.ref}
+    assert (route.outcome, route.complete) == (expected, expected != "incomplete")
+    if expected == "failed":
+        assert route.defeated == (A.ref,)
+    if expected == "conditional":
+        assert route.open_leaves == (A.ref,)
 
 
 def test_worked_requests_run_with_only_copied_package_and_standard_library(tmp_path: Path) -> None:
