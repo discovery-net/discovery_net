@@ -4,7 +4,17 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- A [standalone verification prototype](docs/verification-v2.md) evaluates supplied graphs using synthetic local checks. A separate Lean experiment tests module coverage. Existing verification commands and network behavior are unchanged.
+
+### Changed
+
+- The experimental standalone verifier separates observed evidence, settled outcomes and complete explanations under `wfs-citation-v3`. Exact citations require an uncontested endpoint. A route's `complete` property now describes its explanation. Use `route.completeness.outcome_settled` for the outcome alone. Production verification, wire formats and validator behavior remain unchanged.
+
 ### Fixed
+
+- The standalone verifier propagates rejected inputs, preserves settled results on interruption, quarantines conflicting rechecks and prioritizes decisive challenges over duplicate support.
 
 - Discovery Net’s CometBFT build waits for the peer address book to finish saving on graceful shutdown. A restarted node can reconnect to peers it learned before its original bootstrap peer went offline. Rebuild the node image to pick up the fix.
 

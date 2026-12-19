@@ -274,6 +274,12 @@ def test_unused_members_are_advisory_and_reads_are_respected(
 @pytest.mark.parametrize(
     ("path", "source"),
     [
+        ("verification_v2/api.py", "from ..knowledge_graph import Graph"),
+        ("verification_v2/api.py", "if TYPE_CHECKING:\n    import pydantic"),
+        ("verification_v2/cache/read.py", "def f():\n    from ...ledger import Store"),
+        ("verification_v2/api.py", "import discovery_net.verification_v2.contracts"),
+        ("node/worker.py", "from ..verification_v2 import Artifact"),
+        ("ledger/store.py", "import discovery_net.verification_v2"),
         ("verification/worker.py", "import discovery_net.inspector as ui"),
         ("verification/cache/view.py", "from ... import entrypoints"),
         ("verification/cache/view.py", "from ...node.runtime import process"),
@@ -301,6 +307,9 @@ def test_layer_violation_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
 @pytest.mark.parametrize(
     ("path", "source"),
     [
+        ("src/discovery_net/verification_v2/api.py", "from .context import Context"),
+        ("src/discovery_net/verification_v2/cache/read.py", "from ..context import Context"),
+        ("src/discovery_net/verification_v2/api.py", "from typing import Protocol"),
         ("src/discovery_net/verification/util.py", "from .. import inspector_helpers"),
         ("src/discovery_net/verification/util.py", "from ..ledger.reader import LedgerIdentity"),
         ("src/discovery_net/entrypoints/cli.py", "from ..inspector import models"),
