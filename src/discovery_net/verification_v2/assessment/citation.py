@@ -6,7 +6,15 @@ from dataclasses import dataclass, field
 
 from ..contracts import Artifact, Kind, Ref, Route
 from ..inference.model import Meter, Truth
-from .model import BlockerKind, RouteAssessment, RouteBlocker, RouteOutcome, Sign, State
+from .model import (
+    BlockerKind,
+    Completeness,
+    RouteAssessment,
+    RouteBlocker,
+    RouteOutcome,
+    Sign,
+    State,
+)
 from .verdict import opposition
 
 type _Edges = Mapping[Ref, Mapping[Ref, Ref]]
@@ -96,11 +104,10 @@ class _Review:
     ) -> bool:
         """Return observed freedom from opposition and record interval blockers."""
         against = opposition(self.state, statement, sign)
-        if premise and against.observed is Truth.TRUE:
-            self.defeated.add(statement)
-
         kind: BlockerKind
         if against.lower is Truth.TRUE:
+            if premise:
+                self.defeated.add(statement)
             kind = "opposite_grounded"
             self.failed = True
         elif against.upper is Truth.TRUE:
@@ -195,14 +202,18 @@ class _Review:
             + len(self.instances)
             + len(self.blockers)
         )
-        self.state.snapshot.meter.charge(rows * rows.bit_length())
+        self.state.snapshot.meter.charge(rows * rows.bit_length() + len(self.blockers))
         outcome = self.outcome()
+        settled = outcome != "incomplete"
+        # A decisive failure or an independent open leaf can fix the outcome
+        # while another endpoint or selected witness still needs a check.
+        pending = any(row.kind == "pending_check" for row in self.blockers)
         return RouteAssessment(
             selection=route,
             selection_digest=digest,
             sign=sign,
             outcome=outcome,
-            complete=outcome != "incomplete",
+            completeness=Completeness(settled, settled and not pending),
             open_leaves=tuple(sorted(self.leaves - self.defeated)),
             defeated=tuple(sorted(self.defeated)),
             unexamined=tuple(sorted(self.unexamined)),

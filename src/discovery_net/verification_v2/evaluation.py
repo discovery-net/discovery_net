@@ -1,14 +1,15 @@
 """Compose the assessment policy with the finite well-founded solver."""
 
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
-from .assessment import compiler, report
+from .assessment import compiler, evidence, report
 from .assessment.model import (
     Assessment,
+    Completeness,
     Conflict,
     Evaluation,
     Fact,
@@ -25,6 +26,7 @@ from .inference.model import Meter, Work
 
 __all__ = [
     "Assessment",
+    "Completeness",
     "Conflict",
     "Evaluation",
     "EvaluationOptions",
@@ -38,23 +40,24 @@ __all__ = [
 ]
 
 
-def _unlimited(_work: int) -> None:
-    pass
+class _Unmetered:
+    """Used by direct mathematical tests outside an admitted operation."""
+
+    def charge(self, _work: int, /) -> None:
+        pass
+
+    def reserve(self, _size: int, /) -> AbstractContextManager[object]:
+        return nullcontext()
 
 
 @dataclass(frozen=True, slots=True)
 class EvaluationOptions:
-    """A production call supplies the shared meter and admitted reverse index."""
+    """The coordinator supplies the shared meter and admitted reverse index."""
 
     local: bool = False
-    charge: Callable[[int], None] = _unlimited
     witnesses_by_target: Mapping[Ref, tuple[Ref, ...]] | None = None
     route_digest: bytes | None = None
-    meter: Meter | None = None
-
-    def reserve(self, _size: int, /) -> AbstractContextManager[object]:
-        """Direct calls without an operation meter have no scratch limit."""
-        return nullcontext()
+    meter: Meter = field(default_factory=_Unmetered)
 
 
 _DEFAULTS = EvaluationOptions()
@@ -83,7 +86,7 @@ def _scratch(
     edges = len(route.discharges) if route else 0
     work = Work(meter)
     work.spend(len(artifacts) + len(facts) + edges * (1 + edges.bit_length()))
-    direct = sum(len(item.assumptions) for item in artifacts.values())
+    direct = sum(len(item.assumptions) + len(item.dependencies) for item in artifacts.values())
     inherited = sum(len(fact.premises) for fact in facts.values())
     return 4096 + 2048 * len(artifacts) + 256 * (edges + direct + inherited)
 
@@ -97,17 +100,18 @@ def evaluate(
     options: EvaluationOptions = _DEFAULTS,
 ) -> Evaluation:
     """Evaluate a compatible, admitted snapshot without acquiring more evidence."""
-    meter: Meter = options if options.meter is None else options.meter
+    meter = options.meter
     with meter.reserve(_scratch(artifacts, facts, route, meter)):
         index = options.witnesses_by_target
         if index is None:
             index = _index(artifacts, meter)
+        effective = evidence.resolve(artifacts, facts, meter)
         snapshot = Snapshot(
             root=artifacts[root],
             artifacts=MappingProxyType(artifacts),
-            facts=MappingProxyType(facts),
+            facts=effective,
             by_target=MappingProxyType(index),
-            bodies=compiler.normalize(artifacts, facts, meter),
+            bodies=compiler.normalize(artifacts, effective, meter),
             local=options.local,
             route=_canonical(route) if route else None,
             route_digest=(options.route_digest or selection_digest(route)) if route else None,

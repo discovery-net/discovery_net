@@ -29,7 +29,7 @@ from .resources import (
 from .selection import validate_route
 
 _MAX_CANDIDATES = 256
-_POLICY = digest_record("policy", {"inference": "wfs-citation-v2", "assurance": "experimental"})
+_POLICY = digest_record("policy", {"inference": "wfs-citation-v3", "assurance": "experimental"})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -63,13 +63,20 @@ class VerificationReport:
     supports: tuple[Support, ...]
     obligations: tuple[Obligation, ...]
     conflicts: tuple[Conflict, ...]
-    conclusion_settled: bool
-    within_context_complete: bool
+    rejected_inputs: tuple[tuple[Ref, Ref], ...]
     local: LocalObservation
     observations: tuple[tuple[Ref, LocalObservation], ...]
     stop_reason: str
     policy_digest: bytes = field(default=_POLICY, init=False)
     assurance: Literal["experimental"] = field(default="experimental", init=False)
+
+    @property
+    def conclusion_settled(self) -> bool:
+        return self.assessment.completeness.outcome_settled
+
+    @property
+    def within_context_complete(self) -> bool:
+        return self.assessment.completeness.explanation_complete
 
 
 type Outcome = VerificationReport | InvalidRequest | LimitExceeded
@@ -86,8 +93,7 @@ def _report(query: Query, digest: bytes, decision: Decision) -> VerificationRepo
         supports=result.supports,
         obligations=result.obligations,
         conflicts=result.conflicts,
-        conclusion_settled=result.conclusion_settled,
-        within_context_complete=result.within_context_complete,
+        rejected_inputs=result.rejected_inputs,
         local=decision.local,
         observations=decision.observations,
         stop_reason=decision.stop_reason,

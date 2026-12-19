@@ -44,6 +44,12 @@ class Artifact:
     assumptions: tuple[Ref, ...] = ()
     target: Ref | None = None
 
+    @property
+    def required(self) -> tuple[Ref, ...]:
+        """Direct prerequisites of a local check, including its comparison target."""
+        target = (self.target,) if self.target is not None else ()
+        return self.dependencies + self.assumptions + target
+
 
 @dataclass(frozen=True, slots=True)
 class VerificationContext:

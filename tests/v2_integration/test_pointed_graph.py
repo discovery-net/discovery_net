@@ -465,10 +465,12 @@ def test_coverage_of_decisive_defeat_is_independent_of_sibling_order(denied_firs
     run = SyntheticExecution(*graph)
     result = _report(Engine(run).verify(request(both, *graph)))
 
-    # The unrelated sibling contributes no evidence about the defeated premise.
-    assert (sibling.ref in run.calls) != denied_first
+    # The verdict can settle early. A complete premise partition still needs
+    # the sibling's support regardless of which side was checked first.
+    assert sibling.ref in run.calls
     assert result.assessment.status == "failed"
     assert result.assessment.refuted == (denied.ref,)
+    assert result.assessment.grounded == (other.ref,)
     assert result.conclusion_settled and result.within_context_complete
     assert result.stop_reason == "settled"
     assert not result.obligations

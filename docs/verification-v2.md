@@ -28,7 +28,7 @@ repair and a circular argument.
 
 ## Reading a decision
 
-The experimental policy is `wfs-citation-v2`. The context and selected route
+The experimental policy is `wfs-citation-v3`. The context and selected route
 still use their original digests. Interpret each report under its own policy.
 
 - `local` describes the check on the exact artifact. An accepted implication
@@ -39,12 +39,29 @@ still use their original digests. Interpret each report under its own policy.
   A local-only request returns the observed reading and grants no signed conclusion.
 - `assessment.certified_sign` is available only for an uncontested statement.
   A failed positive goal alone says nothing about whether its negation is usable.
-- `conclusion_settled` refers to the ordinary verdict. The explanation can
-  still be missing a conflict check, leaving `within_context_complete` false.
+- `assessment.completeness` and `route.completeness` each distinguish a settled
+  outcome from a finished explanation. An explanation can be complete only
+  when its outcome is settled. The report properties `conclusion_settled` and
+  `within_context_complete` read these two flags for the ordinary question.
+- `assessment.grounded` and `assessment.refuted` contain established premises.
+  `remaining` covers open or undecided premises. A conflict marked
+  `established=False` contains observed witnesses that could lose support.
 - `route.grounded` records whether the selected derivation works on observed
   evidence before applying the endpoint veto. Its value is unknown when a
   missing check prevents that decision. `route.outcome` answers whether this
-  exact use is safe in context. `route.complete` tracks the route independently.
+  exact use is safe in context. `route.complete` now means the explanation is
+  complete. Use `route.completeness.outcome_settled` to check finality alone.
+
+Consider a derivation of C from A and B. A definitive refutation of A settles
+failure. If B has an outstanding challenge, the ordinary explanation still
+needs that check. A rejected selected proof can likewise settle a citation
+before any of its named children run. Those children stay in `unexamined`.
+
+| Outcome settled | Explanation complete | Example |
+| --- | --- | --- |
+| No | No | A possible refutation can still veto a proof. |
+| Yes | No | A required witness rejected and other steps were skipped. |
+| Yes | Yes | All checks material to the verdict and its explanation have finished. |
 
 If a proof and a refutation both ground, retain both witnesses and record a
 conflict. Both signed citations fail at that target, even if neither uses any
@@ -92,10 +109,44 @@ crossed negative inputs. Matching endpoints certify a value, including
 intrinsic uncertainty. Distinct endpoints can lose correlations and leave an
 invariant answer unresolved, as in [#137](https://github.com/discovery-net/discovery_net/issues/137).
 
+### How evidence reaches the solver
+
+The planner checks intrinsic source errors even if another reference is
+missing. A missing input prevents execution of its consumer. The available
+premises can still guide discovery. A rejected input excludes every artifact
+that requires it, including through intermediate imports. `observations` keeps
+the original checks. `rejected_inputs` pairs each excluded consumer with a
+failed prerequisite. Rejecting a proof supplies no evidence against its target.
+
+Pending rules use only checked statement bindings to narrow their possible
+support. A proof import contributes one auxiliary conjunction for its mandatory
+assumptions and nested proof imports, shared across its pending consumers.
+These extra rules occur only in the possible program. This lets a refuted
+assumption rule out an imported path even if the local check timed out. Simply
+visiting a blocked candidate cannot confer support on any statement.
+
+### What a complete investigation covers
+
+Assessment identifies the reason for each fresh check. A single job may be
+both a named step and ordinary support. The scheduler checks the named root
+before batching discharges. It prioritizes decisive opposition over alternative
+support and uses hints to break ties within one goal and priority. Optional
+jobs consume the candidate allowance. All work shares the operation budget.
+
+The explanation covers direct premises and relevant conflicts. When one side
+is established, another copy cannot establish it again. In a conflict, search
+distinguishes rules by target, sign, declared assumptions and imports. Once a
+rule has a definitely grounded witness, interchangeable copies need no further
+checks for that purpose. Every observed witness remains visible. A named step
+or mandatory dependency always requires its own evidence. A complete report
+therefore need not enumerate every equivalent file in the context.
+
 The operation charges repeated evaluations and reserves scratch and retained
-snapshots. Named work is acquired in bounded batches. On interruption the
-coordinator can return a compatible previously settled snapshot with its
-own observations. Partial solver state never becomes a certificate.
+snapshots. If either outcome has settled, interruption can return the last
+completed evaluation with its own observation prefix and the actual stop
+reason. A partial solver pass cannot establish a verdict. A forced check
+that returns a validated contradiction quarantines the existing cache entry
+even on cancellation. A cancelled check cannot publish a fresh result.
 
 ## Review order
 
@@ -109,9 +160,11 @@ all graph data before each request. No callback can discover another vertex.
 | `planning.py` | Check edge roles, mandatory cycles, module scopes and simple Lean import headers for each requested closure. |
 | `evaluation.py` | Bind the solver, accounting port and assessment policy for one snapshot. |
 | `inference/` | Evaluate finite rules and uncertainty bounds using only dense atom IDs and an injected meter. |
-| `assessment/` | Compile signed evidence and derive ordinary verdicts, exact citations, provenance, coverage and outstanding questions. |
+| `assessment/evidence.py` | Derive eligibility from mandatory dependencies while preserving the original observations. |
+| Other `assessment/` modules | Compile signed evidence and derive ordinary verdicts, citations, provenance, coverage and the reasons for outstanding checks. |
 | `identity.py`, `evidence.py`, `storage.py` | Bind synthetic checks to sources and checked parent instances. Cache bounded local observations in memory. Never cache a graph conclusion. |
-| `resources.py`, `api.py`, `coordinator.py` | Share an admission domain and operation budget, acquire relevant observations and return one scoped report. |
+| `scheduling.py` | Choose a bounded batch of checks from the assessment's questions using priorities, previous attempts and hints. |
+| `resources.py`, `api.py`, `coordinator.py` | Share an admission domain and operation budget, acquire observations and preserve a coherent report on interruption. |
 
 An explicit operation belongs to its entering thread. Each call may tighten its
 limits. A replay-only operation never invokes the execution port. With no binary
@@ -132,8 +185,9 @@ It groups equivalent conjunctions into 160,000 solver inputs representing
 43,046,721 labelings of 16 signed rules. A separate unfounded-set oracle checks
 the completions. The test records 320,760 labelings with at least one stable
 eligibility value left unresolved. This is a property of the synthetic family.
-The 3,000 selected-route cases separately check that a definitive answer
-survives both acceptance and rejection of a pending witness.
+The citation tests evaluate 3,000 graphs with and without a named discharge.
+For each settled outcome they check both acceptance and rejection of a pending
+witness. A complete explanation must also survive those two resolutions.
 
 The [fixed Lean experiment](verification-v2-feasibility.md) is opt-in. On a trusted
 checkout with the pinned Lean installation, set `DISCOVERY_NET_RUN_V2_PROBE=1`

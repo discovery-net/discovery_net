@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 from ..contracts import Kind, Ref
 from ..inference.model import Truth
-from .model import Assessment, Fact, Sign, State, Status, Value
+from .model import Assessment, Completeness, Fact, Sign, State, Status, Value
 
 
 def opposition(state: State, statement: Ref, sign: Sign) -> Value:
@@ -35,7 +35,7 @@ def _exact(value: Truth) -> Value:
 
 @dataclass(slots=True)
 class _Requirements:
-    """Conjoin eligibility and disjoin defeat, preserving the observed partition."""
+    """Conjoin eligibility and disjoin defeat, classifying only established inputs."""
 
     usable: Value
     defeated: Value
@@ -44,9 +44,9 @@ class _Requirements:
     remaining: list[Ref] = field(default_factory=list)
 
     def require(self, ref: Ref, usable: Value, defeated: Value) -> None:
-        if defeated.observed is Truth.TRUE:
+        if defeated.lower is Truth.TRUE:
             self.refuted.append(ref)
-        elif usable.observed is Truth.TRUE:
+        elif usable.lower is Truth.TRUE:
             self.grounded.append(ref)
         else:
             self.remaining.append(ref)
@@ -99,12 +99,10 @@ def assess(state: State) -> Assessment:
     observed = _decide(
         root.kind, fact, _exact(inputs.usable.observed), _exact(inputs.defeated.observed)
     )
-    status = (
-        observed if snapshot.local else _decide(root.kind, fact, inputs.usable, inputs.defeated)
-    )
+    certified = _decide(root.kind, fact, inputs.usable, inputs.defeated)
     return Assessment(
         kind=root.kind,
-        status=status,
+        status=observed if snapshot.local else certified,
         declaration=root.declaration,
         target=root.target,
         grounded=tuple(inputs.grounded),
@@ -112,14 +110,5 @@ def assess(state: State) -> Assessment:
         remaining=tuple(inputs.remaining),
         observed_status=observed,
         certified_sign=_certificate(state, fact),
+        completeness=Completeness(certified != "unverifiable"),
     )
-
-
-def settled(state: State, assessment: Assessment) -> bool:
-    """A local status is observational, so it still needs the interval check."""
-    if not state.snapshot.local:
-        return assessment.status != "unverifiable"
-    root = state.snapshot.root
-    inputs = _requirements(state)
-    status = _decide(root.kind, state.snapshot.fact(root.ref), inputs.usable, inputs.defeated)
-    return status != "unverifiable"
