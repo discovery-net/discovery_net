@@ -1,4 +1,8 @@
-"""Public types for a standalone verifier. No runtime entry point is provided yet."""
+"""Public contract types for the standalone verification engine.
+
+This package currently contains type declarations only; no runtime
+implementation is exposed yet.
+"""
 
 from .contracts import Artifact as Artifact
 from .contracts import Derivation as Derivation

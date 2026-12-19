@@ -1,5 +1,5 @@
-"""Reserved for the trusted implementation of evidence.ports.Execution.
+"""Namespace reserved for the Lean 4 execution backend.
 
-Compiler, confinement, artifact coverage and kernel checking stay private here.
-A successful compiler exit alone can never authorize a checked binding.
+Implements ``evidence.ports.Execution``, encapsulating Lean compilation,
+process confinement, artifact validation, and independent kernel replay.
 """

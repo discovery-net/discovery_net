@@ -64,4 +64,6 @@ future adapters. Bundle layout, durable schemas and production assurance remain 
 
 Replace a stub with its implementation when that module has its own tests. Remove
 the corresponding `.pyi` so that it cannot mask the implementation during type
-checking. Revisit the distribution exclusions only when a runtime API is ready.
+checking. Follow the [docstring style guide](../../../docs/docstrings.md) when
+writing public contracts. Revisit the distribution exclusions only when a runtime
+API is ready.

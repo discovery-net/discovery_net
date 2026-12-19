@@ -1,5 +1,5 @@
-"""Reserved for memory and disk implementations of evidence.ports.EvidenceStore.
+"""Namespace reserved for memory and disk evidence stores.
 
-Store records and pins. Only Evidence decides reuse. Closing a store releases
-resources without authorizing deletion of durable disagreements.
+Implementations of ``evidence.ports.EvidenceStore`` retain conclusive check
+records, honor active pins, and preserve durable disputes across restarts.
 """

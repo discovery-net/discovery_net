@@ -1,4 +1,4 @@
-"""Own eligibility, reproduction and reconciliation for one question."""
+"""Evidence lookup, reproduction, and discrepancy tracking for a verification call."""
 
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
@@ -13,21 +13,31 @@ from .ports import EvidenceStore, Execution
 
 @dataclass(frozen=True, slots=True)
 class PendingCheck:
-    """A session-bound request for work. Preparation starts no processes."""
+    """Authorized local check waiting to be dispatched to an execution backend.
+
+    Attributes:
+        ref: Artifact identifier to check.
+        action: Whether to compile from source or replay an existing bundle.
+    """
 
     ref: Ref
     action: Literal["compile", "replay"]
 
 class EvidenceSession:
-    """Own the forced set and pins for the whole call, including dependent checks."""
+    """Per-call coordinator for cache lookups, pinned baselines, and local checks.
+
+    Resolves cache hits, recorded disputes, and missing bindings during
+    ``prepare()`` without starting subprocesses, and executes authorized work via
+    ``dispatch()``.
+    """
 
     def prepare(
         self, job: PlannedJob, observed: Mapping[Ref, Observation], *, budget: Budget
     ) -> Observation | PendingCheck:
-        """Resolve hits, disputes and missing bindings before requesting execution."""
+        """Resolves cached evidence or returns a pending check if execution is required."""
         ...
     def dispatch(self, pending: PendingCheck, *, budget: Budget) -> Observation | Busy:
-        """Execute authorized work once and reconcile it with the pinned baseline."""
+        """Runs an authorized check and records any conflict with a pinned baseline."""
         ...
 
 def open_session(
@@ -39,5 +49,9 @@ def open_session(
     store: EvidenceStore,
     budget: Budget,
 ) -> AbstractContextManager[EvidenceSession]:
-    """Determine forced inputs before lookup. Release all pins at the end of the call."""
+    """Opens a call-scoped evidence session and releases all store pins on exit.
+
+    Determines which artifacts in ``selected`` must be rebuilt or replayed before
+    any lookup runs.
+    """
     ...
