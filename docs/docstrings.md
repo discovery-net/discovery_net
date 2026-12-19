@@ -33,7 +33,7 @@ A docstring documents the **caller's contract**—what a module, class, or funct
 ### Classes, Protocols, Dataclasses, and Exceptions (§3.8.4)
 - **Classes are nouns, not commands.** Start with a noun phrase describing what the object represents (e.g., `"Long-lived verifier managing..."`, `"A structurally validated artifact..."`), never an imperative verb (`"Own..."`, `"Preserve..."`, `"Identify..."`).
 - **Exceptions** start with `"Raised when ..."`.
-- Add a short body paragraph whenever lifecycle, usage mode, or invariants are non-obvious (e.g., when to use `operation()` vs. direct calls, or that `close()` rejects future calls).
+- Add a short body paragraph whenever lifecycle, usage mode, or invariants are non-obvious (e.g., entering `operation()` to obtain a `Verifier`, or that `close()` rejects future operations).
 - Document non-obvious public fields in an `Attributes:` section. Omit `Attributes:` on tiny self-explanatory wrappers where the class summary and typed field names already say everything.
 
 ### Functions and Methods (§3.8.3)
@@ -48,32 +48,29 @@ A docstring documents the **caller's contract**—what a module, class, or funct
 
 **Bad** — imperative implementer note, unexplained internal jargon (*"admission"*), undocumented methods:
 ```python
-class Engine(Verifier, Protocol):
+class Engine(Protocol):
     """Own admission once across calls, including caller preparation and cleanup."""
 
-    def operation(
-        self, *, limits: Limits | None = ...
-    ) -> AbstractContextManager[OperationScope]: ...
+    def operation(self, *, limits: Limits | None = ...) -> AbstractContextManager[Verifier]: ...
     def close(self) -> None: ...
 ```
 
-**Good** — states what the class is, how it differs from `Verifier`, when to use `operation()`, and what each method does:
+**Good** — states what the class is, how to obtain a `Verifier`, and what each method does:
 ```python
-class Engine(Verifier, Protocol):
-    """Long-lived verifier managing exclusive execution and shared budgets.
+class Engine(Protocol):
+    """Long-lived verification runtime managing exclusive execution and cleanup.
 
-    Direct calls to ``verify()`` or ``verify_derivation()`` run in an implicit
-    operation. Use ``operation()`` when multiple calls—or caller-side graph
-    preparation—must share one exclusive execution slot and one resource budget.
-    Call ``close()`` when finished to release held resources.
+    Enter ``operation()`` to obtain a scoped ``Verifier`` backed by an exclusive
+    execution slot and a shared resource budget. Call ``close()`` when finished
+    to release held resources.
     """
 
-    def operation(self, *, limits: Limits | None = ...) -> AbstractContextManager[OperationScope]:
-        """Opens an exclusive verification workflow with a shared resource budget."""
+    def operation(self, *, limits: Limits | None = ...) -> AbstractContextManager[Verifier]:
+        """Opens an exclusive verification scope yielding a ``Verifier``."""
         ...
 
     def close(self) -> None:
-        """Releases resources held by the engine and rejects subsequent calls."""
+        """Releases resources held by the engine and rejects subsequent operations."""
         ...
 ```
 

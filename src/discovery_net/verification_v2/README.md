@@ -10,13 +10,14 @@ Only the Python standard library and this package belong in the verifier's impor
 
 ## Verifying a claim and checking a derivation
 
-Callers use [`Verifier`](engine/__init__.pyi). The engine uses the internal
-[`Evaluator`](evaluation/__init__.pyi) to reason over a fixed snapshot of observations.
+Callers enter `engine.operation()` to obtain a scoped [`Verifier`](engine/__init__.pyi).
+The engine uses the internal [`Evaluator`](evaluation/__init__.pyi) to reason over a
+fixed snapshot of observations.
 
 - `verify(request)` uses `assess(request)` to return an `AssessmentResult`.
 - `verify_derivation(request, derivation)` uses `check_derivation(request, derivation)`
   to return a `DerivationResult`. Callers that want both on the same cache and
-  budget run both calls inside one `OperationScope`.
+  budget run both calls inside one `engine.operation()` block.
 
 Both results expose a `status` and the relevant mathematical premises. The future
 implementation must bound evaluation work and memory within the operation budget

@@ -34,10 +34,12 @@ type VerificationOutcome = AssessmentResult | InvalidRequest | LimitExceeded
 type DerivationOutcome = DerivationResult | InvalidRequest | LimitExceeded
 
 class Verifier(Protocol):
-    """Interface for verifying mathematical claims and derivations over a finite graph.
+    """Scoped interface for verifying mathematical claims and derivations.
 
-    Callers supply all relevant artifacts in each request; the verifier performs
-    no external discovery.
+    Obtained from ``Engine.operation()``. All calls on a ``Verifier`` share one
+    exclusive execution slot and one cumulative resource budget for the lifetime
+    of the enclosing ``with`` block. Callers supply all relevant artifacts in
+    each request; the verifier performs no external discovery.
     """
 
     def verify(
@@ -73,36 +75,21 @@ class Verifier(Protocol):
         """
         ...
 
-class Engine(Verifier, Protocol):
-    """Long-lived verifier managing exclusive execution and shared budgets.
+class Engine(Protocol):
+    """Long-lived verification runtime managing exclusive execution and cleanup.
 
-    Direct calls to ``verify()`` or ``verify_derivation()`` run in an implicit
-    operation. Use ``operation()`` when multiple calls—or caller-side graph
-    preparation—must share one exclusive execution slot and one resource budget.
-    Call ``close()`` when finished to release held resources.
+    Enter ``operation()`` to obtain a scoped ``Verifier`` backed by an exclusive
+    execution slot and a shared resource budget. Call ``close()`` when finished
+    to release held resources.
     """
 
-    def operation(self, *, limits: Limits | None = ...) -> AbstractContextManager[OperationScope]:
-        """Opens an exclusive verification workflow with a shared resource budget.
+    def operation(self, *, limits: Limits | None = ...) -> AbstractContextManager[Verifier]:
+        """Opens an exclusive verification scope yielding a ``Verifier``.
 
         Args:
             limits: Optional tighter ceilings than the engine's defaults.
         """
         ...
     def close(self) -> None:
-        """Releases resources held by the engine and rejects subsequent calls."""
-        ...
-
-class OperationScope(Verifier, Protocol):
-    """Active verification workflow sharing one exclusive slot and resource budget.
-
-    Obtained from ``Engine.operation()``. Calls made on this scope draw from the
-    same cumulative budget and may include caller-side preparation costs.
-    """
-
-    def charge(self, work: int) -> None:
-        """Charges caller-side preparation or post-processing work to this operation."""
-        ...
-    def reserve(self, transient_bytes: int) -> AbstractContextManager[None]:
-        """Reserves temporary caller-side memory within this operation's live byte limit."""
+        """Releases resources held by the engine and rejects subsequent operations."""
         ...
