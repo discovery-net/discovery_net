@@ -1,5 +1,6 @@
 """Check the fixed point, ordinary assessment and exact citations without Lean."""
 
+from collections.abc import Iterator
 from dataclasses import replace
 from itertools import product
 
@@ -266,6 +267,43 @@ def test_unfinished_alternative_does_not_invalidate_selected_support() -> None:
     result = evaluate(C, graph, facts, route=Route(Q, (Discharge(Q, B, S),)))
     assert result.route and result.route.complete and result.route.outcome == "closed"
     assert result.conclusion_settled and not result.within_context_complete
+
+
+def _partial_challenge_graphs(root: Ref) -> Iterator[dict[Ref, Artifact]]:
+    """Vary the proofs of B and C and one possible negative rule per head."""
+    heads = (A, B, C)
+
+    def challenges(head: Ref) -> tuple[Artifact | None, ...]:
+        left, right = (ref for ref in heads if ref != head)
+        bodies = ((), (left,), (right,), (left, right))
+        rules = (_rule(Ref(f"deny{head}"), head, *body, negative=True) for body in bodies)
+        return None, *rules
+
+    base = {ref: _statement(ref) for ref in (*heads, root)}
+    base[Q] = _rule(Q, root, A)
+    base[S] = _rule(S, A)
+    proofs = ((None, _rule(P, B)), (None, _rule(R, C)))
+    for rules in product(*proofs, *map(challenges, heads)):
+        graph = base | {rule.ref: rule for rule in rules if rule is not None}
+        for target, negative in product(heads, (False, True)):
+            yield {**graph, X: _rule(X, target, negative=negative)}
+
+
+def test_complete_citation_survives_both_resolutions_of_pending_evidence() -> None:
+    """For 3,000 questions compare a timeout with acceptance and rejection of X."""
+    root = Ref("D")
+    citation = Route(Q, (Discharge(Q, A, S),))
+    for graph in _partial_challenge_graphs(root):
+        facts = _accepted(graph)
+        pending = {**facts, X: Fact("incomplete", cause="timeout")}
+        partial = evaluate(root, graph, pending, route=citation).route
+        assert partial is not None
+        if not partial.complete and partial.outcome != "failed":
+            continue
+        for resolution in (facts[X], Fact("rejected")):
+            full = evaluate(root, graph, {**facts, X: resolution}, route=citation).route
+            assert full is not None and full.complete
+            assert partial.outcome == full.outcome, graph
 
 
 def test_interruption_cannot_publish_partial_success() -> None:
