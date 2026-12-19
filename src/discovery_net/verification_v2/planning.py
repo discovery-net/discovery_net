@@ -38,6 +38,7 @@ class PlanningFailure:
 
     ref: Ref
     cause: _Cause
+    premises: tuple[Ref, ...] = ()
 
     @property
     def incomplete(self) -> bool:
@@ -81,7 +82,7 @@ def _edges(artifact: Artifact, index: ContextIndex) -> tuple[Ref, ...]:
         dependencies = (Kind.DEFINITION, Kind.PROOF)
     targets = _STATEMENTS if artifact.kind is Kind.REFUTATION else (Kind.CLAIM,)
     target = (artifact.target,) if artifact.target is not None else ()
-    refs = _imports(artifact) + target
+    refs = artifact.required
     if artifact.ref in refs or len(set(refs)) != len(refs):
         raise _Invalid(artifact.ref, "invalid_edge")
     for group, allowed in (
@@ -181,6 +182,8 @@ class _Job:
     sources: tuple[Source, ...]
     # True if any module in this import closure has another potential owner.
     shared: bool
+    # An unknown import ancestor might still provide a required module.
+    open_imports: bool
 
 
 class _Observation(Protocol):
@@ -203,25 +206,23 @@ class Plan:
     def extend(
         self, root: Ref, *, observed: Mapping[Ref, _Observation] | None = None
     ) -> tuple[Ref, ...] | PlanningFailure:
-        """Commit only a complete extension, in prerequisite order.
-
-        Failed and interrupted attempts consume their work allowance.
+        """Commit only a complete extension, charging work even on failure.
 
         Args:
             root: A validated label from the request or selected candidates.
-            observed: Local outcomes for this attempt. A prior rejection may
-                have stopped execution before all planned siblings ran.
+            observed: Local outcomes from earlier work in this assessment.
 
         Returns:
-            New jobs, or all unchecked jobs when observations are supplied.
-            A failure identifies the input that prevented this extension.
+            New jobs in prerequisite order or a failure naming the input.
+            With observations, include every unchecked job on success and
+            known premises when a missing input prevents execution.
 
         Raises:
             BudgetExceeded: The shared allowance was exhausted or cancelled.
                 No provisional jobs are committed.
         """
         self._budget.charge()
-        if root in self._failures:
+        if observed is None and root in self._failures:
             return self._failures[root]
         pending: dict[Ref, _Job] = {}
         available = ChainMap(pending, self._jobs)
@@ -230,13 +231,15 @@ class Plan:
             new_refs = (ref for ref in order if ref not in self._jobs)
             for ref in new_refs:
                 pending[ref] = self._job(self._index.by_ref[ref], available)
-            if missing is not None:
+            if missing is not None and observed is None:
                 raise _Invalid(missing, "missing_input")
         except _Invalid as error:
-            # Only structural failures are independent of the supplied observations.
-            if error.failure.cause != "rejected_input":
+            # Only standalone structural queries can be safely memoized.
+            if observed is None:
                 self._failures[root] = error.failure
             return error.failure
+        if missing is not None:
+            return PlanningFailure(missing, "missing_input", self._premises(root))
         self._budget.check()
         self._jobs.update(pending)
         return order
@@ -250,17 +253,13 @@ class Plan:
     ) -> tuple[tuple[Ref, ...], Ref | None]:
         """Find known rejections before parsing headers or dispatching any job.
 
-        Defer absent bindings so independent branches can still be checked.
+        Missing bindings prevent execution, never local structural checks.
         """
         order: list[Ref] = []
-        blocked: set[Ref] = set()
         missing: set[Ref] = set()
-        for ref, parents in self._postorder(root, observed):
+        for ref in self._postorder(root, observed):
             if ref not in self._index.by_ref:
                 missing.add(ref)
-                blocked.add(ref)
-            elif not blocked.isdisjoint(parents):
-                blocked.add(ref)
             else:
                 order.append(ref)
         return tuple(order), min(missing, default=None)
@@ -275,12 +274,10 @@ class Plan:
         # A previous missing-input observation need not have a committed job.
         return ref in self._jobs
 
-    def _postorder(
-        self, root: Ref, observed: Mapping[Ref, _Observation] | None
-    ) -> Iterator[tuple[Ref, tuple[Ref, ...]]]:
+    def _postorder(self, root: Ref, observed: Mapping[Ref, _Observation] | None) -> Iterator[Ref]:
         """Visit each new vertex once, storing only direct edges on the active path."""
         stack: list[Iterator[Ref]] = [iter((root,))]
-        active: dict[Ref, tuple[Ref, ...]] = {}
+        active: dict[Ref, None] = {}
         seen: set[Ref] = set()
         while stack:
             ref = next(stack[-1], None)
@@ -289,7 +286,7 @@ class Plan:
             if ref is None:
                 stack.pop()
                 # The active map is insertion-ordered like the iterator stack.
-                yield active.popitem()
+                yield active.popitem()[0]
                 continue
             if ref in active:
                 raise _Invalid(ref, "cycle")
@@ -298,11 +295,11 @@ class Plan:
             seen.add(ref)
             artifact = self._index.by_ref.get(ref)
             if artifact is None:
-                yield ref, ()
+                yield ref
                 continue
             self._budget.charge(1 + len(_imports(artifact)) + len(artifact.sources))
-            active[ref] = _edges(artifact, self._index)
-            stack.append(iter(active[ref]))
+            active[ref] = None
+            stack.append(iter(_edges(artifact, self._index)))
 
     def _job(self, artifact: Artifact, jobs: Mapping[Ref, _Job]) -> _Job:
         size = sum(len(source.content) for source in artifact.sources)
@@ -311,21 +308,37 @@ class Plan:
             sources, external = _source_order(artifact)
             needed = {name for name in external if name.split(".")[0] not in _STANDARD}
             parents = _imports(artifact)
+            open_imports = any(ref not in jobs or jobs[ref].open_imports for ref in parents)
+            if open_imports:
+                # No missing artifact can provide modules with reserved names.
+                needed = {name for name in needed if name.split(".")[0].casefold() in _RESERVED}
             if needed:
                 self._validate_imports(artifact.ref, parents, needed)
 
         own = {folded_name(source.path) for source in sources}
         shared = own.intersection(self._index.shared_names)
-        branches = {ref for ref in parents if jobs[ref].shared}
+        branches = {ref for ref in parents if ref in jobs and jobs[ref].shared}
         if len(branches) + bool(shared) > 1:
             self._check_names(artifact.ref, branches, shared)
-        if artifact.target is not None:
+        if artifact.target is not None and artifact.target in self._index.by_ref:
             # Compare the two sets of imports without merging the two self scopes.
             target = self._index.by_ref[artifact.target]
-            other = {ref for ref in _imports(target) if jobs[ref].shared}
+            other = {ref for ref in _imports(target) if ref in jobs and jobs[ref].shared}
             if other and branches:
                 self._check_names(artifact.ref, branches | other, set())
-        return _Job(sources, bool(shared or branches))
+        return _Job(sources, bool(shared or branches), open_imports)
+
+    def _premises(self, root: Ref) -> tuple[Ref, ...]:
+        """Preserve known direct and inherited assumptions of a blocked witness."""
+        with self._budget.reserve(96 * len(self._index.by_ref)):
+            premises = {
+                ref
+                for artifact in self._scope((root,))
+                for ref in artifact.assumptions
+                if ref in self._index.by_ref
+            }
+            self._budget.charge(len(premises) * len(premises).bit_length())
+            return tuple(sorted(premises))
 
     def _scope(self, parents: tuple[Ref, ...]) -> Iterator[Artifact]:
         """Lazily stream import ancestors, excluding comparison targets."""
@@ -333,7 +346,7 @@ class Plan:
         seen: set[Ref] = set()
         while queue:
             ref = queue.popleft()
-            if ref in seen:
+            if ref in seen or ref not in self._index.by_ref:
                 continue
             seen.add(ref)
             artifact = self._index.by_ref[ref]

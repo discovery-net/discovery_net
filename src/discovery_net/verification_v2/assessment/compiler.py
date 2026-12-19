@@ -1,6 +1,6 @@
 """Bind observations and translate a finite assessment into a pair of programs."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 
 from ..contracts import Artifact, Kind, Ref
@@ -22,16 +22,22 @@ def normalize(
         for ref, fact in facts.items()
         if fact.outcome == "accepted" and artifacts[ref].kind in _STATEMENTS
     }
-    bodies = {}
+    bodies: dict[Ref, tuple[Ref, ...]] = {}
     for ref, fact in facts.items():
+        if fact.outcome == "rejected":
+            # Rejection ends this use, including any obligation to discharge it.
+            bodies[ref] = ()
+            continue
         item = artifacts[ref]
         work.spend(len(item.assumptions) + len(fact.premises))
         body = set(fact.premises)
         if fact.outcome == "accepted":
             _validate(item, facts, checked, body, work)
         else:
+            # A missing sibling does not erase an independently checkable
+            # premise. Only present statements can be investigated here.
             body.update(item.assumptions)
-            body.intersection_update(checked)
+            body = {p for p in body if p in artifacts and artifacts[p].kind in _STATEMENTS}
         work.spend(len(body) * (1 + len(body).bit_length()))
         bodies[ref] = tuple(sorted(body))
     return MappingProxyType(bodies)
@@ -60,10 +66,13 @@ def _validate(
 
 
 def _statements(snapshot: Snapshot, work: Work) -> dict[Ref, Atoms]:
-    """Index observed statements plus the endpoints of the requested selection."""
+    """Index observed statements, known premises and selected endpoints."""
     work.spend(len(snapshot.facts))
     refs = set(snapshot.facts)
     refs.add(snapshot.root.ref)
+    for body in snapshot.bodies.values():
+        work.spend(1 + len(body))
+        refs.update(body)
     if route := snapshot.route:
         work.spend(2 * len(route.discharges))
         refs.update(edge.premise for edge in route.discharges)
@@ -104,13 +113,10 @@ def _checked(snapshot: Snapshot, work: Work) -> tuple[Support, ...]:
     return tuple(rows)
 
 
-def _potential(snapshot: Snapshot, atoms: dict[Ref, Atoms], work: Work) -> list[Rule]:
-    """Weakening pending bodies can only widen bounds on possible consequences.
-
-    Unbound premises may later gain evidence outside this step's atom table.
-    Omit them here. When the candidate is accepted its full body is mandatory.
-    """
-    rules = []
+def _pending_heads(
+    snapshot: Snapshot, atoms: dict[Ref, Atoms], work: Work
+) -> Iterator[tuple[int, Artifact]]:
+    """Yield eligible signed heads paired with the input declarations they need."""
     candidates = ((target, ref) for target in atoms for ref in snapshot.by_target.get(target, ()))
     for target, ref in candidates:
         work.spend()
@@ -121,13 +127,49 @@ def _potential(snapshot: Snapshot, atoms: dict[Ref, Atoms], work: Work) -> list[
         if positive and snapshot.artifacts[target].kind == Kind.AXIOM:
             continue
         ids = atoms[target]
-        head = ids.positive if positive else ids.negative
-        count = len(item.assumptions) + len(snapshot.body(ref))
-        work.spend(count * (3 + count.bit_length()))
-        mandatory = set(item.assumptions).union(snapshot.body(ref))
-        body = [atoms[p].usable for p in mandatory if p in atoms]
+        yield (ids.positive if positive else ids.negative), item
+
+
+def _potential(snapshot: Snapshot, atoms: dict[Ref, Atoms], work: Work) -> tuple[int, list[Rule]]:
+    """Give all pending candidates the same bound, regardless of planning order.
+
+    A discovered premise can guide search before its binding is checked. Only
+    checked bindings can narrow the possible program. Otherwise inspecting one
+    blocked candidate could strengthen an unrelated rule and later lose that
+    information when the candidate is rejected.
+
+    Factor each proof import's footprint into one positive conjunction to
+    avoid copying it for every pending consumer. These auxiliary atoms exist
+    only in the possible program and can never provide observed support.
+    """
+    rules: list[Rule] = []
+    imports: dict[Ref, int] = {}
+    first = 3 * len(atoms)
+
+    pending = list(_pending_heads(snapshot, atoms, work))
+
+    def import_atoms(item: Artifact) -> Iterator[int]:
+        for ref in item.dependencies:
+            parent = snapshot.artifacts.get(ref)
+            if parent is None or parent.kind != Kind.PROOF:
+                continue
+            if ref not in imports:
+                imports[ref] = first + len(imports)
+                pending.append((imports[ref], parent))
+            yield imports[ref]
+
+    while pending:
+        head, item = pending.pop()
+        count = len(item.assumptions) + len(item.dependencies)
+        work.spend(1 + count * (3 + count.bit_length()))
+        body = {
+            atoms[p].usable
+            for p in item.assumptions
+            if p in atoms and snapshot.fact(p).outcome == "accepted"
+        }
+        body.update(import_atoms(item))
         rules.append(Rule(head, tuple(sorted(body))))
-    return rules
+    return first + len(imports), rules
 
 
 def infer(snapshot: Snapshot, solve: Solver) -> tuple[State, tuple[Support, ...]]:
@@ -142,10 +184,10 @@ def infer(snapshot: Snapshot, solve: Solver) -> tuple[State, tuple[Support, ...]
         head = ids.positive if row.sign == "positive" else ids.negative
         work.spend(1 + 2 * len(row.premises))
         rules.append(Rule(head, tuple(atoms[p].usable for p in row.premises)))
-    extra = _potential(snapshot, atoms, work)
+    atom_count, extra = _potential(snapshot, atoms, work)
     # Include program validation, tuple construction and envelope membership.
     work.spend(6 * (len(rules) + len(extra)))
-    required = Program(3 * len(atoms), tuple(rules))
+    required = Program(atom_count, tuple(rules))
     possible = Program(required.atom_count, (*rules, *extra)) if extra else required
     work.spend(required.premise_count + possible.premise_count)
     analysis = solve(Envelope(required, possible), snapshot.meter)
