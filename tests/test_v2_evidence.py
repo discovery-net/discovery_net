@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from discovery_net.verification_v2.api import Engine, RunOptions, VerificationReport
 from discovery_net.verification_v2.contracts import (
     Artifact,
     Discharge,
@@ -12,6 +13,7 @@ from discovery_net.verification_v2.contracts import (
     Route,
     Source,
     VerificationContext,
+    VerificationRequest,
 )
 from discovery_net.verification_v2.evidence import (
     Accepted,
@@ -22,7 +24,9 @@ from discovery_net.verification_v2.evidence import (
     _input_digest,
 )
 from discovery_net.verification_v2.identity import artifact_digest, context_digest, selection_digest
+from discovery_net.verification_v2.policy import Installation
 from discovery_net.verification_v2.resources import Budget, BudgetExceeded, Limits
+from discovery_net.verification_v2.storage import MemoryStore
 
 _B = Artifact(
     ref=Ref("β"),
@@ -45,6 +49,7 @@ _ROUTE = Route(
     (Discharge(Ref("Q"), _B.ref, _P.ref), Discharge(_P.ref, Ref("A"), Ref("S"))),
 )
 _SUCCESS = Accepted(b"\x11" * 32, b"\x22" * 32)
+_INSTALLATION = Installation()
 
 
 class _Double:
@@ -62,6 +67,12 @@ class _Double:
         return self.result
 
 
+def _resolver(checker: _Double, capacity: int = 256) -> EvidenceResolver:
+    return EvidenceResolver(
+        checker, MemoryStore[Accepted | Rejected](capacity), installation=_INSTALLATION
+    )
+
+
 def test_canonical_identity_vectors() -> None:
     budget = Budget(Limits(), stage="test")
     assert artifact_digest(_B, budget).hex() == (
@@ -73,13 +84,13 @@ def test_canonical_identity_vectors() -> None:
     assert selection_digest(_ROUTE).hex() == (
         "3ca82ad2749b6e6e10fdf29c51a856def2f3e22933f043d95a350d188105132e"
     )
-    assert _input_digest(_B, (), budget).hex() == (
-        "7c161d076237a9fd060d0b7250c7faf55b71850bdfce19ba3db7215c4fa88c6d"
+    assert _input_digest(_B, (), budget, installation=_INSTALLATION).hex() == (
+        "f8391bf9bee7a2fefc6f388f5e1328f3e3ebcbc8f10b9854b6a6e107a986577c"
     )
-    accepted = EvidenceResolver(_Double()).resolve(_B, {}, budget=budget)
+    accepted = _resolver(_Double()).resolve(_B, {}, budget=budget)
     assert accepted.instance is not None
     assert accepted.instance.hex() == (
-        "e9aba79644b26eb18d58a6759b0c165b1a2209668a6066ebc8bec1e662bc9626"
+        "9ce4925aadd9077ee7bdce5ce97fc11226d7d80d9c816fed7552a148f680ce0b"
     )
 
 
@@ -125,7 +136,7 @@ def test_invalid_and_ambiguous_selections_have_no_public_digest() -> None:
 
 def test_bindings_precede_lookup_and_commit_transitively_to_the_current_inputs() -> None:
     checker = _Double()
-    resolver = EvidenceResolver(checker)
+    resolver = _resolver(checker)
     budget = Budget(Limits(), stage="test")
     consumer = replace(_P, ref=Ref("D"), dependencies=(_P.ref,), target=None)
     first = resolver.resolve(_B, {}, budget=budget)
@@ -153,7 +164,7 @@ def test_bindings_precede_lookup_and_commit_transitively_to_the_current_inputs()
 
 def test_checker_sees_the_same_inputs_as_the_cache_key() -> None:
     checker = _Double()
-    resolver = EvidenceResolver(checker)
+    resolver = _resolver(checker)
     budget = Budget(Limits(), stage="test")
     other = replace(_B, ref=Ref("A"))
     current = {a.ref: resolver.resolve(a, {}, budget=budget) for a in (_B, other)}
@@ -178,15 +189,15 @@ def test_checker_sees_the_same_inputs_as_the_cache_key() -> None:
 
 def test_force_bypasses_warm_observations_and_preserves_disagreements() -> None:
     checker = _Double()
-    resolver = EvidenceResolver(checker, capacity=1)
+    resolver = _resolver(checker, capacity=1)
     budget = Budget(Limits(), stage="test")
     first = resolver.resolve(_B, {}, budget=budget)
-    assert resolver.resolve(_B, {}, budget=budget, force=True) == first
+    assert resolver.resolve(_B, {}, budget=budget, mode="rebuild", force=True) == first
     checker.result = Incomplete("timeout")
-    assert resolver.resolve(_B, {}, budget=budget, force=True).cause == "timeout"
+    assert resolver.resolve(_B, {}, budget=budget, mode="rebuild", force=True).cause == "timeout"
     assert resolver.resolve(_B, {}, budget=budget).reused
     checker.result = replace(_SUCCESS, semantic_result=b"D" * 32)
-    conflict = resolver.resolve(_B, {}, budget=budget, force=True)
+    conflict = resolver.resolve(_B, {}, budget=budget, mode="rebuild", force=True)
     assert conflict.status == "incomplete" and conflict.cause == "discrepancy"
     assert conflict.instance is None
     checker.result = _SUCCESS
@@ -197,7 +208,7 @@ def test_force_bypasses_warm_observations_and_preserves_disagreements() -> None:
 
 def test_incomplete_or_invalid_results_never_become_conclusive_or_retained() -> None:
     checker = _Double()
-    resolver = EvidenceResolver(checker)
+    resolver = _resolver(checker)
     budget = Budget(Limits(), stage="test")
     for outcome in (
         object.__new__(Accepted),
@@ -214,10 +225,12 @@ def test_incomplete_or_invalid_results_never_become_conclusive_or_retained() -> 
     assert resolver.resolve(_B, {}, budget=budget).status == "rejected"
     assert resolver.resolve(_B, {}, budget=budget).reused
     checker.result = _SUCCESS
-    assert resolver.resolve(_B, {}, budget=budget, force=True).cause == "discrepancy"
+    assert (
+        resolver.resolve(_B, {}, budget=budget, mode="rebuild", force=True).cause == "discrepancy"
+    )
     assert len(checker.calls) == 7
     checker.result = Incomplete("timeout")
-    forced = resolver.resolve(_B, {}, budget=budget, force=True)
+    forced = resolver.resolve(_B, {}, budget=budget, mode="rebuild", force=True)
     assert forced.cause == "discrepancy" and not forced.reused
     assert len(checker.calls) == 8
 
@@ -225,24 +238,24 @@ def test_incomplete_or_invalid_results_never_become_conclusive_or_retained() -> 
 def test_retention_is_bounded_and_private_to_one_resolver() -> None:
     checker = _Double()
     budget = Budget(Limits(), stage="test")
-    resolver = EvidenceResolver(checker, capacity=1)
+    resolver = _resolver(checker, capacity=1)
     assert resolver.resolve(_B, {}, budget=budget).instance
     assert resolver.resolve(replace(_B, ref=Ref("A")), {}, budget=budget).instance
     assert not resolver.resolve(_B, {}, budget=budget).reused
-    assert not EvidenceResolver(checker).resolve(_B, {}, budget=budget).reused
+    assert not _resolver(checker).resolve(_B, {}, budget=budget).reused
     resolver.clear()
     assert not resolver.resolve(_B, {}, budget=budget).reused
-    disabled = EvidenceResolver(checker, capacity=0)
+    disabled = _resolver(checker, capacity=0)
     for _ in range(2):
         assert not disabled.resolve(_B, {}, budget=budget).reused
     with pytest.raises(ValueError):
-        EvidenceResolver(checker, capacity=4097)
+        _resolver(checker, capacity=4097)
     assert len(checker.calls) == 7
 
 
 def test_budget_stop_before_lookup_or_after_execution_leaves_no_record() -> None:
     checker = _Double()
-    resolver = EvidenceResolver(checker)
+    resolver = _resolver(checker)
     limited = Budget(Limits(transient_bytes=1), stage="test")
     with pytest.raises(BudgetExceeded):
         resolver.resolve(_B, {}, budget=limited)
@@ -273,7 +286,7 @@ def test_cancelled_recheck_preserves_only_valid_disagreements(
     first: Accepted | Rejected, second: Accepted | Rejected | Incomplete, disputed: bool
 ) -> None:
     checker = _Double()
-    resolver = EvidenceResolver(checker)
+    resolver = _resolver(checker)
     budget = Budget(Limits(), stage="test")
     checker.result = first
     original = resolver.resolve(_B, {}, budget=budget)
@@ -281,7 +294,7 @@ def test_cancelled_recheck_preserves_only_valid_disagreements(
     checker.result = second
     cancelled = Budget(Limits(), stage="test", cancelled=lambda: len(checker.calls) == 2)
     with pytest.raises(BudgetExceeded):
-        resolver.resolve(_B, {}, budget=cancelled, force=True)
+        resolver.resolve(_B, {}, budget=cancelled, mode="rebuild", force=True)
 
     reused = resolver.resolve(_B, {}, budget=budget)
     assert len(checker.calls) == 2
@@ -290,3 +303,32 @@ def test_cancelled_recheck_preserves_only_valid_disagreements(
         assert reused.instance is None
     else:
         assert reused == replace(original, reused=True)
+
+
+def test_rebuild_pins_a_retained_result_across_prerequisite_misses() -> None:
+    class _ChangingProof(_Double):
+        fail = False
+
+        def check(
+            self, artifact: Artifact, inputs: tuple[CheckedBinding, ...], budget: Budget
+        ) -> Accepted | Rejected | Incomplete:
+            result = super().check(artifact, inputs, budget)
+            if artifact.ref == _P.ref and self.fail:
+                return Rejected("mismatch")
+            return result
+
+    checker = _ChangingProof()
+    engine = Engine(checker, capacity=1)
+    request = VerificationRequest(context=VerificationContext((_B, _P)), root=_P.ref)
+    warm = engine.verify_local(request)
+    assert isinstance(warm, VerificationReport) and warm.local.status == "accepted"
+
+    # Only P fits in the store. Rechecking B first must not evict it.
+    checker.calls.clear()
+    checker.fail = True
+    result = engine.verify_local(request, run=RunOptions(mode="rebuild"))
+    assert isinstance(result, VerificationReport) and result.local.cause == "discrepancy"
+    assert [ref for ref, _ in checker.calls] == [_B.ref, _P.ref]
+    again = engine.verify_local(request)
+    assert isinstance(again, VerificationReport) and again.local.cause == "discrepancy"
+    assert [ref for ref, _ in checker.calls] == [_B.ref, _P.ref, _B.ref]

@@ -22,7 +22,8 @@ from discovery_net.verification_v2.api import Engine, RunOptions, VerificationRe
 from discovery_net.verification_v2.context import ContextIndex, build_index
 from discovery_net.verification_v2.evaluation import evaluate
 from discovery_net.verification_v2.evidence import Rejected
-from discovery_net.verification_v2.identity import context_digest, digest_record, selection_digest
+from discovery_net.verification_v2.identity import context_digest, selection_digest
+from discovery_net.verification_v2.policy import Policy
 from discovery_net.verification_v2.resources import (
     AdmissionBusy,
     AdmissionDomain,
@@ -167,9 +168,7 @@ def test_closed_citation_forces_only_named_rechecks_and_can_rebuild_the_union() 
     assert isinstance(result, VerificationReport)
     assert result.route and result.route.outcome == "closed"
     assert result.assurance == "experimental"
-    assert result.policy_digest == digest_record(
-        "policy", {"inference": "wfs-citation-v3", "assurance": "experimental"}
-    )
+    assert result.policy_digest == Policy(max_candidates=0).digest
     assert result.route.selection_digest == selection_digest(_ROUTE)
     assert result.context_digest == context_digest(graph.context)
     assert set(execution.calls) == {B.ref, C.ref, S.ref, Q.ref}
@@ -177,7 +176,7 @@ def test_closed_citation_forces_only_named_rechecks_and_can_rebuild_the_union() 
     execution.calls.clear()
     warm = engine.verify_route(graph, _ROUTE)
     assert isinstance(warm, VerificationReport)
-    assert warm.policy_digest == result.policy_digest
+    assert warm.policy_digest == Policy().digest
     assert warm.assessment == result.assessment and warm.route == result.route
     assert not execution.calls
     engine.verify_route(graph, _ROUTE, run=RunOptions(mode="rebuild"))
@@ -438,3 +437,19 @@ def test_budget_holds_expanded_premises_until_the_assessment_finishes() -> None:
     assert isinstance(full, VerificationReport)
     assert full.assessment.status == "conditional"
     assert set(full.assessment.remaining) == {claim.ref for claim in rows[::2]}
+
+
+@pytest.mark.parametrize(("work", "stop"), [(1_000_000, "work"), (100_000_000, "transient_bytes")])
+def test_expanding_2048_inherited_premises_never_returns_a_shorter_proof(
+    work: int, stop: str
+) -> None:
+    # 4,095 declared edges imply 2,098,176 occurrences if all bodies are expanded.
+    rows = _chain(2048)
+    limits = Limits(work=work)
+    result = Engine(SyntheticExecution(*rows), limits=limits).verify_local(request(rows[-1], *rows))
+    assert isinstance(result, VerificationReport)
+    assert result.stop_reason == stop
+    assert result.assessment.status == "unverifiable"
+    assert not result.conclusion_settled and not result.within_context_complete
+    assert result.diagnostics.work_used <= work
+    assert rows[-1].ref not in dict(result.observations)

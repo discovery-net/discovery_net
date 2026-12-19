@@ -4,6 +4,7 @@ Malformed records prevent identifying a graph. A bad source in an otherwise
 unambiguous graph is recorded for the planner to reject only if selected.
 """
 
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -37,6 +38,9 @@ class ContextIndex:
 
     by_ref: Mapping[Ref, Artifact]
     witnesses_by_target: Mapping[Ref, tuple[Ref, ...]]
+    consumers_by_input: Mapping[Ref, tuple[Ref, ...]]
+    missing_input_consumers: frozenset[Ref]
+    direct_edge_count: int
     invalid_sources: frozenset[Ref]
     shared_names: frozenset[str]
     retained_bytes: int
@@ -95,10 +99,11 @@ def _check_record(artifact: Artifact, budget: Budget) -> tuple[int, int]:
     retained += _check_path_size(artifact.entrypoint)
     if artifact.declaration is not None:
         retained += _text(artifact.declaration)
+    # The reverse lists and their immutable tuples briefly coexist at admission.
     if artifact.target is not None:
-        retained += _text(artifact.target, ref=True)
+        retained += 24 + _text(artifact.target, ref=True)
     for edge in artifact.dependencies + artifact.assumptions:
-        retained += _text(edge, ref=True)
+        retained += 24 + _text(edge, ref=True)
     size = 0
     for source in artifact.sources:
         if type(source) is not Source or type(source.content) is not bytes:
@@ -160,13 +165,40 @@ def _index(
         shared.update(names.intersection(paths))
         names.update(paths)
     reverse = {ref: tuple(sorted(refs)) for ref, refs in witnesses.items()}
+    consumers, missing, direct_edges = _required_consumers(by_ref, budget)
     return ContextIndex(
         MappingProxyType(by_ref),
         MappingProxyType(reverse),
+        MappingProxyType(consumers),
+        missing,
+        direct_edges,
         frozenset(invalid),
         frozenset(shared),
         retained,
     )
+
+
+def _required_consumers(
+    artifacts: Mapping[Ref, Artifact], budget: Budget
+) -> tuple[dict[Ref, tuple[Ref, ...]], frozenset[Ref], int]:
+    consumers: dict[Ref, list[Ref]] = defaultdict(list)
+    missing: set[Ref] = set()
+    total = 0
+    for ref, artifact in artifacts.items():
+        count = (
+            len(artifact.dependencies)
+            + len(artifact.assumptions)
+            + int(artifact.target is not None)
+        )
+        budget.charge(1 + count)
+        total += count
+        for parent in artifact.required:
+            if parent in artifacts:
+                consumers[parent].append(ref)
+            else:
+                missing.add(ref)
+    budget.charge(total)
+    return {ref: tuple(refs) for ref, refs in consumers.items()}, frozenset(missing), total
 
 
 def index_context(
@@ -202,7 +234,9 @@ def index_context(
             return LimitExceeded("context", "memory")
         if error.cause == BudgetCause.DEADLINE:
             return LimitExceeded("context", "deadline")
-        return LimitExceeded("context", "work")
+        return LimitExceeded(
+            "context", "cancelled" if error.cause == BudgetCause.CANCELLED else "work"
+        )
 
 
 def build_index(

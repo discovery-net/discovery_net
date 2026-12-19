@@ -75,10 +75,10 @@ class InvalidRequest:
 
 @dataclass(frozen=True, slots=True)
 class LimitExceeded:
-    """A resource ceiling prevented admission, before any assessment was possible."""
+    """An operational restriction prevented an assessment."""
 
     stage: str
-    cause: Literal["size", "memory", "deadline", "work"]
+    cause: Literal["size", "memory", "deadline", "work", "cancelled", "sandbox_unavailable"]
 
 
 type _Status = Literal["failed", "unverifiable", "verified", "conditional", "well_formed"]

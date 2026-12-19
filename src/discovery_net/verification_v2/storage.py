@@ -1,13 +1,10 @@
 """Private, process-local storage for bounded test results. No durable bindings."""
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
 
-
-@dataclass(frozen=True, slots=True)
-class Discrepancy[T]:
-    first: T
-    second: T
+from .evidence import Discrepancy
 
 
 class MemoryStore[T]:
@@ -23,6 +20,16 @@ class MemoryStore[T]:
         self._capacity = capacity
         self._records: OrderedDict[bytes, T] = OrderedDict()
         self._disputes: dict[bytes, Discrepancy[T]] = {}
+        self._pins = 0
+
+    @contextmanager
+    def pin_baseline(self) -> Iterator[None]:
+        """Allow commits to free slots and defer eviction while a baseline is pinned."""
+        self._pins += 1
+        try:
+            yield
+        finally:
+            self._pins -= 1
 
     def lookup(self, key: bytes) -> T | Discrepancy[T] | None:
         if key in self._records:
@@ -41,10 +48,13 @@ class MemoryStore[T]:
         if key in self._records or key in self._disputes:
             raise ValueError("cannot overwrite retained evidence")
         available = self._capacity - len(self._disputes)
-        if available:
-            if len(self._records) == available:
-                self._records.popitem(last=False)
-            self._records[key] = result
+        if not available:
+            return
+        if len(self._records) == available:
+            if self._pins:
+                return
+            self._records.popitem(last=False)
+        self._records[key] = result
 
     def clear(self) -> None:
         self._records.clear()

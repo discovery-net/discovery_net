@@ -56,8 +56,21 @@ def _reject(
         yield culprit, ref
 
 
+def _consumers(artifacts: Mapping[Ref, Artifact], work: Work) -> Mapping[Ref, Sequence[Ref]]:
+    consumers: dict[Ref, list[Ref]] = defaultdict(list)
+    for ref, item in artifacts.items():
+        work.spend(2 + len(item.dependencies) + len(item.assumptions))
+        for parent in item.required:
+            consumers[parent].append(ref)
+    return consumers
+
+
 def resolve(
-    artifacts: Mapping[Ref, Artifact], facts: Mapping[Ref, Fact], meter: Meter
+    artifacts: Mapping[Ref, Artifact],
+    facts: Mapping[Ref, Fact],
+    meter: Meter,
+    *,
+    consumers: Mapping[Ref, Sequence[Ref]] | None = None,
 ) -> Mapping[Ref, Fact]:
     """Close rejection under mandatory use, including through unchecked inputs.
 
@@ -74,17 +87,19 @@ def resolve(
     if not origins:
         return MappingProxyType(resolved)
 
-    consumers: dict[Ref, list[Ref]] = defaultdict(list)
-    for ref, item in artifacts.items():
-        work.spend(2 + len(item.dependencies) + len(item.assumptions))
-        for parent in item.required:
-            consumers[parent].append(ref)
+    if consumers is None:
+        consumers = _consumers(artifacts, work)
 
     work.spend(len(origins) * (1 + len(origins).bit_length()))
     pending = sorted(origins, reverse=True)
+    visited: set[Ref] = set()
     while pending:
         culprit, origin = pending.pop()
-        children = consumers.pop(origin, ())
-        work.spend(1 + len(children))
+        work.spend()
+        if origin in visited:
+            continue
+        visited.add(origin)
+        children = consumers.get(origin, ())
+        work.spend(len(children))
         pending.extend(_reject(children, culprit, resolved))
     return MappingProxyType(resolved)

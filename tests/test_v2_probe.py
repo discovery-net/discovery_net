@@ -53,4 +53,6 @@ def test_probe_live() -> None:
     assert output.count("via_succ reaches #[succ_nonzero]") == 2
     assert output.count("direct reaches #[]") == 2
     assert output.count("zero_refutes reaches #[]") == 2
-    assert "Native structural coverage remains unestablished." in output
+    assert output.count("Target-local name excluded from comparison.") == 2
+    assert "Fixed reconstruction matched 51840 bytes" in output
+    assert "General module coverage remains unsupported." in output

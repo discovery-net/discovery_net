@@ -7,14 +7,16 @@ executor with fixed semantics for its lifetime.
 
 import re
 from collections.abc import Iterator, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Literal, Protocol, TypeGuard
 
 from .contracts import Artifact, Ref
 from .identity import artifact_digest, digest_record
+from .policy import Installation
 from .resources import Budget
-from .storage import Discrepancy, MemoryStore
 
+type Mode = Literal["reuse", "rebuild", "rebuild_closure", "replay"]
 type _Role = Literal["dependency", "assumption", "target"]
 
 
@@ -57,6 +59,12 @@ class Incomplete:
     cause: str
 
 
+@dataclass(frozen=True, slots=True)
+class Discrepancy[T]:
+    first: T
+    second: T
+
+
 type _Conclusive = Accepted | Rejected
 type _Stored = _Conclusive | Discrepancy[_Conclusive]
 
@@ -72,6 +80,22 @@ class Execution(Protocol):
     def check(
         self, artifact: Artifact, inputs: tuple[CheckedBinding, ...], budget: Budget, /
     ) -> Accepted | Rejected | Incomplete: ...
+
+
+class EvidenceStore(Protocol):
+    """An engine-owned store accessed only under exclusive admission."""
+
+    def pin_baseline(self) -> AbstractContextManager[None]:
+        """Protect the currently retained records against eviction until exit."""
+        ...
+
+    def lookup(self, key: bytes) -> _Stored | None: ...
+
+    def quarantine(self, key: bytes, result: _Conclusive) -> Discrepancy[_Conclusive]: ...
+
+    def insert(self, key: bytes, result: _Conclusive) -> None: ...
+
+    def clear(self) -> None: ...
 
 
 def _digest(value: bytes | None) -> TypeGuard[bytes]:
@@ -127,12 +151,19 @@ def _inputs(
     return tuple(bindings)
 
 
-def _input_digest(artifact: Artifact, inputs: tuple[CheckedBinding, ...], budget: Budget) -> bytes:
+def _input_digest(
+    artifact: Artifact,
+    inputs: tuple[CheckedBinding, ...],
+    budget: Budget,
+    *,
+    installation: Installation,
+) -> bytes:
     return digest_record(
         "test-input",
         {
             "ref": artifact.ref,
             "artifact": artifact_digest(artifact, budget).hex(),
+            "installation": installation.fingerprint.hex(),
             "parents": [(i.role, i.ref, i.instance.hex(), i.checked_type.hex()) for i in inputs],
         },
     )
@@ -172,9 +203,19 @@ class EvidenceResolver:
     entire lineage, without copying a transitive closure into every cache entry.
     """
 
-    def __init__(self, execution: Execution, *, capacity: int = 256) -> None:
+    def __init__(
+        self, execution: Execution, store: EvidenceStore, *, installation: Installation
+    ) -> None:
         self._execution = execution
-        self._store = MemoryStore[_Conclusive](capacity)
+        self._store = store
+        self._installation = installation
+
+    def pin_baseline(self, mode: Mode, *, budget: Budget) -> AbstractContextManager[None]:
+        """Retain prior results while a forced call resolves its prerequisites."""
+        if mode in ("rebuild", "rebuild_closure"):
+            budget.charge()
+            return self._store.pin_baseline()
+        return nullcontext()
 
     def resolve(
         self,
@@ -182,6 +223,7 @@ class EvidenceResolver:
         observations: Mapping[Ref, LocalObservation],
         *,
         budget: Budget,
+        mode: Mode = "reuse",
         force: bool = False,
     ) -> LocalObservation:
         count = (
@@ -190,15 +232,20 @@ class EvidenceResolver:
             + int(artifact.target is not None)
         )
         budget.charge(1 + count)
+        if artifact.toolchain != self._installation.toolchain:
+            return LocalObservation("incomplete", "installation_unavailable", subject=artifact.ref)
         with budget.reserve(32 * 1024 + 512 * count):
             artifact = _canonical(artifact)
             inputs = _inputs(artifact, observations)
             if isinstance(inputs, Incomplete):
                 return LocalObservation("incomplete", inputs.cause, subject=artifact.ref)
-            key = _input_digest(artifact, inputs, budget)
+            if mode == "replay":
+                # This experimental store has observations only, with no replayable bytes.
+                return LocalObservation("incomplete", "missing_bundle", subject=artifact.ref)
+            key = _input_digest(artifact, inputs, budget, installation=self._installation)
             budget.charge()
             known = self._store.lookup(key)
-            if known is not None and not force:
+            if known is not None and (mode == "reuse" or not force):
                 return _observation(artifact.ref, key, known, reused=True)
             budget.charge()
             raw = self._execution.check(artifact, inputs, budget)

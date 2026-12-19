@@ -8,6 +8,7 @@ must independently enforce the staged import scope and check compiler output.
 import re
 from collections import ChainMap, deque
 from collections.abc import Iterator, Mapping
+from copy import copy
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal, Protocol
@@ -202,6 +203,34 @@ class Plan:
         self._budget = budget or Budget(Limits(), stage="planning")
         self._jobs: dict[Ref, _Job] = {}
         self._failures: dict[Ref, PlanningFailure] = {}
+
+    def using(self, budget: Budget) -> "Plan":
+        """Share committed jobs while bounding one candidate's entire plan."""
+        view = copy(self)
+        view._budget = budget
+        return view
+
+    def blocked_inputs(self) -> frozenset[Ref]:
+        """Find closures that cannot dispatch, without inspecting source headers.
+
+        This is a scheduling hint only. The normal walk still decides which
+        failure to report and preserves the premises of incomplete candidates.
+        """
+        missing = self._index.missing_input_consumers
+        self._budget.charge(len(missing) + len(self._index.invalid_sources))
+        return self.affected_by(self._index.invalid_sources | missing)
+
+    def affected_by(self, inputs: frozenset[Ref]) -> frozenset[Ref]:
+        """Find inputs and their mandatory consumers, including indirect uses."""
+        affected = set(inputs)
+        pending = list(inputs)
+        while pending:
+            children = self._index.consumers_by_input.get(pending.pop(), ())
+            self._budget.charge(1 + len(children))
+            new = set(children).difference(affected)
+            affected.update(new)
+            pending.extend(new)
+        return frozenset(affected)
 
     def extend(
         self, root: Ref, *, observed: Mapping[Ref, _Observation] | None = None

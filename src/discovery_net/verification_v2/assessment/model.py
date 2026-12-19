@@ -68,6 +68,7 @@ class Snapshot:
     route: Route | None
     route_digest: bytes | None
     meter: Meter
+    canonical: bool = True
 
     def fact(self, ref: Ref) -> Fact:
         return self.facts.get(ref, _UNATTEMPTED)
@@ -101,6 +102,7 @@ class State:
     snapshot: Snapshot
     atoms: Mapping[Ref, Atoms]
     analysis: Analysis
+    viable: frozenset[Ref]
 
     def _value(self, index: int) -> Value:
         return Value(

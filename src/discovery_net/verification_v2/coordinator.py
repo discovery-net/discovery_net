@@ -6,21 +6,23 @@ No input, decision or inverse index is shared between calls.
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from typing import Literal
 
 from .context import ContextIndex
 from .contracts import Artifact, Ref, Route
 from .evaluation import Evaluation, EvaluationOptions, Fact, evaluate, interrupted
-from .evidence import EvidenceResolver, LocalObservation
+from .evidence import EvidenceResolver, LocalObservation, Mode
 from .identity import _selection_digest
 from .planning import Plan, PlanningFailure
-from .resources import Budget, BudgetExceeded
-from .scheduling import Scheduler
+from .resources import Budget, BudgetCause, BudgetExceeded, Limits
+from .scheduling import Batch, Scheduler
 
 type Purpose = Literal["assessment", "local", "route"]
-type Mode = Literal["reuse", "rebuild", "rebuild_closure", "replay"]
+
+_PROBE_SECONDS = 5.0
+_PROBE_BYTES = 1024**3
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +72,7 @@ class Decision:
     observations: tuple[tuple[Ref, LocalObservation], ...]
     local: LocalObservation
     stop_reason: str
+    limited_probes: tuple[Ref, ...] = ()
 
 
 class Coordinator:
@@ -93,15 +96,16 @@ class Coordinator:
             local=query.purpose == "local",
             meter=budget,
             witnesses_by_target=index.witnesses_by_target,
+            consumers_by_input=index.consumers_by_input,
+            direct_edge_count=index.direct_edge_count,
+            canonical=False,
             route_digest=(
                 _selection_digest(query.route, budget=budget) if query.route is not None else None
             ),
         )
         self._observations: dict[Ref, LocalObservation] = {}
         self._facts: dict[Ref, Fact] = {}
-        self._scheduler = Scheduler(
-            hints=query.hints, max_candidates=query.max_candidates, meter=budget
-        )
+        self._limited: list[Ref] = []
         self._settled: tuple[Evaluation, int] | None = None
 
     @contextmanager
@@ -112,12 +116,16 @@ class Coordinator:
         count = len(self._index.by_ref)
         route = self._query.route
         edges = len(route.discharges) if route is not None else 0
-        self._budget.charge(count * count.bit_length() + edges * edges.bit_length())
+        self._budget.charge(2 * count * count.bit_length() + edges * edges.bit_length())
+        hints = self._query.hints
         with (
-            self._budget.reserve(1024 + 512 * count + 256 * edges),
+            self._budget.reserve(1024 + 512 * count + 256 * edges + 96 * len(hints)),
             self._retained,
             self._snapshot,
         ):
+            self._scheduler = Scheduler(
+                hints=hints, max_candidates=self._query.max_candidates, meter=self._budget
+            )
             self._selected = self._query.selected()
             self._forced = self._query.rebuilds(self._selected, self._index, self._budget)
             yield self._assess()
@@ -125,6 +133,7 @@ class Coordinator:
     def _assess(self) -> Decision:
         try:
             self._acquire(self._query.root)
+            self._blocked = frozenset() if self._options.local else self._plan.blocked_inputs()
             return self._search()
         except BudgetExceeded as exc:
             # Discard an interrupted fixed point. Never strengthen a prior answer.
@@ -148,16 +157,16 @@ class Coordinator:
                 return step
             self._acquire_batch(step)
 
-    def _acquire_batch(self, refs: tuple[Ref, ...]) -> None:
-        """Reassess immediately when a required step rejects the selection."""
-        for ref in refs:
+    def _acquire_batch(self, batch: Batch) -> None:
+        """Reassess immediately if a required step rejects the selection."""
+        for ref in batch.refs:
             # A prior closure in this batch may already have acquired the job.
             if ref not in self._facts:
-                self._acquire(ref)
-            if self._facts[ref].outcome == "rejected":
+                self._acquire(ref, probe=batch.kind == "probe")
+            if batch.kind == "named" and self._facts[ref].outcome == "rejected":
                 return
 
-    def _evaluate(self) -> Decision | tuple[Ref, ...]:
+    def _evaluate(self) -> Decision | Batch:
         query = self._query
         with ExitStack() as output:
             output.enter_context(self._budget.reserve(self._output_bytes))
@@ -182,79 +191,108 @@ class Coordinator:
                 return self._finish(decision, jobs)
             return jobs
 
-    def _next(self, decision: Evaluation) -> tuple[Ref, ...] | str:
-        jobs = self._scheduler.select(decision.outstanding)
-        if jobs is None:
-            return "candidate_limit"
-        if jobs:
+    def _next(self, decision: Evaluation) -> Batch | str:
+        jobs = self._scheduler.select(decision.outstanding, blocked=self._blocked)
+        if jobs != "settled":
             return jobs
         route = decision.route
         complete = decision.within_context_complete and (route is None or route.complete)
         return "settled" if complete else "incomplete"
 
-    def _acquire(self, ref: Ref) -> None:
-        self._budget.charge()
-        additions = self._plan.extend(ref, observed=self._observations)
-        if isinstance(additions, PlanningFailure):
-            status: Literal["incomplete", "rejected"] = (
-                "incomplete" if additions.incomplete else "rejected"
+    def _acquire(self, ref: Ref, *, probe: bool = False) -> None:
+        """Use one clock for planning and every new job in this closure."""
+        budget = self._budget
+        if probe:
+            limits = Limits(
+                seconds=_PROBE_SECONDS, transient_bytes=_PROBE_BYTES, work=budget.work_remaining
             )
-            self._retain_body(additions.premises)
-            self._record(
-                ref,
-                LocalObservation(status, cause=additions.cause, subject=ref, culprit=additions.ref),
-                additions.premises,
-            )
+            budget = budget.tighten(limits, stage="probe")
+
+        job = ref
+        try:
+            for job in self._jobs(ref, budget):
+                result = self._check_job(job, budget)
+                if result.status == "rejected" and job != ref:
+                    # Every job on this walk is mandatory for ref. Siblings may
+                    # still be useful to a different candidate in a later walk.
+                    self._reject_input(ref, result.culprit or job)
+                    return
+        except BudgetExceeded as exc:
+            if not probe or exc.cause == BudgetCause.CANCELLED:
+                raise
+            self._defer(ref, job)
             return
-        for job in additions:
-            artifact = self._index.by_ref[job]
-            body = self._body(artifact)
-            outcome = self._resolve(artifact)
-            self._record(job, outcome, body)
-            if outcome.status == "rejected" and job != ref:
-                # Every job on this walk is mandatory for ref. Siblings may
-                # still be useful to a different candidate in a later walk.
-                culprit = outcome.culprit or job
-                failure = LocalObservation(
-                    "rejected", "rejected_input", subject=ref, culprit=culprit
-                )
-                self._record(ref, failure)
-                return
         if ref not in self._facts:
             raise RuntimeError("planned closure has no observation for its root")
 
-    def _body(self, artifact: Artifact) -> tuple[Ref, ...]:
+    def _defer(self, ref: Ref, job: Ref) -> None:
+        """Avoid spending a new probe on the same interrupted prerequisite."""
+        self._budget.check()
+        self._limited.append(ref)
+        # Completed jobs remain in the observation prefix. Interrupted work
+        # contributes no evidence. A dependent can still get a full turn.
+        for affected in self._plan.affected_by(frozenset((job,))):
+            self._scheduler.defer(affected)
+
+    def _jobs(self, ref: Ref, budget: Budget) -> tuple[Ref, ...]:
+        budget.charge()
+        additions = self._plan.using(budget).extend(ref, observed=self._observations)
+        if not isinstance(additions, PlanningFailure):
+            return additions
+        status: Literal["incomplete", "rejected"] = (
+            "incomplete" if additions.incomplete else "rejected"
+        )
+        if additions.premises:
+            self._retained.enter_context(budget.reserve(64 * len(additions.premises)))
+        failure = LocalObservation(
+            status, cause=additions.cause, subject=ref, culprit=additions.ref
+        )
+        self._record(ref, failure, additions.premises)
+        return ()
+
+    def _reject_input(self, ref: Ref, culprit: Ref) -> None:
+        failure = LocalObservation("rejected", "rejected_input", subject=ref, culprit=culprit)
+        self._record(ref, failure)
+
+    def _check_job(self, job: Ref, budget: Budget) -> LocalObservation:
+        artifact = self._index.by_ref[job]
+        with ExitStack() as pending:
+            body = self._body(artifact, budget, pending)
+            outcome = self._resolve(artifact, budget)
+            if body:
+                self._retained.enter_context(pending.pop_all())
+        self._record(job, outcome, body)
+        return outcome
+
+    def _body(self, artifact: Artifact, budget: Budget, pending: ExitStack) -> tuple[Ref, ...]:
         """Carry the whole conservative footprint, including unused imports."""
-        self._budget.charge(1 + len(artifact.dependencies))
+        budget.charge(1 + len(artifact.dependencies))
         count = len(artifact.assumptions) + sum(
             len(self._facts[parent].premises) for parent in artifact.dependencies
         )
-        self._budget.charge(count)
+        budget.charge(count)
         # Direct edges may expand quadratically. Hold the deduplicated footprint
         # for the full evaluation, in addition to space for the temporary set.
-        with self._budget.reserve(96 * count):
+        with budget.reserve(96 * count):
             premises = set(artifact.assumptions)
             for parent in artifact.dependencies:
                 premises.update(self._facts[parent].premises)
-            self._budget.charge(len(premises) * len(premises).bit_length())
-            body = tuple(sorted(premises))
-            self._retain_body(body)
-            return body
+            budget.charge(len(premises) * len(premises).bit_length())
+            if premises:
+                pending.enter_context(budget.reserve(64 * len(premises)))
+            return tuple(sorted(premises))
 
-    def _retain_body(self, body: tuple[Ref, ...]) -> None:
-        if body:
-            self._retained.enter_context(self._budget.reserve(64 * len(body)))
-
-    def _resolve(self, artifact: Artifact) -> LocalObservation:
+    def _resolve(self, artifact: Artifact, budget: Budget) -> LocalObservation:
         required = artifact.required
-        self._budget.charge(1 + len(required))
+        budget.charge(1 + len(required))
         if any(self._facts[parent].outcome != "accepted" for parent in required):
             return LocalObservation("incomplete", cause="incomplete_input")
-        if self._query.mode == "replay":
-            # The experimental store has observations only, no authenticated binaries.
-            return LocalObservation("incomplete", cause="missing_bundle")
         return self._resolver.resolve(
-            artifact, self._observations, budget=self._budget, force=artifact.ref in self._forced
+            artifact,
+            self._observations,
+            budget=budget,
+            mode=self._query.mode,
+            force=artifact.ref in self._forced,
         )
 
     def _record(
@@ -279,4 +317,11 @@ class Coordinator:
     def _finish(self, decision: Evaluation, reason: str, count: int | None = None) -> Decision:
         local = self._observations.get(self._query.root, LocalObservation("unattempted"))
         observations = islice(self._observations.items(), count)
-        return Decision(decision, tuple(sorted(observations)), local, reason)
+        ordered = tuple(sorted(decision.obligations, key=lambda row: row.ref))
+        return Decision(
+            replace(decision, obligations=ordered),
+            tuple(sorted(observations)),
+            local,
+            reason,
+            tuple(self._limited),
+        )

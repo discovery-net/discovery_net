@@ -1,11 +1,19 @@
 # Standalone verification prototype
 
-This is the first integration step for [RFC 0004, revision 4](https://github.com/discovery-net/discovery_net/blob/0e1806aa4e3f150947405f72467309227c629a7d/docs/rfcs/0004-standalone-lean-verification.md).
+This prototype implements the first four workstreams of
+[RFC 0004, revision 4](https://github.com/discovery-net/discovery_net/blob/0e1806aa4e3f150947405f72467309227c629a7d/docs/rfcs/0004-standalone-lean-verification.md).
 It answers questions about a finite graph given **assumed outcomes of local checks**.
 The test checker supplies these outcomes. Every report carries
 `assurance="experimental"`. Even a `verified` assessment has no authority to
 publish a certificate, promote an import, or change the graph. Production callers
 still use the existing verifier.
+
+| Workstream | What can be checked here | Limit of the result |
+| --- | --- | --- |
+| P1 · Evidence and policy | Two different stores give the same mathematical answers. Forced comparisons retain their baseline under eviction pressure. | Only the test checker supplies observations. Replay requires a bundle the memory store cannot supply. |
+| P2 · Module coverage | [Reconstruction](verification-v2-feasibility.md) matched all 51,840 bytes of 18 Lean 4.36.0 outputs. | The reference describes only the fixed specimens. General module validation remains open. |
+| P3 · Host limits | [Live Linux tests](../tests/v2_linux/README.md) exercise a delegated cgroup, role-specific mounts, output collection and process-tree cleanup. | The launcher runs a fixed C fixture. The compiler and checker still need separate live integration tests. |
+| P4 · Search and cost | A shared clock bounds optional checks and their prerequisites. Inference tracks relevant alternatives and named dependencies. | Trusted Python work cooperates with the meter. Host enforcement is tested separately. |
 
 ## A question that distinguishes local checking from inference
 
@@ -28,8 +36,13 @@ repair and a circular argument.
 
 ## Reading a decision
 
-The experimental policy is `wfs-citation-v3`. The context and selected route
-still use their original digests. Interpret each report under its own policy.
+The experimental inference version is `wfs-citation-v3`. The policy digest binds
+that version, the experimental assurance level, the toolchain and installation
+fingerprint, and the effective limits and candidate cap. The context and selected
+route still use their original digests. Interpret each report under its own policy.
+The diagnostic work count covers this call. The enclosing operation also pays
+for caller preparation and prior calls. The configured ceilings in a report can
+therefore exceed the remaining capacity.
 
 - `local` describes the check on the exact artifact. An accepted implication
   can have an unusable premise.
@@ -129,9 +142,29 @@ visiting a blocked candidate cannot confer support on any statement.
 
 Assessment identifies the reason for each fresh check. A single job may be
 both a named step and ordinary support. The scheduler checks the named root
-before batching discharges. It prioritizes decisive opposition over alternative
-support and uses hints to break ties within one goal and priority. Optional
-jobs consume the candidate allowance. All work shares the operation budget.
+before batching discharges whose parent established the relevant premise.
+Optional search rotates through active goals. A new challenge joins behind
+older live goals of equal urgency. Hints break ties within a goal. If every
+remaining alternative is blocked by an absent input or invalid source, a
+single planning turn can expose the independent checks they still need.
+
+One short probe covers planning and all new prerequisites, capped at five
+seconds and 1 GiB within the remaining operation limits. In the
+[nine-second example](../tests/v2_integration/test_probe_budget.py), two
+three-second stages share five seconds. A later proof starts at second five
+and finishes at second six. Other consumers of the interrupted input wait
+with it. Completed prerequisites remain usable. A still-relevant candidate
+can receive one full attempt after a window of up to 16 probes or sooner
+when alternatives run out. Definitive rejections never trigger retries.
+The test port must honor the supplied budget and propagate `BudgetExceeded`.
+An ordinary `Incomplete` response describes operational uncertainty and
+does not request automatic escalation.
+
+`admission_busy` means the call could not start. `candidate_limit` means
+search stopped with work outstanding. `incomplete` can describe a graph
+with no runnable work and a missing binding. Only a finished explanation
+earns `settled`. `diagnostics.limited_probes` records interrupted attempts
+separately from the immutable checker observations.
 
 The explanation covers direct premises and relevant conflicts. When one side
 is established, another copy cannot establish it again. In a conflict, search
@@ -156,21 +189,57 @@ all graph data before each request. No callback can discover another vertex.
 
 | Files | Responsibility |
 | --- | --- |
-| `contracts.py`, `context.py`, `selection.py` | Admit immutable inputs, bound sizes, reject ambiguous names and construct the only reverse witness index. |
+| `contracts.py`, `context.py`, `selection.py` | Admit immutable inputs, bound sizes, reject ambiguous names and index witnesses and required-input consumers once. |
 | `planning.py` | Check edge roles, mandatory cycles, module scopes and simple Lean import headers for each requested closure. |
 | `evaluation.py` | Bind the solver, accounting port and assessment policy for one snapshot. |
 | `inference/` | Evaluate finite rules and uncertainty bounds using only dense atom IDs and an injected meter. |
 | `assessment/evidence.py` | Derive eligibility from mandatory dependencies while preserving the original observations. |
 | Other `assessment/` modules | Compile signed evidence and derive ordinary verdicts, citations, provenance, coverage and the reasons for outstanding checks. |
-| `identity.py`, `evidence.py`, `storage.py` | Bind synthetic checks to sources and checked parent instances. Cache bounded local observations in memory. Never cache a graph conclusion. |
+| `policy.py`, `identity.py` | Describe the experimental installation, policy and canonical identities. |
+| `evidence.py`, `storage.py` | The resolver binds inputs and controls reuse, rebuild and replay. Its store retains observations and disputes. Graph conclusions are recomputed. |
 | `scheduling.py` | Choose a bounded batch of checks from the assessment's questions using priorities, previous attempts and hints. |
 | `resources.py`, `api.py`, `coordinator.py` | Share an admission domain and operation budget, acquire observations and preserve a coherent report on interruption. |
+| `coverage_gate.py` | Encode trusted reference objects with a bounded traversal. The probe tool supplies the fixture-specific interpretation. |
+| `execution/` | Provide optional cross-process admission and exercise a Linux launcher independently of mathematical evaluation. |
 
 An explicit operation belongs to its entering thread. Each call may tighten its
 limits. A replay-only operation never invokes the execution port. With no binary
 store, replay reports missing evidence. Rebuild modes exercise forced local checks
 through the test port. Retained disputes preserve both results. A previous result
-that has already been evicted cannot be compared with a later check.
+that has already been evicted cannot be compared with a later check. During a
+forced check the store pins the retained baseline. New results that cannot
+fit remain usable within the current call. Configure the same stable
+`OperatorDomain` directory across processes and engines to exercise operator
+admission. The default domain is process-local.
+
+## Cost checks
+
+The following measurements use the synthetic port on Python 3.12. Work units
+are implementation counters. They include prepaid finalization and repeated
+inference. The byte meter estimates transient storage independently of Linux
+memory accounting.
+
+| Fixture | Observation |
+| --- | --- |
+| B and S, then B alone | Cold and warm calls used 77 and 75 units. Omitting S used 30 and left B open. Replay used 69 and found no bundle. The corresponding first three counts at #136 were 88, 86 and 35. |
+| [2,000 definitions and a diamond](../tests/test_v2_context.py) | Planning the chain cost 8,000 units. Extending it added three jobs for 14 units. Repeating the left branch added none. |
+| [Expanding premises](../tests/v2_integration/test_operations.py) | 100 proofs preserved all 100 assumptions. At 2,048 proofs the 4,095 direct edges could expand to 2,098,176 occurrences. The default work cap stopped evaluation. Raising only work to 100 million reached the 128 MiB space cap. Both stops left the conclusion unverified. |
+| [256 positive facts with alternating refutations](../tests/test_v2_evaluation.py) | One full evidence snapshot produced 128 conflicts in 258 reduct closures with 132,224 queue removals and 21,396 work units. This workload requires repeated passes. |
+| [Disconnected inputs](../tests/v2_integration/test_index_cost.py) | Adding 16,384 unrelated edges changed the digest and preserved the observations. A warm B and S call with 3,500 unrelated artifacts used 115,615 units and no checker calls. |
+
+## Design references
+
+[Bazel's distinction between action results and stored content](https://bazel.build/remote/caching)
+informs the split between reusing a local observation and replaying a bundle.
+The scheduler borrows active turns from
+[fair queuing](https://web.stanford.edu/class/ee384x/EE384X/papers/DRR.pdf),
+propagates [deadlines](https://grpc.io/docs/guides/deadlines/) and uses a
+[bounded retry budget](https://sre.google/sre-book/addressing-cascading-failures/).
+It makes no equal CPU-share guarantee. The Linux experiment combines
+[cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html),
+[delegation](https://systemd.io/CGROUP_DELEGATION/) and
+[Bubblewrap](https://github.com/containers/bubblewrap) for resource accounting,
+ownership and namespace isolation respectively.
 
 ## Reproduce the checks
 
@@ -206,16 +275,14 @@ for the command above. The probe accepts no submission input.
 
 ## What still blocks production
 
-1. **Establish complete input coverage.** The probe replayed one declaration
-   after omitting five declarations and all extensions in ordinary and multipart
-   fixtures. Require an independently checked, bounded decoding path for the
-   exact module parts, dependencies, target, helpers, extensions and seals.
-   Reject unsupported coverage before any trusted result can be issued.
-2. **Confine execution.** The current header scan recognizes simple module
-   names, supplied sources and Init/Std. It does not establish installed library
-   identity or actual compiler imports. Work and memory reservations are
-   cooperative estimates. Prove the host isolation, aggregate limits, scheduling
-   under slow prerequisites and cleanup guarantees on delegated Linux.
+1. **Extend input coverage beyond the fixed specimens.** Validate every
+   supported part, dependency, target, helper, extension and seal against
+   independently established expectations. Keep issuance disabled for
+   incomplete coverage. A successful term replay alone cannot establish it.
+2. **Confine real execution.** Pin the compiler, checker and libraries. Verify
+   actual imports and run both roles under the host controls with real inputs.
+   Repeat the resource and cleanup checks there. A skipped live suite supplies
+   no host assurance.
 3. **Bind and persist evidence.** Specify the authenticated response, issuance,
    replay and storage formats once the trust boundary is established. Test
    corruption, restart, eviction, disagreement and reproduction with real evidence.

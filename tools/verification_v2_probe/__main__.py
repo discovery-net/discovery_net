@@ -3,12 +3,25 @@
 import os
 import resource
 import signal
+import stat
 import subprocess
 import sys
 import time
 from contextlib import suppress
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from discovery_net.verification_v2.coverage_gate import (
+    REVISION,
+    Bounds,
+    IncompleteCoverage,
+    Traversal,
+)
+from discovery_net.verification_v2.resources import Budget, Limits
+
+from .coverage import Part, compare, filenames, source
+from .specimens import MODULES
 
 _FIXTURES = Path(__file__).resolve().parent
 _SYSROOT = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0"
@@ -84,40 +97,64 @@ def _diagnostics(code: int, output: bytes) -> str:
 
 def _parts(module: str, files: set[str], *, multipart: bool) -> set[str]:
     """Check the fixed output inventory and exclude compiler IR from the import set."""
-    parts = {f"{module}.olean"}
-    sidecars: set[str] = set()
-    if multipart:
-        parts.update((f"{module}.olean.server", f"{module}.olean.private"))
-        sidecars.update((f"{module}.ir", f"{module}.ir.sig"))
-    if files != parts | sidecars:
+    if files != set(filenames(module, multipart=multipart)):
         raise RuntimeError(f"unexpected fixture output for {module}: {files}")
-    return parts
+    return {path for path in files if path.startswith(f"{module}.olean")}
 
 
-def _stage(out: Path, module: str, *, multipart: bool) -> None:
-    """Move object parts out of the build tree and expose only Sealed to the compiler."""
-    files = {p.name for p in out.iterdir()}
-    for name in _parts(module, files, multipart=multipart):
-        part = (out / name).rename(out.parent / name)
-        part.chmod(0o400)
+def _collect(path: Path, left: int, budget: Budget) -> Part:
+    """Bound reads in this trusted workspace. Production collection remains separate."""
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.geteuid()
+        or info.st_size > left
+    ):
+        raise IncompleteCoverage("unsafe or oversized fixture output")
+    budget.charge(info.st_size + 1)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as stream:
+        if os.fstat(descriptor) != info:
+            raise IncompleteCoverage("changed fixture output")
+        data = stream.read(info.st_size + 1)
+        if len(data) != info.st_size:
+            raise IncompleteCoverage("changed fixture size")
+    return Part(path.name, data)
+
+
+def _stage(out: Path, module: str, traversal: Traversal, *, multipart: bool) -> None:
+    """Check every output first. Copy just the matched object bytes into fresh files."""
+    expected = filenames(module, multipart=multipart)
+    with os.scandir(out) as files:
+        inventory = {entry.name for entry in islice(files, len(expected) + 1)}
+    objects = _parts(module, inventory, multipart=multipart)
+    candidates = []
+    left = traversal.bounds.size - traversal.size
+    for filename in expected:
+        part = _collect(out / filename, left, traversal.budget)
+        left -= len(part.content)
+        candidates.append(part)
+    compare(module, tuple(candidates), traversal, multipart=multipart)
+    for part in candidates:
+        if part.filename not in objects:
+            continue
+        staged = out.parent / part.filename
+        with staged.open("xb") as output:
+            output.write(part.content)
+        staged.chmod(0o400)
         if module == "Sealed":
-            (out.parent / "imports" / name).hardlink_to(part)
+            (out.parent / "imports" / part.filename).hardlink_to(staged)
 
 
-def _build(work: Path, deadline: float, *, multipart: bool) -> None:
+def _build(work: Path, deadline: float, traversal: Traversal, *, multipart: bool) -> None:
     """Build the three trusted specimens with only the sealed dependency staged."""
     layout = work / ("multipart" if multipart else "ordinary")
     imports = layout / "imports"
     imports.mkdir(parents=True)
-    for module in ("Claims", "Sealed", "Witnesses"):
+    for module in MODULES:
         src = layout / f"{module}.lean"
-        source = (_FIXTURES / src.name).read_text(encoding="utf-8")
-        if multipart:
-            header = "public import Sealed\n" if module == "Witnesses" else ""
-            source = f"module\n{header}@[expose] public section\n" + source.removeprefix(
-                "import Sealed\n"
-            )
-        src.write_text(source, encoding="utf-8")
+        src.write_bytes(source(module, multipart=multipart))
         out = layout / f"build-{module}"
         out.mkdir()
         result = _run(
@@ -131,21 +168,29 @@ def _build(work: Path, deadline: float, *, multipart: bool) -> None:
             imports=imports if module == "Witnesses" else None,
         )
         print(result, end="")
-        _stage(out, module, multipart=multipart)
+        _stage(out, module, traversal, multipart=multipart)
 
 
 def main() -> None:
     """Run the fixed probe as a standalone development command on a trusted checkout."""
     if len(sys.argv) != 1:
         raise SystemExit("This probe accepts no arguments or submission files.")
+    budget = Budget(Limits(seconds=60), stage="fixed module coverage")
     deadline = time.monotonic() + 60
     resource.setrlimit(resource.RLIMIT_FSIZE, (2**20, 2**20))
     with TemporaryDirectory(prefix="lean-v2-probe-") as directory:
         work = Path(directory)
-        if _run(work, deadline, "--githash").strip() != "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9":
+        if _run(work, deadline, "--githash").strip() != REVISION:
             raise RuntimeError("expected the Lean 4.36.0 release")
-        for multipart in (False, True):
-            _build(work, deadline, multipart=multipart)
+        bounds = Bounds()
+        with budget.reserve(bounds.size + 1) as lease:
+            traversal = Traversal(lease, bounds)
+            _build(work, deadline, traversal, multipart=False)
+            _build(work, deadline, traversal, multipart=True)
+            print(
+                f"Fixed reconstruction matched {traversal.size} bytes, {traversal.nodes} nodes, "
+                f"{traversal.edges} edges, depth {traversal.depth}, {budget.work_used} work."
+            )
         print(_run(work, deadline, *_FLAGS, "--run", str(_FIXTURES / "Audit.lean")), end="")
 
 

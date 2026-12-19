@@ -7,6 +7,7 @@ All notable changes to Discovery Net are documented in this file.
 ### Added
 
 - A [standalone verification prototype](docs/verification-v2.md) evaluates supplied graphs using synthetic local checks. A separate Lean experiment tests module coverage. Existing verification commands and network behavior are unchanged.
+- The prototype now binds reports to explicit policy and installation settings and shares one budget across proof alternatives. Separate experiments reconstruct the bundled Lean outputs and exercise resource limits on a delegated Linux host. Both experiments remain outside production verification.
 
 ### Changed
 

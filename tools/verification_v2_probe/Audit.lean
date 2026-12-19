@@ -1,7 +1,8 @@
 import Lean.Replay
 import Lean.Util.FoldConsts
 
-/- Native reads here assume our fixed trusted examples. Never use on submissions. -/
+/- Observations on fixed examples only. The Python coverage comparison has already finished.
+   This program has no verdict authority and must never be used on submissions. -/
 open Lean
 
 abbrev Decls := Std.HashMap Name ConstantInfo
@@ -86,21 +87,37 @@ def checkSeal (targets : Kernel.Environment) (sealedDecls : Decls) : IO Unit := 
       matchesSeal (sealedDecls.insert `succ_nonzero original) then
     throw <| IO.userError "failed seal control"
 
+-- Replay only fresh names. Targets and proofs extend the same immutable Init separately.
+def replayFresh (env : Kernel.Environment) (decls : Decls) : IO Kernel.Environment := do
+  for (key, _) in decls do
+    if (env.find? key).isSome then throw <| IO.userError s!"conflicting owner of {key}"
+  env.replay decls
+
+-- The only comparison targets in these examples are defined entirely in the common base.
+-- A target-local helper would acquire a different meaning in the proof environment.
+def commonTarget (base : Kernel.Environment) (target : Expr) : Bool :=
+  target.getUsedConstants.all fun key => (base.find? key).isSome
+
 def checkLayout (base : Kernel.Environment) (layout : String) : IO Unit := do
-  let targets ← base.replay (← inspectParts layout "Claims")
+  let targets ← replayFresh base (← inspectParts layout "Claims")
   let sealedDecls ← inspectParts layout "Sealed"
   checkSeal targets sealedDecls
-  let sealedEnv ← base.replay sealedDecls
+  let sealedEnv ← replayFresh base sealedDecls
   let witnesses ← inspectParts layout "Witnesses"
   unless witnesses.size == 6 do throw <| IO.userError "expected six witness declarations"
   checkOmission sealedEnv witnesses
-  let proofs ← sealedEnv.replay witnesses
+  let proofs ← replayFresh sealedEnv witnesses
   let answer := (← lookup targets `answer_nonzero).type
   let universal := (← lookup targets `all_ne_zero).type
+  if commonTarget base (← lookup targets `succ_nonzero).type then
+    throw <| IO.userError "failed target-local helper control"
+  IO.println "Target-local name excluded from comparison."
   unless (← isProposition targets answer) && (← isProposition targets universal) do
     throw <| IO.userError "expected independent proposition targets"
   for (name, target) in [(`via_succ, answer), (`direct, answer),
                          (`zero_refutes, mkApp (mkConst `Not) universal), (`proofDef, mkConst `True)] do
+    unless commonTarget base target && (← isProposition base target) do
+      throw <| IO.userError "target requires declarations outside the common base"
     let c ← lookup proofs name
     unless (c.isTheorem || c.isDefinition) && c.levelParams.isEmpty &&
         (← isProposition proofs c.type) && (← sameType proofs c.type target) do
@@ -117,4 +134,4 @@ def main : IO Unit := do
   initSearchPath (← findSysroot)
   let base ← importModules #[{ module := `Init }] {} (trustLevel := 0) (loadExts := false)
   for layout in ["ordinary", "multipart"] do checkLayout base.toKernelEnv layout
-  IO.println "Fixed examples complete. Native structural coverage remains unestablished."
+  IO.println "Fixed examples complete. General module coverage remains unsupported."

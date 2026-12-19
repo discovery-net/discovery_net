@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 
 from ..contracts import Kind, Ref
-from ..inference.model import Truth
+from ..inference.model import Truth, Work
 from .model import Assessment, Completeness, Fact, Sign, State, Status, Value
 
 
@@ -70,8 +70,9 @@ def _requirements(state: State) -> _Requirements:
         return _Requirements(state.usable(root.ref), opposition(state, root.ref, "positive"))
 
     requirements = _Requirements(_exact(Truth.TRUE), _exact(Truth.FALSE))
+    work = Work(snapshot.meter)
     for premise in snapshot.body(root.ref):
-        snapshot.meter.charge(1)
+        work.spend()
         requirements.require(premise, state.usable(premise), opposition(state, premise, "positive"))
     return requirements
 

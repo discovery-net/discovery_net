@@ -1,10 +1,11 @@
 """Bind observations and translate a finite assessment into a pair of programs."""
 
 from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from types import MappingProxyType
 
 from ..contracts import Artifact, Kind, Ref
-from ..inference.model import Envelope, Meter, Program, Rule, Solver, Work
+from ..inference.model import Envelope, Meter, Program, Rule, Solver, Truth, Work
 from .model import Atoms, Fact, Snapshot, State, Support
 
 _STATEMENTS = (Kind.CLAIM, Kind.AXIOM)
@@ -130,36 +131,41 @@ def _pending_heads(
         yield (ids.positive if positive else ids.negative), item
 
 
-def _potential(snapshot: Snapshot, atoms: dict[Ref, Atoms], work: Work) -> tuple[int, list[Rule]]:
-    """Give all pending candidates the same bound, regardless of planning order.
+def _new_imports(
+    snapshot: Snapshot, item: Artifact, imports: Mapping[Ref, int]
+) -> Iterator[Artifact]:
+    for ref in item.dependencies:
+        parent = snapshot.artifacts.get(ref)
+        if parent is not None and parent.kind == Kind.PROOF and ref not in imports:
+            yield parent
 
-    A discovered premise can guide search before its binding is checked. Only
-    checked bindings can narrow the possible program. Otherwise inspecting one
-    blocked candidate could strengthen an unrelated rule and later lose that
-    information when the candidate is rejected.
 
-    Factor each proof import's footprint into one positive conjunction to
-    avoid copying it for every pending consumer. These auxiliary atoms exist
-    only in the possible program and can never provide observed support.
+def _potential(
+    snapshot: Snapshot, atoms: dict[Ref, Atoms], work: Work, scratch: ExitStack
+) -> tuple[int, list[Rule], dict[Ref, tuple[int, ...]]]:
+    """Give pending candidates the same bound, regardless of planning order.
+
+    Only checked bindings can narrow the possible program. Factor each proof
+    import into one conjunction shared by its consumers. Collect the reachable
+    input edges once to reserve space before constructing the optional rules.
     """
-    rules: list[Rule] = []
     imports: dict[Ref, int] = {}
     first = 3 * len(atoms)
-
     pending = list(_pending_heads(snapshot, atoms, work))
 
-    def import_atoms(item: Artifact) -> Iterator[int]:
-        for ref in item.dependencies:
-            parent = snapshot.artifacts.get(ref)
-            if parent is None or parent.kind != Kind.PROOF:
-                continue
-            if ref not in imports:
-                imports[ref] = first + len(imports)
-                pending.append((imports[ref], parent))
-            yield imports[ref]
+    edges = 0
+    # Append newly encountered imports to this worklist exactly once.
+    for _, item in pending:
+        work.spend(1 + len(item.dependencies))
+        edges += len(item.dependencies) + len(item.assumptions)
+        for parent in _new_imports(snapshot, item, imports):
+            imports[parent.ref] = first + len(imports)
+            pending.append((imports[parent.ref], parent))
 
-    while pending:
-        head, item = pending.pop()
+    scratch.enter_context(snapshot.meter.reserve(256 * edges))
+    rules: list[Rule] = []
+    candidates: dict[Ref, tuple[int, ...]] = {}
+    for head, item in pending:
         count = len(item.assumptions) + len(item.dependencies)
         work.spend(1 + count * (3 + count.bit_length()))
         body = {
@@ -167,9 +173,12 @@ def _potential(snapshot: Snapshot, atoms: dict[Ref, Atoms], work: Work) -> tuple
             for p in item.assumptions
             if p in atoms and snapshot.fact(p).outcome == "accepted"
         }
-        body.update(import_atoms(item))
-        rules.append(Rule(head, tuple(sorted(body))))
-    return first + len(imports), rules
+        body.update(imports[p] for p in item.dependencies if p in imports)
+        rule = Rule(head, tuple(sorted(body)))
+        rules.append(rule)
+        if head < first:
+            candidates[item.ref] = rule.requires
+    return first + len(imports), rules, candidates
 
 
 def infer(snapshot: Snapshot, solve: Solver) -> tuple[State, tuple[Support, ...]]:
@@ -184,11 +193,20 @@ def infer(snapshot: Snapshot, solve: Solver) -> tuple[State, tuple[Support, ...]
         head = ids.positive if row.sign == "positive" else ids.negative
         work.spend(1 + 2 * len(row.premises))
         rules.append(Rule(head, tuple(atoms[p].usable for p in row.premises)))
-    atom_count, extra = _potential(snapshot, atoms, work)
-    # Include program validation, tuple construction and envelope membership.
-    work.spend(6 * (len(rules) + len(extra)))
-    required = Program(atom_count, tuple(rules))
-    possible = Program(required.atom_count, (*rules, *extra)) if extra else required
-    work.spend(required.premise_count + possible.premise_count)
-    analysis = solve(Envelope(required, possible), snapshot.meter)
-    return State(snapshot, MappingProxyType(atoms), analysis), supports
+    with ExitStack() as scratch:
+        atom_count, extra, pending = _potential(snapshot, atoms, work, scratch)
+        # Include program validation, tuple construction and envelope membership.
+        work.spend(6 * (len(rules) + len(extra)))
+        required = Program(atom_count, tuple(rules))
+        possible = Program(required.atom_count, (*rules, *extra)) if extra else required
+        work.spend(required.premise_count + possible.premise_count)
+        analysis = solve(Envelope(required, possible), snapshot.meter)
+        # A false upper bound rules out this conjunction, including any shared
+        # import. Undefined can still affect an endpoint and must stay live.
+        work.spend(len(pending) + possible.premise_count)
+        viable = frozenset(
+            ref
+            for ref, body in pending.items()
+            if all(analysis.upper[p] is not Truth.FALSE for p in body)
+        )
+    return State(snapshot, MappingProxyType(atoms), analysis, viable), supports

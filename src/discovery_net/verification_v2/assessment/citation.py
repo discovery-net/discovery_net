@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 
 from ..contracts import Artifact, Kind, Ref, Route
-from ..inference.model import Meter, Truth
+from ..inference.model import Truth, Work
 from .model import (
     BlockerKind,
     Completeness,
@@ -20,12 +20,12 @@ from .verdict import opposition
 type _Edges = Mapping[Ref, Mapping[Ref, Ref]]
 
 
-def _postorder(root: Ref, edges: _Edges, meter: Meter) -> Iterator[Ref]:
+def _postorder(root: Ref, edges: _Edges, work: Work) -> Iterator[Ref]:
     """Visit shared witnesses once. Admission has ruled out witness cycles."""
     seen: set[Ref] = set()
     stack = [(root, False)]
     while stack:
-        meter.charge(1)
+        work.spend(1)
         ref, ready = stack.pop()
         if ready:
             yield ref
@@ -33,7 +33,7 @@ def _postorder(root: Ref, edges: _Edges, meter: Meter) -> Iterator[Ref]:
             seen.add(ref)
             stack.append((ref, True))
             children = edges.get(ref, {})
-            meter.charge(len(children))
+            work.spend(len(children))
             stack.extend((child, False) for child in children.values())
 
 
@@ -58,9 +58,20 @@ def _both(left: bool | None, right: bool | None) -> bool | None:
     return None if left is None or right is None else True
 
 
+@dataclass(frozen=True, slots=True)
+class Citation:
+    """Keep acquisition needs distinct from the public pending-check diagnostic."""
+
+    assessment: RouteAssessment
+    ready: frozenset[Ref]
+    opponents: frozenset[tuple[Ref, Kind]]
+
+
 @dataclass(slots=True)
 class _Review:
     state: State
+    work: Work
+    pending: set[tuple[Ref, Ref, Kind]] = field(default_factory=set)
     raw: dict[Ref, bool | None] = field(default_factory=dict)
     leaves: set[Ref] = field(default_factory=set)
     defeated: set[Ref] = field(default_factory=set)
@@ -121,6 +132,16 @@ class _Review:
             kind = "pending_check"
         else:
             return True
+        # A selected child can face an opponent only after its slot has
+        # been bound to the consumer. The root and observed open leaves
+        # have independent endpoints even when a local check is incomplete.
+        if kind == "pending_check" and (
+            not premise
+            or witness is None
+            or self.state.snapshot.fact(consumer).outcome == "accepted"
+        ):
+            role = Kind.REFUTATION if sign == "positive" else Kind.PROOF
+            self.pending.add((consumer, statement, role))
         self.blockers.add(RouteBlocker(kind, consumer, statement, witness))
         return against.observed is Truth.FALSE
 
@@ -148,11 +169,11 @@ class _Review:
         """Compute the exact body once, including omitted and inherited slots."""
         snapshot = self.state.snapshot
         body = snapshot.body(ref)
-        snapshot.meter.charge(len(selected))
+        self.work.spend(len(selected))
         unmatched = set(selected)
         grounded: bool | None = True
         for premise in body:
-            snapshot.meter.charge(1)
+            self.work.spend(1)
             if premise in selected:
                 unmatched.discard(premise)
                 continue
@@ -164,7 +185,7 @@ class _Review:
             grounded = False
 
         for premise, child in selected.items():
-            snapshot.meter.charge(1)
+            self.work.spend(1)
             use = self.discharge(ref, premise, child)
             if premise in unmatched and snapshot.fact(ref).outcome == "accepted":
                 self.reject(ref, premise, child)
@@ -192,6 +213,32 @@ class _Review:
             self.endpoint(ref, target, ref, sign, premise=False)
         return _both(checked, self.raw[ref])
 
+    def frontier(self, report: RouteAssessment, edges: _Edges) -> Citation:
+        """Only a checked parent can authorize its selected discharges.
+
+        An unchecked witness can still face independent opposition at its
+        own endpoint. The public pending marker alone cannot distinguish
+        this from the need to check the witness itself.
+        """
+        stack = [report.selection.root_witness]
+        seen: set[Ref] = set()
+        ready: set[Ref] = set()
+        while stack:
+            self.work.spend()
+            ref = stack.pop()
+            if ref in seen:
+                continue
+            seen.add(ref)
+            if self.state.snapshot.fact(ref).outcome != "accepted":
+                ready.add(ref)
+                continue
+            children = edges.get(ref, {})
+            self.work.spend(len(children))
+            stack.extend(children.values())
+        self.work.spend(len(ready) + len(self.pending))
+        opponents = frozenset((p, role) for ref, p, role in self.pending if ref in seen)
+        return Citation(report, frozenset(ready), opponents)
+
     def report(
         self, route: Route, digest: bytes, sign: Sign | None, grounded: bool | None
     ) -> RouteAssessment:
@@ -202,7 +249,7 @@ class _Review:
             + len(self.instances)
             + len(self.blockers)
         )
-        self.state.snapshot.meter.charge(rows * rows.bit_length() + len(self.blockers))
+        self.work.spend(rows * rows.bit_length() + len(self.blockers))
         outcome = self.outcome()
         settled = outcome != "incomplete"
         # A decisive failure or an independent open leaf can fix the outcome
@@ -227,7 +274,7 @@ def _blocker_key(row: RouteBlocker) -> tuple[str, str, str, str]:
     return row.consumer, row.statement or "", row.witness or "", row.kind
 
 
-def assess(state: State) -> RouteAssessment | None:
+def assess(state: State) -> Citation | None:
     """Evaluate the required uses without substituting support from other proofs."""
     snapshot = state.snapshot
     route = snapshot.route
@@ -236,21 +283,23 @@ def assess(state: State) -> RouteAssessment | None:
     if snapshot.route_digest is None:
         raise ValueError("missing digest for admitted route")
 
+    work = Work(snapshot.meter)
     edges: dict[Ref, dict[Ref, Ref]] = defaultdict(dict)
     for edge in route.discharges:
-        snapshot.meter.charge(1)
+        work.spend(1)
         edges[edge.consumer][edge.premise] = edge.witness
 
-    review = _Review(state)
-    for ref in _postorder(route.root_witness, edges, snapshot.meter):
+    review = _Review(state, work)
+    for ref in _postorder(route.root_witness, edges, work):
         review.step(ref, edges.get(ref, {}))
 
     sign = _sign(snapshot.artifacts[route.root_witness])
     grounded = review.root(route.root_witness, sign)
     for edge in route.discharges:
-        snapshot.meter.charge(1)
+        work.spend(1)
         if edge.consumer not in review.raw:
             review.reject(edge.consumer, edge.premise, edge.witness)
             review.check(edge.consumer, edge.premise, edge.witness)
             grounded = False
-    return review.report(route, snapshot.route_digest, sign, grounded)
+    report = review.report(route, snapshot.route_digest, sign, grounded)
+    return review.frontier(report, edges)

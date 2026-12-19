@@ -105,6 +105,11 @@ class Budget:
             return self._available_work()
 
     @property
+    def seconds_remaining(self) -> float:
+        """Return the time left on the earliest enclosing deadline."""
+        return max(0.0, self._deadline - monotonic())
+
+    @property
     def transient_bytes(self) -> int:
         """Return all currently reserved transient bytes in the operation."""
         with self._lock:
@@ -223,6 +228,10 @@ class Budget:
 
 class AdmissionBusy(RuntimeError):
     """Another operation already owns the configured admission domain."""
+
+
+class AdmissionUnavailable(RuntimeError):
+    """The configured domain could not establish safe, exclusive capacity."""
 
 
 class AdmissionDomain:

@@ -543,3 +543,20 @@ def test_checked_witness_cannot_drop_assumptions_inherited_from_imports() -> Non
     row = next(rule for rule in result.supports if rule.witness == Q)
     assert row.direct_premises == (B,) and row.premises == (A, B)
     assert row.grounding_round is None
+
+
+def test_256_alternating_refutations_settle_with_the_complete_conflict_set() -> None:
+    # Xi has a direct proof. For i > 0 its only refutation requires usable X(i-1).
+    graph: dict[Ref, Artifact] = {}
+    for i in range(256):
+        claim = Ref(f"X{i}")
+        proof = Ref(f"P{i}")
+        graph[claim] = _statement(claim)
+        graph[proof] = _rule(proof, claim)
+        if i:
+            denial = Ref(f"N{i}")
+            graph[denial] = _rule(denial, claim, Ref(f"X{i - 1}"), negative=True)
+    result = evaluate(Ref("X255"), graph, _accepted(graph))
+    assert result.within_context_complete and result.conclusion_settled
+    assert result.assessment.status == "failed"
+    assert {c.target for c in result.conflicts} == {Ref(f"X{i}") for i in range(1, 256, 2)}

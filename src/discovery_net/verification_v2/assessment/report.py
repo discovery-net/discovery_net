@@ -114,7 +114,7 @@ def assess(snapshot: Snapshot, *, solve: Solver) -> Evaluation:
         supports=supports,
         obligations=scope.obligations,
         conflicts=_conflicts(state, supports),
-        route=selected,
+        route=selected.assessment if selected else None,
         outstanding=scope.questions,
         rejected_inputs=_rejected_inputs(snapshot),
     )

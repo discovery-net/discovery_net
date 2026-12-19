@@ -14,22 +14,30 @@ from typing import Literal
 
 from .context import ContextIndex, build_index, validate_ref
 from .contracts import InvalidRequest, LimitExceeded, Ref, Route, VerificationRequest
-from .coordinator import Coordinator, Decision, Mode, Purpose, Query
+from .coordinator import Coordinator, Decision, Purpose, Query
 from .evaluation import Assessment, Conflict, Obligation, RouteAssessment, Support
-from .evidence import EvidenceResolver, Execution, LocalObservation
-from .identity import _context_digest, digest_record
+from .evidence import (
+    Accepted,
+    EvidenceResolver,
+    EvidenceStore,
+    Execution,
+    LocalObservation,
+    Mode,
+    Rejected,
+)
+from .identity import _context_digest
+from .policy import MAX_CANDIDATES, Policy
 from .resources import (
     AdmissionBusy,
     AdmissionDomain,
+    AdmissionUnavailable,
     Budget,
     BudgetCause,
     BudgetExceeded,
     Limits,
 )
 from .selection import validate_route
-
-_MAX_CANDIDATES = 256
-_POLICY = digest_record("policy", {"inference": "wfs-citation-v3", "assurance": "experimental"})
+from .storage import MemoryStore
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -39,16 +47,26 @@ class RunOptions:
     limits: Limits | None = None
     cancelled: Callable[[], bool] | None = None
     mode: Mode = "reuse"
-    max_candidates: int = _MAX_CANDIDATES
+    max_candidates: int = MAX_CANDIDATES
     hints: tuple[Ref, ...] = ()
 
     def __post_init__(self) -> None:
         if self.mode not in ("reuse", "rebuild", "rebuild_closure", "replay"):
             raise ValueError("unknown verification mode")
-        if type(self.max_candidates) is not int or not 0 <= self.max_candidates <= _MAX_CANDIDATES:
+        if type(self.max_candidates) is not int or not 0 <= self.max_candidates <= MAX_CANDIDATES:
             raise ValueError("candidate limit must be an integer between 0 and 256")
-        if type(self.hints) is not tuple or len(self.hints) > _MAX_CANDIDATES:
+        if type(self.hints) is not tuple or len(self.hints) > MAX_CANDIDATES:
             raise ValueError("hints must be a bounded tuple")
+
+
+@dataclass(frozen=True, slots=True)
+class Diagnostics:
+    """Configured call ceilings and charged work, excluding prior scope activity."""
+
+    effective_limits: Limits
+    max_candidates: int
+    work_used: int
+    limited_probes: tuple[Ref, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +85,8 @@ class VerificationReport:
     local: LocalObservation
     observations: tuple[tuple[Ref, LocalObservation], ...]
     stop_reason: str
-    policy_digest: bytes = field(default=_POLICY, init=False)
+    policy_digest: bytes
+    diagnostics: Diagnostics
     assurance: Literal["experimental"] = field(default="experimental", init=False)
 
     @property
@@ -82,7 +101,9 @@ class VerificationReport:
 type Outcome = VerificationReport | InvalidRequest | LimitExceeded
 
 
-def _report(query: Query, digest: bytes, decision: Decision) -> VerificationReport:
+def _report(
+    query: Query, digest: bytes, decision: Decision, policy: Policy, work_used: int
+) -> VerificationReport:
     result = decision.evaluation
     return VerificationReport(
         root=query.root,
@@ -97,6 +118,10 @@ def _report(query: Query, digest: bytes, decision: Decision) -> VerificationRepo
         local=decision.local,
         observations=decision.observations,
         stop_reason=decision.stop_reason,
+        policy_digest=policy.digest,
+        diagnostics=Diagnostics(
+            policy.limits, policy.max_candidates, work_used, decision.limited_probes
+        ),
     )
 
 
@@ -137,10 +162,17 @@ class Engine(_Requests):
         capacity: int = 256,
         limits: Limits | None = None,
         domain: AdmissionDomain | None = None,
+        policy: Policy | None = None,
+        _store: EvidenceStore | None = None,
     ) -> None:
         self._domain = domain or AdmissionDomain()
-        self._resolver = EvidenceResolver(execution, capacity=capacity)
-        self._limits = limits or Limits()
+        self._policy = (
+            Policy(limits=limits or Limits())
+            if policy is None
+            else policy.restrict(limits, policy.max_candidates)
+        )
+        store = MemoryStore[Accepted | Rejected](capacity) if _store is None else _store
+        self._resolver = EvidenceResolver(execution, store, installation=self._policy.installation)
         self._closed = False
 
     @contextmanager
@@ -150,11 +182,12 @@ class Engine(_Requests):
             if self._closed:
                 raise RuntimeError("verifier has been closed")
             settings = run or RunOptions()
-            owner = Budget(self._limits, stage="operation", cancelled=settings.cancelled)
+            owner = Budget(self._policy.limits, stage="operation", cancelled=settings.cancelled)
             if settings.limits is not None:
                 owner = owner.tighten(settings.limits)
+            policy = self._policy.restrict(settings.limits, settings.max_candidates)
             with owner.reserve() as child:
-                yield OperationScope(self._resolver, child, settings)
+                yield OperationScope(self._resolver, child, settings, policy)
 
     def _call(
         self, request: VerificationRequest, purpose: Purpose, route: Route | None, run: RunOptions
@@ -164,6 +197,8 @@ class Engine(_Requests):
                 return scope._call(request, purpose, route, run)
         except AdmissionBusy:
             return LimitExceeded("admission_busy", "work")
+        except AdmissionUnavailable:
+            return LimitExceeded("admission", "sandbox_unavailable")
         except BudgetExceeded as exc:
             return _admission_limit(exc)
 
@@ -177,10 +212,13 @@ class Engine(_Requests):
 class OperationScope(_Requests):
     """Share one finite allowance across calls on the thread that entered the scope."""
 
-    def __init__(self, resolver: EvidenceResolver, budget: Budget, defaults: RunOptions) -> None:
+    def __init__(
+        self, resolver: EvidenceResolver, budget: Budget, defaults: RunOptions, policy: Policy
+    ) -> None:
         self._defaults = defaults
         self._resolver = resolver
         self._budget = budget
+        self._policy = policy
         self._calls = AdmissionDomain()
         self._owner = current_thread()
 
@@ -204,16 +242,18 @@ class OperationScope(_Requests):
         self, request: VerificationRequest, purpose: Purpose, route: Route | None, run: RunOptions
     ) -> Outcome:
         self._require_owner()
-        budget = self._budget
-        if run is not self._defaults and (run.limits is not None or run.cancelled is not None):
-            budget = budget.tighten(run.limits, cancelled=run.cancelled)
         try:
             with self._calls.admit():
-                return self._process(request, purpose, route, run, budget)
+                return self._process(request, purpose, route, run, self._call_budget(run))
         except AdmissionBusy:
             return LimitExceeded("admission_busy", "work")
         except BudgetExceeded as exc:
             return _admission_limit(exc)
+
+    def _call_budget(self, run: RunOptions) -> Budget:
+        if run is self._defaults or (run.limits is None and run.cancelled is None):
+            return self._budget
+        return self._budget.tighten(run.limits, cancelled=run.cancelled)
 
     def _process(
         self,
@@ -223,6 +263,8 @@ class OperationScope(_Requests):
         run: RunOptions,
         budget: Budget,
     ) -> Outcome:
+        work_start = budget.work_used
+        policy = self._policy.restrict(run.limits, run.max_candidates)
         index = build_index(request, budget=budget)
         if not isinstance(index, ContextIndex):
             return index
@@ -231,11 +273,13 @@ class OperationScope(_Requests):
                 return error
             digest = _context_digest(request.context, budget=child)
             hints = tuple(hint for hint in run.hints if validate_ref(hint) is None)
-            limit = min(run.max_candidates, self._defaults.max_candidates)
             mode = _restrict_mode(self._defaults.mode, run.mode)
-            query = Query(request.root, purpose, route, mode, limit, hints)
-            with Coordinator(index, query, self._resolver, child).run() as decision:
-                return _report(query, digest, decision)
+            query = Query(request.root, purpose, route, mode, policy.max_candidates, hints)
+            with (
+                self._resolver.pin_baseline(mode, budget=child),
+                Coordinator(index, query, self._resolver, child).run() as decision,
+            ):
+                return _report(query, digest, decision, policy, child.work_used - work_start)
 
 
 def _restrict_mode(outer: Mode, inner: Mode) -> Mode:
@@ -259,4 +303,6 @@ def _admission_limit(exc: BudgetExceeded) -> LimitExceeded:
         return LimitExceeded(exc.stage, "memory")
     if exc.cause == BudgetCause.DEADLINE:
         return LimitExceeded(exc.stage, "deadline")
+    if exc.cause == BudgetCause.CANCELLED:
+        return LimitExceeded(exc.stage, "cancelled")
     return LimitExceeded(exc.stage, "work")
