@@ -13,15 +13,16 @@ Only the Python standard library and this package belong in the verifier's impor
 Callers use [`Verifier`](engine/__init__.pyi). The engine uses the internal
 [`Evaluator`](evaluation/__init__.pyi) to reason over a fixed snapshot of observations.
 
-- `verify(request)` uses `assess(request, meter=...)` to obtain an `AssessmentResult`.
+- `verify(request)` uses `assess(request)` to obtain an `AssessmentResult`.
 - `verify_derivation(request, derivation)` also calls
-  `check_derivation(request, derivation, meter=...)` on the same snapshot. The engine
+  `check_derivation(request, derivation)` on the same snapshot. The engine
   adds this separate `DerivationResult` to the verification report.
 - `verify_local(request)` restricts work to mandatory prerequisites and the root.
 
-Both results expose a `status` and the relevant mathematical premises. Evaluation
-uses only the `WorkMeter` operations of the shared budget to check for interruption,
-charge work and reserve temporary memory.
+Both results expose a `status` and the relevant mathematical premises. The future
+implementation must bound evaluation work and memory within the operation budget
+and support cancellation. An interrupted evaluation must never strengthen a
+conclusion. The accounting mechanism remains open.
 
 `identify_candidates()` returns a separate [investigation](evaluation/investigation.pyi)
 for the same snapshot. Only the engine chooses which checks to run. It copies
@@ -44,9 +45,9 @@ even though the outcome is unsettled.
 
 ## Handing work between modules
 
-1. The engine admits an operation before expensive preparation. It gives planning,
-   evaluation and evidence scoped views of the same budget. A probe includes its
-   prerequisites. Exhaustion of the enclosing operation stops further dispatch.
+1. The engine admits an operation before expensive preparation. One budget covers
+   planning, evaluation and evidence acquisition. A probe includes its prerequisites.
+   Exhaustion of the enclosing operation stops further dispatch.
 2. The evaluator identifies candidate checks. The engine selects one. Planning
    supplies the mandatory jobs in order. Metadata inspection costs work even if
    the candidate cannot run.
