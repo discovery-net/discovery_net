@@ -4,7 +4,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from ..contracts import Derivation, Mode, Observation, Ref, VerificationRequest
+from ..contracts import Derivation, Mode, VerificationRequest
 from ..evaluation import AssessmentResult, DerivationResult
 from ..resources import Limits
 
@@ -17,18 +17,6 @@ class RunOptions:
     max_candidates: int | None = ...
 
 @dataclass(frozen=True, slots=True)
-class VerificationReport:
-    root: Ref
-    context_digest: bytes
-    policy_digest: bytes
-    purpose: Literal["assessment", "derivation"]
-    local: Observation | None
-    assessment: AssessmentResult
-    derivation_result: DerivationResult | None
-    stop_reason: str
-    assurance: Literal["experimental"]
-
-@dataclass(frozen=True, slots=True)
 class InvalidRequest:
     cause: Literal["malformed_envelope", "unknown_root", "duplicate_ref"]
 
@@ -37,18 +25,21 @@ class LimitExceeded:
     stage: str
     cause: Literal["size", "memory", "deadline", "work", "cancelled", "sandbox_unavailable"]
 
-type Outcome = VerificationReport | InvalidRequest | LimitExceeded
+type VerificationOutcome = AssessmentResult | InvalidRequest | LimitExceeded
+type DerivationOutcome = DerivationResult | InvalidRequest | LimitExceeded
 
 class Verifier(Protocol):
     """The caller supplies all graph data. Only the engine schedules investigation."""
 
-    def verify(self, request: VerificationRequest, *, run: RunOptions | None = ...) -> Outcome:
+    def verify(
+        self, request: VerificationRequest, *, run: RunOptions | None = ...
+    ) -> VerificationOutcome:
         """Assess the root using relevant alternatives and challenges in this context."""
         ...
     def verify_derivation(
         self, request: VerificationRequest, derivation: Derivation, *, run: RunOptions | None = ...
-    ) -> Outcome:
-        """Report the selected derivation separately from ordinary support."""
+    ) -> DerivationOutcome:
+        """Check the selected derivation independently of ordinary support."""
         ...
 
 class Engine(Verifier, Protocol):
