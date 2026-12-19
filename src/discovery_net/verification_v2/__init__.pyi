@@ -16,7 +16,6 @@ from .engine import DerivationOutcome as DerivationOutcome
 from .engine import Engine as Engine
 from .engine import InvalidRequest as InvalidRequest
 from .engine import LimitExceeded as LimitExceeded
-from .engine import RunOptions as RunOptions
 from .engine import VerificationOutcome as VerificationOutcome
 from .engine import Verifier as Verifier
 from .evaluation import AssessmentResult as AssessmentResult

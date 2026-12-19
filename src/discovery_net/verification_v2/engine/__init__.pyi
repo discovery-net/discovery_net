@@ -1,4 +1,4 @@
-"""Public verification interfaces, call options, and operation lifecycle types."""
+"""Public verification interfaces, outcomes, and operation lifecycle types."""
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -7,20 +7,6 @@ from typing import Literal, Protocol
 from ..contracts import Derivation, Mode, VerificationRequest
 from ..evaluation import AssessmentResult, DerivationResult
 from ..resources import Limits
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RunOptions:
-    """Optional per-call execution settings that can only narrow operation limits.
-
-    Attributes:
-        mode: Cache and reproduction policy (reuse, replay, rebuild, or rebuild_closure).
-        limits: Tighter resource ceilings for this call, or ``None`` to inherit.
-        max_candidates: Cap on optional witness attempts, or ``None`` for the default.
-    """
-
-    mode: Mode = ...
-    limits: Limits | None = ...
-    max_candidates: int | None = ...
 
 @dataclass(frozen=True, slots=True)
 class InvalidRequest:
@@ -55,14 +41,36 @@ class Verifier(Protocol):
     """
 
     def verify(
-        self, request: VerificationRequest, *, run: RunOptions | None = ...
+        self,
+        request: VerificationRequest,
+        *,
+        mode: Mode = ...,
+        limits: Limits | None = ...,
     ) -> VerificationOutcome:
-        """Assesses the root artifact using relevant proofs and refutations in context."""
+        """Assesses the root artifact using relevant proofs and refutations in context.
+
+        Args:
+            request: Pointed verification graph naming the root artifact.
+            mode: Cache and reproduction policy for this call.
+            limits: Optional tighter ceilings than the enclosing operation.
+        """
         ...
     def verify_derivation(
-        self, request: VerificationRequest, derivation: Derivation, *, run: RunOptions | None = ...
+        self,
+        request: VerificationRequest,
+        derivation: Derivation,
+        *,
+        mode: Mode = ...,
+        limits: Limits | None = ...,
     ) -> DerivationOutcome:
-        """Checks whether a specific named derivation holds without substituting other proofs."""
+        """Checks whether a specific named derivation holds without substituting other proofs.
+
+        Args:
+            request: Pointed verification graph containing the derivation's artifacts.
+            derivation: Root witness and premise discharges to check.
+            mode: Cache and reproduction policy for this call.
+            limits: Optional tighter ceilings than the enclosing operation.
+        """
         ...
 
 class Engine(Verifier, Protocol):
@@ -74,8 +82,12 @@ class Engine(Verifier, Protocol):
     Call ``close()`` when finished to release held resources.
     """
 
-    def operation(self, *, run: RunOptions | None = ...) -> AbstractContextManager[OperationScope]:
-        """Opens an exclusive verification workflow with a shared resource budget."""
+    def operation(self, *, limits: Limits | None = ...) -> AbstractContextManager[OperationScope]:
+        """Opens an exclusive verification workflow with a shared resource budget.
+
+        Args:
+            limits: Optional tighter ceilings than the engine's defaults.
+        """
         ...
     def close(self) -> None:
         """Releases resources held by the engine and rejects subsequent calls."""

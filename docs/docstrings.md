@@ -52,7 +52,7 @@ class Engine(Verifier, Protocol):
     """Own admission once across calls, including caller preparation and cleanup."""
 
     def operation(
-        self, *, run: RunOptions | None = ...
+        self, *, limits: Limits | None = ...
     ) -> AbstractContextManager[OperationScope]: ...
     def close(self) -> None: ...
 ```
@@ -68,9 +68,7 @@ class Engine(Verifier, Protocol):
     Call ``close()`` when finished to release held resources.
     """
 
-    def operation(
-        self, *, run: RunOptions | None = ...
-    ) -> AbstractContextManager[OperationScope]:
+    def operation(self, *, limits: Limits | None = ...) -> AbstractContextManager[OperationScope]:
         """Opens an exclusive verification workflow with a shared resource budget."""
         ...
 
