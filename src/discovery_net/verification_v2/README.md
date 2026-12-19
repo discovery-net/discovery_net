@@ -17,7 +17,6 @@ Callers use [`Verifier`](engine/__init__.pyi). The engine uses the internal
 - `verify_derivation(request, derivation)` also calls
   `check_derivation(request, derivation)` on the same snapshot. The engine
   adds this separate `DerivationResult` to the verification report.
-- `verify_local(request)` restricts work to mandatory prerequisites and the root.
 
 Both results expose a `status` and the relevant mathematical premises. The future
 implementation must bound evaluation work and memory within the operation budget

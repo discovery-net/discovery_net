@@ -21,7 +21,7 @@ class VerificationReport:
     root: Ref
     context_digest: bytes
     policy_digest: bytes
-    purpose: Literal["assessment", "local", "derivation"]
+    purpose: Literal["assessment", "derivation"]
     local: Observation | None
     assessment: AssessmentResult
     derivation_result: DerivationResult | None
@@ -44,11 +44,6 @@ class Verifier(Protocol):
 
     def verify(self, request: VerificationRequest, *, run: RunOptions | None = ...) -> Outcome:
         """Assess the root using relevant alternatives and challenges in this context."""
-        ...
-    def verify_local(
-        self, request: VerificationRequest, *, run: RunOptions | None = ...
-    ) -> Outcome:
-        """Check only the mandatory closure."""
         ...
     def verify_derivation(
         self, request: VerificationRequest, derivation: Derivation, *, run: RunOptions | None = ...
