@@ -24,12 +24,11 @@ implementation must bound evaluation work and memory within the operation budget
 and support cancellation. An interrupted evaluation must never strengthen a
 conclusion. The accounting mechanism remains open.
 
-`identify_candidates()` returns a separate [investigation](evaluation/investigation.pyi)
-for the same snapshot. Only the engine chooses which checks to run. It copies
-`completeness` into the report for the requested scope, including the selected
-derivation when supplied. One defeated premise can settle a failure while another
-premise remains unchecked. Missing evidence can leave no runnable candidates
-even though the outcome is unsettled.
+Candidate discovery and completeness reporting are deferred until search and
+scheduling are implemented. The engine will need to know which checks could change
+a conclusion and which could add to its explanation. A defeated premise can settle
+a failure while another premise remains unchecked. Conversely, missing evidence
+can leave the outcome unsettled even when no further checks can run.
 
 ## Where to implement and test a change
 
@@ -48,9 +47,9 @@ even though the outcome is unsettled.
 1. The engine admits an operation before expensive preparation. One budget covers
    planning, evaluation and evidence acquisition. A probe includes its prerequisites.
    Exhaustion of the enclosing operation stops further dispatch.
-2. The evaluator identifies candidate checks. The engine selects one. Planning
-   supplies the mandatory jobs in order. Metadata inspection costs work even if
-   the candidate cannot run.
+2. The engine selects work within the supplied context. Planning supplies the
+   mandatory jobs in order. Metadata inspection costs work even if a candidate
+   cannot run.
 3. Evidence prepares each job. A hit, missing binding or dispute can return an
    observation immediately. Only a pending check needs dispatch. The engine
    counts an optional attempt on its first actual dispatch. A busy response is

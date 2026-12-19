@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from ..contracts import Derivation, Observation, Ref, VerificationRequest
-from .investigation import Investigation
 
 class Evaluator:
     """Reason over one fixed snapshot without acquiring evidence or scheduling work."""
@@ -18,11 +17,6 @@ class Evaluator:
         self, request: VerificationRequest, derivation: Derivation
     ) -> DerivationResult:
         """Check the selected steps without substituting alternative proofs."""
-        ...
-    def identify_candidates(
-        self, request: VerificationRequest, *, derivation: Derivation | None = ...
-    ) -> Investigation:
-        """Identify relevant checks and determine coverage for the requested scope."""
         ...
 
 class AssessmentStatus(StrEnum):
