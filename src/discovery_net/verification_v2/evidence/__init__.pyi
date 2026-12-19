@@ -2,47 +2,39 @@
 
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
-from typing import Literal
 
-from ..contracts import Mode, Observation, Ref
-from ..planning import Plan, PlannedJob
+from ..contracts import Artifact, LocalOutcome, Mode, Observation, Ref, Source
 from ..resources import Budget
-from .ports import Busy as Busy
 from .ports import EvidenceStore, Execution
-
-@dataclass(frozen=True, slots=True)
-class PendingCheck:
-    """Authorized local check waiting to be dispatched to an execution backend.
-
-    Attributes:
-        ref: Artifact identifier to check.
-        action: Whether to compile from source or replay an existing bundle.
-    """
-
-    ref: Ref
-    action: Literal["compile", "replay"]
 
 class EvidenceSession:
     """Per-call coordinator for cache lookups, pinned baselines, and local checks.
 
-    Resolves cache hits, recorded disputes, and missing bindings during
-    ``prepare()`` without starting subprocesses, and executes authorized work via
-    ``dispatch()``.
+    Resolves cache hits, recorded disputes, and missing bindings before running
+    the execution backend, and preserves any confirmed contradiction against a
+    pinned baseline.
     """
 
-    def prepare(
-        self, job: PlannedJob, observed: Mapping[Ref, Observation], *, budget: Budget
-    ) -> Observation | PendingCheck:
-        """Resolves cached evidence or returns a pending check if execution is required."""
-        ...
-    def dispatch(self, pending: PendingCheck, *, budget: Budget) -> Observation | Busy:
-        """Runs an authorized check and records any conflict with a pinned baseline."""
+    def resolve(
+        self,
+        artifact: Artifact,
+        sources: tuple[Source, ...],
+        observed: Mapping[Ref, Observation],
+        *,
+        budget: Budget,
+    ) -> LocalOutcome:
+        """Resolves a single artifact using cached evidence or the execution backend.
+
+        Args:
+            artifact: Structurally validated artifact to check.
+            sources: Artifact source files ordered by intra-artifact imports.
+            observed: Local observations already recorded for prerequisites in this call.
+            budget: Active resource budget for lookup, compilation, or replay.
+        """
         ...
 
 def open_session(
-    plan: Plan,
-    selected: frozenset[Ref],
+    forced: frozenset[Ref],
     *,
     mode: Mode,
     execution: Execution,
@@ -51,7 +43,11 @@ def open_session(
 ) -> AbstractContextManager[EvidenceSession]:
     """Opens a call-scoped evidence session and releases all store pins on exit.
 
-    Determines which artifacts in ``selected`` must be rebuilt or replayed before
-    any lookup runs.
+    Args:
+        forced: Artifacts that must bypass cached verdicts according to ``mode``.
+        mode: Reuse, replay, or rebuild policy for this call.
+        execution: Backend used when a fresh check or replay is required.
+        store: Storage backend queried for retained records and disputes.
+        budget: Active resource budget for session setup and pin management.
     """
     ...

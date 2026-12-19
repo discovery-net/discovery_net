@@ -4,15 +4,14 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, NewType, Protocol
 
-from ..contracts import Checked, LocalOutcome, Ref, Rejected
-from ..planning import PlannedJob
+from ..contracts import Artifact, Checked, LocalOutcome, Ref, Rejected, Source
 from ..resources import Budget
 
 EvidenceKey = NewType("EvidenceKey", bytes)
-"""Canonical digest of a planned job, its exact input bindings, and policy."""
+"""Canonical digest of an artifact, its exact input bindings, and policy."""
 
-class Bundle:
-    """Opaque handle to immutable compiled artifacts for independent replay."""
+Bundle = NewType("Bundle", bytes)
+"""Serialized immutable artifact payload retained for independent replay."""
 
 @dataclass(frozen=True, slots=True)
 class Binding:
@@ -22,7 +21,7 @@ class Binding:
         ref: Prerequisite artifact identifier.
         role: Relationship to the downstream artifact (dependency, assumption, or target).
         checked: Verified local binding for the prerequisite.
-        bundle: Optional compiled artifact handle needed for compilation or replay.
+        bundle: Optional serialized artifact payload needed for compilation or replay.
     """
 
     ref: Ref
@@ -35,13 +34,13 @@ class CheckRequest:
     """Self-contained local check request passed to an execution backend.
 
     Attributes:
-        key: Canonical evidence key for this check.
-        job: Structurally validated artifact and source compilation order.
-        inputs: Verified bindings for all direct prerequisites of ``job``.
+        artifact: Immutable artifact record to compile or replay.
+        sources: Artifact source files ordered by intra-artifact imports.
+        inputs: Verified bindings for all direct prerequisites of ``artifact``.
     """
 
-    key: EvidenceKey
-    job: PlannedJob
+    artifact: Artifact
+    sources: tuple[Source, ...]
     inputs: tuple[Binding, ...]
 
 @dataclass(frozen=True, slots=True)
@@ -50,27 +49,19 @@ class CheckResult:
 
     Attributes:
         outcome: Local check outcome (checked, rejected, or incomplete).
-        bundle: Optional compiled artifact handle produced for future replay.
+        bundle: Optional serialized artifact payload produced for future replay.
     """
 
     outcome: LocalOutcome
     bundle: Bundle | None
 
-class Busy:
-    """Sentinel indicating the execution backend could not accept a check right now.
-
-    Returning ``Busy`` records no observation and does not consume a candidate slot.
-    """
-
 class Execution(Protocol):
     """Backend interface for compiling and kernel-checking a single bound job."""
 
-    def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult | Busy:
+    def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult:
         """Compiles sources from scratch and verifies the resulting declarations."""
         ...
-    def replay(
-        self, request: CheckRequest, bundle: Bundle, *, budget: Budget
-    ) -> CheckResult | Busy:
+    def replay(self, request: CheckRequest, bundle: Bundle, *, budget: Budget) -> CheckResult:
         """Independently re-verifies ``bundle`` against ``request`` without compiling."""
         ...
 
@@ -80,7 +71,7 @@ class Record:
 
     Attributes:
         outcome: Conclusive verified or rejected check result.
-        bundle: Optional compiled artifact handle retained for replay.
+        bundle: Optional serialized artifact payload retained for replay.
     """
 
     outcome: Checked | Rejected

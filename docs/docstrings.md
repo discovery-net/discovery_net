@@ -136,10 +136,8 @@ class BudgetExceeded(Exception):
 class Execution(Protocol):
     """Check one bound job. Search and persistence are outside this capability."""
 
-    def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult | Busy: ...
-    def replay(
-        self, request: CheckRequest, bundle: Bundle, *, budget: Budget
-    ) -> CheckResult | Busy:
+    def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult: ...
+    def replay(self, request: CheckRequest, bundle: Bundle, *, budget: Budget) -> CheckResult:
         """Independently check the supplied instance with compilation disabled."""
         ...
 ```
@@ -149,13 +147,11 @@ class Execution(Protocol):
 class Execution(Protocol):
     """Backend interface for compiling and kernel-checking a single bound job."""
 
-    def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult | Busy:
+    def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult:
         """Compiles sources from scratch and verifies the resulting declarations."""
         ...
 
-    def replay(
-        self, request: CheckRequest, bundle: Bundle, *, budget: Budget
-    ) -> CheckResult | Busy:
+    def replay(self, request: CheckRequest, bundle: Bundle, *, budget: Budget) -> CheckResult:
         """Independently re-verifies ``bundle`` against ``request`` without compiling."""
         ...
 ```
