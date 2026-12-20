@@ -27,8 +27,12 @@ A docstring documents the **caller's contract**—what a module, class, or funct
 - Enforce non-empty public module and package docstrings (`D100`, `D104`, `D419` in `make lint`).
 
 ### Modules and Packages (§3.8.2)
-- State what the module provides to its importers in one noun phrase or descriptive sentence.
-- Do not list private internals or implementation details.
+- Start with a one-line summary of what the module provides to callers.
+- For package `__init__` files and non-trivial modules, follow with 1–2 short paragraphs covering:
+  1. **What the module abstracts / owns** (its single responsibility).
+  2. **What callers need to know** (key invariants, plus a short `Typical usage example:` on public entry points).
+  3. **Where the boundary stops** (what stays outside or must not be imported here).
+- Do not list private helper functions or internal data structures.
 
 ### Classes, Protocols, Dataclasses, and Exceptions (§3.8.4)
 - **Classes are nouns, not commands.** Start with a noun phrase describing what the object represents (e.g., `"Long-lived verifier managing..."`, `"A structurally validated artifact..."`), never an imperative verb (`"Own..."`, `"Preserve..."`, `"Identify..."`).
@@ -158,14 +162,23 @@ class ArtifactChecker(Protocol):
 
 ### Example 5: Module Docstring
 
-**Bad** — internal boundary slogan:
+**Bad** — internal boundary slogan with no caller-facing abstraction summary:
 ```python
 """Public questions and operation ownership. Admission and search stay private here."""
 ```
 
-**Good** — states what callers import from the module:
+**Good** — states what the module abstracts, what callers get, and where the boundary stops:
 ```python
-"""Public verification interfaces, call options, and operation lifecycle types."""
+"""Public verification interfaces, outcomes, and operation lifecycle types.
+
+Defines the two top-level runtime protocols: ``Engine`` (owns exclusive run
+slots, shared budgets, and cleanup) and ``Verifier`` (answers claim assessment
+and named-derivation queries inside an active ``engine.operation()`` block).
+
+This package orchestrates ``planning``, ``checking``, and ``evaluation``. It
+returns typed ``InvalidRequest`` and ``LimitExceeded`` values instead of
+leaking internal exceptions, and keeps scheduling and locking private.
+"""
 ```
 
 ### Example 6: Avoiding Noisy Boilerplate

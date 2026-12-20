@@ -1,4 +1,13 @@
-"""Dependency planning and structural validation for verification graphs."""
+"""Dependency planning and structural validation for verification graphs.
+
+Abstracts graph-level preflight for a single ``VerificationContext``: checks
+edge roles, toolchain compatibility, cycles, module collisions, intra-artifact
+source compilation order, and inherited premises, emitting ordered
+``PlannedJob`` records or a ``PlanningFailure``.
+
+Planning inspects only the immutable context and prior observations. It never
+runs compilers, touches caches, or computes mathematical truth values.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass

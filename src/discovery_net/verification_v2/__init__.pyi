@@ -1,7 +1,17 @@
 """Public contract types for the standalone verification engine.
 
+Exposes the caller-facing graph models, resource limits, runtime protocols
+(``Engine`` and ``Verifier``), and mathematical result types. Callers supply
+the full finite graph in each request; internal planning, per-artifact checking,
+evaluation, Lean execution, and storage subsystems stay behind this boundary.
+
 This package currently contains type declarations only; no runtime
 implementation is exposed yet.
+
+Typical usage example:
+    limits = Limits(work=100_000, transient_bytes=64_000_000, seconds=30.0)
+    with engine.operation(limits=limits) as verifier:
+        outcome = verifier.verify(VerificationRequest(context=ctx, root=claim_ref))
 """
 
 from .budget import Limits as Limits

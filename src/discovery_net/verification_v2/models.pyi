@@ -1,4 +1,13 @@
-"""Immutable graph inputs and local check outcomes shared across verification_v2."""
+"""Immutable graph inputs and local check outcomes shared across verification_v2.
+
+Defines the pure value types crossing module boundaries: source artifacts,
+pointed verification requests, named derivations, check modes, and single-node
+``Observation`` outcomes (``Checked``, ``Rejected``, ``Incomplete``).
+
+All records here are frozen, slotted, data-only value objects. Ledger metadata
+(authors, signatures, timestamps), operational counters, and graph-wide verdicts
+belong outside this module.
+"""
 
 from dataclasses import dataclass
 from enum import StrEnum

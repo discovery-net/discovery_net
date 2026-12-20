@@ -1,4 +1,13 @@
-"""Public verification interfaces, outcomes, and operation lifecycle types."""
+"""Public verification interfaces, outcomes, and operation lifecycle types.
+
+Defines the two top-level runtime protocols: ``Engine`` (owns exclusive run
+slots, shared budgets, and cleanup) and ``Verifier`` (answers claim assessment
+and named-derivation queries inside an active ``engine.operation()`` block).
+
+This package orchestrates ``planning``, ``checking``, and ``evaluation``. It
+returns typed ``InvalidRequest`` and ``LimitExceeded`` values instead of
+leaking internal exceptions, and keeps scheduling and locking private.
+"""
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass

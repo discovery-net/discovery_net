@@ -1,4 +1,16 @@
-"""Per-artifact check policy: cache lookups, replay/rebuild rules, and disputes."""
+"""Per-artifact check policy: cache lookups, replay/rebuild rules, and disputes.
+
+Abstracts how a single structurally validated artifact is resolved into a
+``LocalOutcome`` by coordinating an ``ArtifactChecker`` and a ``CheckStore``
+under a call-scoped ``CheckSession``. Enforces ``Mode`` semantics (reuse,
+replay without compilation, forced rebuild), binds exact prerequisite
+instances, never stores ``Incomplete`` results, and records contradictions as
+``Dispute``s.
+
+Knows nothing about graph-wide mathematical inference, dependency planning,
+Lean subprocesses, or storage layouts; all backend I/O stays behind
+``checking.backends``.
+"""
 
 from collections.abc import Mapping
 from contextlib import AbstractContextManager

@@ -1,4 +1,13 @@
-"""Resource limits and shared budget accounting for verification operations."""
+"""Resource limits and shared budget accounting for verification operations.
+
+Abstracts cooperative work-unit charging, live transient-memory reservations,
+and wall-clock deadlines across an entire verification operation. Child budgets
+created via ``Budget.restrict()`` may only tighten enclosing ceilings, and
+charged work is never refunded after failed or cancelled attempts.
+
+Callers configure ``Limits``; internal subsystems charge and reserve through
+``Budget`` without knowing which outer scope owns the ceiling.
+"""
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass

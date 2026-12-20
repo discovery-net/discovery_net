@@ -1,4 +1,14 @@
-"""Pure mathematical evaluation of claims and derivations over fixed observations."""
+"""Pure mathematical evaluation of claims and derivations over fixed observations.
+
+Abstracts graph-level logical inference: given a ``VerificationContext`` and a
+snapshot of local ``Observation``s, ``Evaluator`` computes either the standing
+of a root artifact (``AssessmentResult``) or the validity of one named proof
+structure (``DerivationResult``).
+
+Callers can rely on strict determinism and purity: evaluation performs no I/O,
+subprocess execution, cache mutation, or scheduling, and never substitutes
+alternative proofs when checking a named derivation.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass

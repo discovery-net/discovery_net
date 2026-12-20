@@ -1,4 +1,14 @@
-"""Checker and storage protocol boundaries consumed by the checking layer."""
+"""Checker and storage protocol boundaries consumed by the checking layer.
+
+Defines the dependency-inverted interfaces implemented by external adapters:
+``ArtifactChecker`` (compiles and independently kernel-checks one artifact)
+and ``CheckStore`` (retains conclusive ``Record``s and ``Dispute``s keyed by
+``CheckKey``).
+
+Backend implementations depend inward on this module rather than on
+``planning``, ``runtime``, or ``evaluation``. ``ArtifactChecker`` never sees
+storage keys, and ``CheckStore`` never interprets Lean artifacts or modes.
+"""
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
