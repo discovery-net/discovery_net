@@ -9,17 +9,11 @@ from typing import Final
 
 from ..budget import Budget
 from ..checking.backends import CheckKey, Dispute, Record, verdict_of
-from ._accounting import _LogicalByteEstimator, _SizeEstimator
+from ._accounting import _LogicalByteEstimator, _SizeEstimator, validate_positive_int
 from ._eviction import _EvictionPolicy, _UnpinnedLruPolicy
 
 _DEFAULT_MAX_BYTES: Final[int] = 64 * 1024 * 1024
 _DEFAULT_MAX_ENTRIES: Final[int] = 65_536
-
-
-def _validate_positive_int(value: int, name: str) -> int:
-    if isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{name} must be a positive int")
-    return value
 
 
 class _Pin:
@@ -99,8 +93,8 @@ class MemoryCheckStore:
         Raises:
             ValueError: If ``max_bytes`` or ``max_entries`` is not a positive ``int``.
         """
-        self._max_bytes = _validate_positive_int(max_bytes, "max_bytes")
-        self._max_entries = _validate_positive_int(max_entries, "max_entries")
+        self._max_bytes = validate_positive_int("max_bytes", max_bytes)
+        self._max_entries = validate_positive_int("max_entries", max_entries)
         self._estimator: _SizeEstimator = _LogicalByteEstimator()
         self._eviction: _EvictionPolicy = _UnpinnedLruPolicy()
         self._lock: Lock = Lock()

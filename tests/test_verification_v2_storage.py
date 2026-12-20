@@ -35,6 +35,11 @@ _ALLOWED_INTERNAL = frozenset(
         "discovery_net.verification_v2.checking.backends",
         "discovery_net.verification_v2.models",
         "discovery_net.verification_v2.storage._accounting",
+        "discovery_net.verification_v2.storage._disk",
+        "discovery_net.verification_v2.storage._disk_blobs",
+        "discovery_net.verification_v2.storage._disk_commit",
+        "discovery_net.verification_v2.storage._disk_index",
+        "discovery_net.verification_v2.storage._disk_schema",
         "discovery_net.verification_v2.storage._eviction",
         "discovery_net.verification_v2.storage._memory",
     }
@@ -75,6 +80,11 @@ sys.modules["_v2_iso.storage"] = storage_pkg
 load("_v2_iso.storage._accounting", v2_dir / "storage" / "_accounting.py")
 load("_v2_iso.storage._eviction", v2_dir / "storage" / "_eviction.py")
 load("_v2_iso.storage._memory", v2_dir / "storage" / "_memory.py")
+load("_v2_iso.storage._disk_blobs", v2_dir / "storage" / "_disk_blobs.py")
+load("_v2_iso.storage._disk_schema", v2_dir / "storage" / "_disk_schema.py")
+load("_v2_iso.storage._disk_index", v2_dir / "storage" / "_disk_index.py")
+load("_v2_iso.storage._disk_commit", v2_dir / "storage" / "_disk_commit.py")
+load("_v2_iso.storage._disk", v2_dir / "storage" / "_disk.py")
 storage_mod = load("_v2_iso.storage", v2_dir / "storage" / "__init__.py")
 
 store = storage_mod.MemoryCheckStore(max_bytes=1024, max_entries=4)
@@ -132,7 +142,7 @@ def test_constructor_defaults_and_keyword_only() -> None:
 def test_public_surface_and_no_shadowing_stub() -> None:
     storage_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification_v2/storage"
     assert not (storage_dir / "__init__.pyi").exists()
-    assert storage_module.__all__ == ["MemoryCheckStore"]
+    assert storage_module.__all__ == ["DiskCheckStore", "MemoryCheckStore"]
     public_attrs = {name for name in dir(MemoryCheckStore) if not name.startswith("_")}
     assert public_attrs == {"commit", "pin"}
     store = MemoryCheckStore()
@@ -491,6 +501,19 @@ def _check_file_imports(py_file: Path) -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import | ast.ImportFrom):
             _check_import_node(node, py_file.name)
+
+
+def test_memory_store_preserves_object_identity() -> None:
+    store = MemoryCheckStore(max_bytes=64, max_entries=4)
+    key = CheckKey(b"k")
+    first = CheckedBundle(Checked(b"i", b"t"), Bundle(b"original"))
+    dup = CheckedBundle(Checked(b"i", b"t"), Bundle(b"replacement"))
+    assert store.commit(key, first, budget=_budget()) is first
+    assert store.commit(key, dup, budget=_budget()) is first
+    with store.pin(key, budget=_budget()) as seen:
+        assert seen is first
+    huge = CheckedBundle(Checked(b"h", b"t"), Bundle(b"z" * 200))
+    assert store.commit(CheckKey(b"over"), huge, budget=_budget()) is huge
 
 
 def test_storage_import_allowlist() -> None:

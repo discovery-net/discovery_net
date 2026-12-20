@@ -1,9 +1,18 @@
 """Logical byte-size estimation for stored check records and disputes."""
 
-from typing import Protocol, assert_never
+from typing import Final, Protocol, assert_never
 
 from ..checking.backends import CheckedBundle, CheckKey, Dispute, Record, Verdict
 from ..models import Checked, Rejected
+
+_MAX_SQLITE_INT: Final[int] = (1 << 63) - 1
+
+
+def validate_positive_int(name: str, value: int) -> int:
+    """Validates that ``value`` is a positive 64-bit signed integer (excluding ``bool``)."""
+    if isinstance(value, bool) or value <= 0 or value > _MAX_SQLITE_INT:
+        raise ValueError(f"{name} must be a positive int <= {_MAX_SQLITE_INT}")
+    return value
 
 
 class _SizeEstimator(Protocol):
