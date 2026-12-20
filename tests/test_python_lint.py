@@ -1,5 +1,6 @@
 """Regression tests for lint scope, policy thresholds and diagnostics."""
 
+import ast
 import shutil
 import subprocess
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tools.dead_code import check_unused
+from tools.import_policy import forbidden_imports
 from tools.lint import _selected_files, lint, python_files
 from tools.python_policy import check_source, diagnostics
 
@@ -281,6 +283,11 @@ def test_unused_members_are_advisory_and_reads_are_respected(
         ("ledger/reader.py", "from ..node.store import queries"),
         ("knowledge_graph/models.py", "from discovery_net.wire import codec"),
         ("wire/codec.py", "def f():\n    from ..verification import LeanVerifier"),
+        ("knowledge_graph/models.py", "from discovery_net.verification_v2 import models"),
+        ("wire/codec.py", "from ..verification_v2 import budget"),
+        ("ledger/reader.py", "import discovery_net.verification_v2.checking"),
+        ("node/store/reader.py", "from discovery_net.verification_v2 import planning"),
+        ("verification/worker.py", "from ..verification_v2.checking import open_session"),
     ],
 )
 def test_forbidden_imports(path: str, source: str) -> None:
@@ -309,6 +316,96 @@ def test_layer_violation_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
 )
 def test_allowed_imports(path: str, source: str) -> None:
     assert not list(diagnostics(source, path=Path(path)))
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("verification_v2/models.py", "from .budget import Budget"),
+        ("verification_v2/models.py", "import pydantic"),
+        ("verification_v2/budget.py", "from .models import Ref"),
+        ("verification_v2/checking/backends.py", "from . import open_session"),
+        ("verification_v2/checking/backends.py", "from ._session import CheckSession"),
+        ("verification_v2/checking/backends.py", "from ..planning import Plan"),
+        ("verification_v2/checking/_session.py", "from ..planning import Plan"),
+        ("verification_v2/checking/_session.py", "from ..evaluation import assess"),
+        ("verification_v2/checking/_session.py", "from ..storage import sqlite"),
+        ("verification_v2/checking/_session.py", "from ..lean import runner"),
+        ("verification_v2/checking/_session.py", "from ..runtime import Engine"),
+        (
+            "verification_v2/checking/_session.py",
+            "from discovery_net.verification_v2 import Limits",
+        ),
+        ("verification_v2/checking/_session.py", "import discovery_net.verification"),
+        ("verification_v2/checking/_session.py", "import cryptography"),
+        ("verification_v2/planning/_plan.py", "from ..checking import open_session"),
+        ("verification_v2/evaluation/_solver.py", "from ..planning import Plan"),
+        ("verification_v2/storage/sqlite.py", "from ..checking import open_session"),
+        ("verification_v2/storage/sqlite.py", "from ..checking._session import CheckSession"),
+        ("verification_v2/storage/sqlite.py", "from ..lean import runner"),
+        ("verification_v2/lean/runner.py", "from ..checking import open_session"),
+        ("verification_v2/lean/runner.py", "from ..storage import sqlite"),
+        ("verification_v2/runtime/engine.py", "import discovery_net.verification_v2"),
+        ("verification_v2/runtime/engine.py", "from discovery_net.verification_v2 import Engine"),
+        ("verification_v2/runtime/engine.py", "from .. import Engine"),
+        ("verification_v2/__init__.py", "from .checking import open_session"),
+        ("verification_v2/__init__.py", "from .planning import Plan"),
+        ("verification_v2/__init__.py", "from .storage import sqlite"),
+        ("verification_v2/__init__.py", "from .lean import runner"),
+        ("verification_v2/undeclared/mod.py", "from ..models import Ref"),
+        ("verification_v2/undeclared.py", "from .budget import Budget"),
+    ],
+)
+def test_verification_v2_forbidden_imports(path: str, source: str) -> None:
+    full_path = Path("src/discovery_net") / path
+    findings = list(forbidden_imports(full_path, ast.parse(source)))
+    assert len(findings) == 1
+    assert findings[0][1].startswith("DN008")
+    assert list(diagnostics(source, path=full_path)) == findings
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("verification_v2/models.py", "from dataclasses import dataclass"),
+        ("verification_v2/budget.py", "from __future__ import annotations\nimport threading"),
+        ("verification_v2/checking/backends.py", "from ..models import Artifact"),
+        ("verification_v2/checking/backends.py", "from ..budget import Budget"),
+        ("verification_v2/checking/_session.py", "import hashlib\nfrom ..models import Ref"),
+        ("verification_v2/checking/_session.py", "from ..budget import Budget"),
+        ("verification_v2/checking/_session.py", "from .backends import CheckStore"),
+        ("verification_v2/checking/_session.py", "from ._keys import compute_check_key"),
+        (
+            "verification_v2/planning/_plan.py",
+            "from ..models import Source\nfrom . import _imports",
+        ),
+        ("verification_v2/evaluation/_solver.py", "from ..budget import Budget"),
+        ("verification_v2/storage/sqlite.py", "from ..checking.backends import CheckStore"),
+        ("verification_v2/storage/sqlite.py", "from ..checking import backends"),
+        ("verification_v2/lean/runner.py", "from ..checking.backends import ArtifactChecker"),
+        ("verification_v2/lean/runner.py", "from ..models import Checked"),
+        (
+            "verification_v2/runtime/engine.py",
+            "from ..checking import open_session\n"
+            "from ..planning import Plan\n"
+            "from ..evaluation import assess\n"
+            "from ..storage import sqlite\n"
+            "from ..lean import runner\n"
+            "from ..models import Artifact\n"
+            "from ..budget import Budget",
+        ),
+        (
+            "verification_v2/__init__.py",
+            "from .models import Artifact\n"
+            "from .budget import Limits\n"
+            "from .evaluation import AssessmentResult\n"
+            "from .runtime import Engine",
+        ),
+        ("verification_v2/undeclared/mod.py", "import hashlib"),
+    ],
+)
+def test_verification_v2_allowed_imports(path: str, source: str) -> None:
+    assert not list(diagnostics(source, path=Path("src/discovery_net") / path))
 
 
 def test_numeric_states_in_nested_visit_block_lint(
