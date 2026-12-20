@@ -335,9 +335,7 @@ def test_diamond_dag_and_zero_reparse_on_reemission(monkeypatch: pytest.MonkeyPa
         calls += 1
         return orig(source, budget=budget)
 
-    monkeypatch.setattr(
-        "discovery_net.verification_v2.planning._plan.extract_imports", counting_extract
-    )
+    monkeypatch.setattr(imports_mod, "extract_imports", counting_extract)
     a, b_claim = _claim("a"), _claim("b")
     p0 = _proof("p0", assumps=("a", "b"))
     left = _proof("left", deps=("p0",), sources=(Source("P_left.lean", b"import P_p0\n"),))
@@ -407,7 +405,7 @@ def test_required_closure_semantics_cycles_and_zero_header_parsing(
     def boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
         raise AssertionError("required_closure must not parse headers")
 
-    monkeypatch.setattr("discovery_net.verification_v2.planning._plan.extract_imports", boom)
+    monkeypatch.setattr(imports_mod, "extract_imports", boom)
     d1 = _defn("d1", deps=("d2", "missing"), sources=(Source("D1.lean", b"\xff\xfe"),))
     d2 = _defn("d2", deps=("d1",))
     c1, t1 = _claim("c1"), _claim("t1")

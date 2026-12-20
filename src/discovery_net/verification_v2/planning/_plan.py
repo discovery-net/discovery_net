@@ -6,13 +6,12 @@ context-intrinsic memoization, dual-metered premise merging, and atomic
 transactional rollback.
 """
 
-import heapq
 from bisect import bisect_left
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Literal, assert_never
+from typing import Final, Literal
 
 from ..budget import Budget
 from ..models import (
@@ -30,31 +29,29 @@ from ..models import (
     Source,
     VerificationContext,
 )
-from ._imports import HeaderError, extract_imports
+from ._intrinsic import (
+    IntrinsicError,
+    IntrinsicOk,
+    IntrinsicResult,
+    artifact_edges,
+    compute_intrinsic,
+    index_artifacts,
+    safe_raw_edges,
+    valid_ref,
+)
 from ._modules import (
+    MAX_REF_LEN,
     ModuleError,
     ModuleLayout,
     ScopeHandle,
     build_self_trie,
     check_compatible,
-    folded_name,
     has_module,
-    index_artifact_modules,
-    is_library_module,
-    is_reserved_root,
     merge_tries,
 )
 
 type FailureKind = Literal["missing", "invalid"]
-type IntrinsicCause = Literal[
-    "invalid_artifact",
-    "invalid_edge",
-    "cycle",
-    "unsupported_import",
-    "module_collision",
-]
 
-_MAX_REF_LEN: Final[int] = 512
 _NODE_LIVE_BYTES: Final[int] = 256
 _COMMITTED_CHARGE_BATCH: Final[int] = 32
 
@@ -97,27 +94,6 @@ class _Visit(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
-class _IntrinsicError:
-    cause: IntrinsicCause
-
-
-@dataclass(frozen=True, slots=True)
-class _IntrinsicOk:
-    toolchain: str
-    compilation_order: tuple[Source, ...]
-    mod_to_folded: dict[str, str]
-    external_needed: tuple[str, ...]
-    has_reserved_external: bool
-    dependencies: tuple[Ref, ...]
-    assumptions: tuple[Ref, ...]
-    target: Ref | None
-    all_edges: tuple[Ref, ...]
-
-
-type _IntrinsicResult = _IntrinsicOk | _IntrinsicError
-
-
-@dataclass(frozen=True, slots=True)
 class _DagMissing:
     culprit: Ref
     scope: ScopeHandle
@@ -148,300 +124,8 @@ class _CommittedNode:
 class _Frame:
     ref: Ref
     artifact: Artifact
-    intrinsic: _IntrinsicOk
+    intrinsic: IntrinsicOk
     index: int = 0
-
-
-def _valid_utf8(text: str) -> bool:
-    if text.isascii():
-        return True
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def _valid_ref(value: str) -> bool:
-    if not value or len(value) > _MAX_REF_LEN or "\x00" in value or not value.strip():
-        return False
-    return _valid_utf8(value)
-
-
-def _valid_nonblank(value: str) -> bool:
-    if not value or "\x00" in value or not value.strip():
-        return False
-    return _valid_utf8(value)
-
-
-def _safe_raw_edges(artifact: Artifact) -> tuple[Ref, ...]:
-    edges = [item for item in artifact.dependencies if _valid_ref(item)]
-    match artifact:
-        case Proof(assumptions=assumptions, target=target):
-            edges.extend(item for item in assumptions if _valid_ref(item))
-            if target is not None and _valid_ref(target):
-                edges.append(target)
-        case Refutation(assumptions=assumptions, target=target):
-            edges.extend(item for item in assumptions if _valid_ref(item))
-            if _valid_ref(target):
-                edges.append(target)
-        case Definition() | Claim() | Axiom():
-            pass
-        case _:
-            assert_never(artifact)
-    return tuple(edges)
-
-
-def _index_artifacts(
-    artifacts: tuple[Artifact, ...],
-) -> tuple[dict[Ref, Artifact], int]:
-    by_ref: dict[Ref, Artifact] = {}
-    total_files = 0
-    for item in artifacts:
-        if not _valid_ref(item.ref):
-            raise ValueError("invalid artifact ref")
-        if item.ref in by_ref:
-            raise ValueError("duplicate_ref")
-        by_ref[item.ref] = item
-        total_files += len(item.sources)
-    return by_ref, total_files
-
-
-def _folded_source_path(src: Source, budget: Budget) -> str | None:
-    path = src.path
-    if len(path) > _MAX_REF_LEN:
-        budget.charge(len(path) // 1024)
-    if not path.endswith(".lean") or "\x00" in path or "\\" in path or not _valid_utf8(path):
-        return None
-    return folded_name(path[:-5].replace("/", "."))
-
-
-def _collect_artifact_folded(item: Artifact, budget: Budget) -> set[str]:
-    folded_set: set[str] = set()
-    for src in item.sources:
-        folded = _folded_source_path(src, budget)
-        if folded is not None:
-            folded_set.add(folded)
-    return folded_set
-
-
-def _record_folded_names(
-    names: set[str],
-    fids: dict[str, int],
-    seen_once: set[str],
-    shared_names: set[str],
-) -> None:
-    for folded in names:
-        if folded not in fids:
-            fids[folded] = len(fids)
-        if folded in seen_once:
-            shared_names.add(folded)
-        else:
-            seen_once.add(folded)
-
-
-def _build_layout(artifacts: tuple[Artifact, ...], budget: Budget) -> ModuleLayout:
-    fids: dict[str, int] = {}
-    seen_once: set[str] = set()
-    shared_names: set[str] = set()
-    for item in artifacts:
-        names = _collect_artifact_folded(item, budget)
-        _record_folded_names(names, fids, seen_once, shared_names)
-    count = len(fids)
-    root_shift = 12 if count <= 65_536 else max(12, ((count - 1).bit_length() - 1) // 4 * 4)
-    return ModuleLayout(fids=fids, shared_names=frozenset(shared_names), root_shift=root_shift)
-
-
-def _valid_refs(refs: tuple[Ref, ...]) -> bool:
-    return all(_valid_ref(item) for item in refs)
-
-
-def _extract_edges(
-    artifact: Artifact,
-) -> tuple[tuple[Ref, ...], tuple[Ref, ...], Ref | None] | None:
-    deps = artifact.dependencies
-    if not _valid_refs(deps):
-        return None
-    match artifact:
-        case Definition() | Claim() | Axiom():
-            return deps, (), None
-        case Proof(assumptions=assumps, target=target):
-            if not _valid_refs(assumps):
-                return None
-            if target is not None and not _valid_ref(target):
-                return None
-            return deps, assumps, target
-        case Refutation(assumptions=assumps, target=target):
-            if not _valid_refs(assumps) or not _valid_ref(target):
-                return None
-            return deps, assumps, target
-        case _:
-            assert_never(artifact)
-
-
-def _check_local_edges(
-    ref: Ref,
-    deps: tuple[Ref, ...],
-    assumps: tuple[Ref, ...],
-    target: Ref | None,
-) -> tuple[Ref, ...] | None:
-    seen: set[Ref] = {ref}
-    ordered: list[Ref] = []
-    for edge in (*deps, *assumps):
-        if edge in seen:
-            return None
-        seen.add(edge)
-        ordered.append(edge)
-    if target is not None:
-        if target in seen:
-            return None
-        ordered.append(target)
-    return tuple(ordered)
-
-
-def _add_local_edges(
-    mod: str,
-    imports: tuple[str, ...],
-    mod_to_src: dict[str, Source],
-    dependents: dict[str, list[str]],
-    indegree: dict[str, int],
-) -> bool:
-    src_path = mod_to_src[mod].path
-    for imp in imports:
-        if imp not in mod_to_src:
-            continue
-        if imp == mod:
-            return False
-        dep_path = mod_to_src[imp].path
-        dependents[dep_path].append(src_path)
-        indegree[src_path] += 1
-    return True
-
-
-def _release_dependents(
-    children: list[str],
-    indegree: dict[str, int],
-    heap: list[str],
-) -> None:
-    for nxt in children:
-        indegree[nxt] -= 1
-        if indegree[nxt] == 0:
-            heapq.heappush(heap, nxt)
-
-
-def _drain_kahn_heap(
-    heap: list[str],
-    dependents: dict[str, list[str]],
-    indegree: dict[str, int],
-    path_to_src: dict[str, Source],
-) -> list[Source]:
-    order: list[Source] = []
-    while heap:
-        path = heapq.heappop(heap)
-        order.append(path_to_src[path])
-        _release_dependents(dependents[path], indegree, heap)
-    return order
-
-
-def _kahn_order(
-    mod_to_src: dict[str, Source],
-    mod_imports: dict[str, tuple[str, ...]],
-) -> tuple[Source, ...] | None:
-    path_to_src = {src.path: src for src in mod_to_src.values()}
-    indegree: dict[str, int] = {src.path: 0 for src in mod_to_src.values()}
-    dependents: dict[str, list[str]] = {src.path: [] for src in mod_to_src.values()}
-    for mod, imports in mod_imports.items():
-        if not _add_local_edges(mod, imports, mod_to_src, dependents, indegree):
-            return None
-    heap = [path for path, deg in indegree.items() if deg == 0]
-    heapq.heapify(heap)
-    order = _drain_kahn_heap(heap, dependents, indegree, path_to_src)
-    return tuple(order) if len(order) == len(mod_to_src) else None
-
-
-def _read_basic_fields(
-    artifact: Artifact,
-) -> tuple[str, str, tuple[Source, ...]] | None:
-    if not _valid_nonblank(artifact.toolchain) or not _valid_nonblank(artifact.entrypoint):
-        return None
-    if not artifact.sources:
-        return None
-    if not isinstance(artifact, Definition) and not _valid_nonblank(artifact.declaration):
-        return None
-    return artifact.toolchain, artifact.entrypoint, artifact.sources
-
-
-def _collect_external_imports(
-    imps: tuple[str, ...],
-    mod_to_src: dict[str, Source],
-    toolchain: str,
-    external: list[str],
-    ext_seen: set[str],
-) -> bool:
-    has_reserved = False
-    for imp in imps:
-        if imp in mod_to_src or is_library_module(imp, toolchain) or imp in ext_seen:
-            continue
-        ext_seen.add(imp)
-        external.append(imp)
-        if is_reserved_root(imp.partition(".")[0]):
-            has_reserved = True
-    return has_reserved
-
-
-def _scan_artifact_imports(
-    mod_to_src: dict[str, Source],
-    toolchain: str,
-    budget: Budget,
-) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...], bool]:
-    mod_imports: dict[str, tuple[str, ...]] = {}
-    external: list[str] = []
-    ext_seen: set[str] = set()
-    has_reserved = False
-    for mod, src in mod_to_src.items():
-        imps = extract_imports(src, budget=budget)
-        mod_imports[mod] = imps
-        if _collect_external_imports(imps, mod_to_src, toolchain, external, ext_seen):
-            has_reserved = True
-    return mod_imports, tuple(external), has_reserved
-
-
-def _compute_intrinsic(ref: Ref, artifact: Artifact, budget: Budget) -> _IntrinsicResult:
-    fields = _read_basic_fields(artifact)
-    edges = _extract_edges(artifact)
-    if fields is None or edges is None:
-        return _IntrinsicError("invalid_artifact")
-    toolchain, entrypoint, sources = fields
-    deps, assumps, target = edges
-    try:
-        mod_to_src, mod_to_folded = index_artifact_modules(sources)
-    except ModuleError as err:
-        return _IntrinsicError(err.cause)
-    if not any(src.path == entrypoint for src in mod_to_src.values()):
-        return _IntrinsicError("invalid_artifact")
-    all_edges = _check_local_edges(ref, deps, assumps, target)
-    if all_edges is None:
-        return _IntrinsicError("invalid_edge")
-    try:
-        mod_imports, external_needed, has_reserved = _scan_artifact_imports(
-            mod_to_src, toolchain, budget
-        )
-    except HeaderError as err:
-        return _IntrinsicError(err.cause)
-    order = _kahn_order(mod_to_src, mod_imports)
-    if order is None:
-        return _IntrinsicError("cycle")
-    return _IntrinsicOk(
-        toolchain=toolchain,
-        compilation_order=order,
-        mod_to_folded=mod_to_folded,
-        external_needed=external_needed,
-        has_reserved_external=has_reserved,
-        dependencies=deps,
-        assumptions=assumps,
-        target=target,
-        all_edges=all_edges,
-    )
 
 
 def _valid_dep_role(artifact: Artifact, target_art: Artifact) -> bool:
@@ -458,20 +142,20 @@ def _valid_target_role(artifact: Artifact, target_art: Artifact) -> bool:
 
 def _check_edge_roles(
     artifact: Artifact,
-    intrinsic: _IntrinsicOk,
     by_ref: dict[Ref, Artifact],
 ) -> bool:
-    for dep in intrinsic.dependencies:
+    deps, assumps, target = artifact_edges(artifact)
+    for dep in deps:
         target_art = by_ref.get(dep)
         if target_art is not None and not _valid_dep_role(artifact, target_art):
             return False
-    for assump in intrinsic.assumptions:
+    for assump in assumps:
         target_art = by_ref.get(assump)
         if target_art is not None and not isinstance(target_art, Claim | Axiom):
             return False
-    if intrinsic.target is None:
+    if target is None:
         return True
-    target_art = by_ref.get(intrinsic.target)
+    target_art = by_ref.get(target)
     return target_art is None or _valid_target_role(artifact, target_art)
 
 
@@ -555,7 +239,7 @@ class _ExtendRun:
         self.observed = observed
         self.budget = budget
         self.live_stack = live_stack
-        self.pending_intrinsic: dict[Ref, _IntrinsicResult] = {}
+        self.pending_intrinsic: dict[Ref, IntrinsicResult] = {}
         self.pending_dag: dict[Ref, _DagMemo] = {}
         self.pending_committed: dict[Ref, _CommittedNode] = {}
         self.pending_order: list[Ref] = []
@@ -596,7 +280,7 @@ class _ExtendRun:
         by_ref = self.plan._by_ref
         self.budget.charge(len(self.observed))
         for key, obs in self.observed.items():
-            if len(key) > _MAX_REF_LEN or key not in by_ref:
+            if len(key) > MAX_REF_LEN or key not in by_ref:
                 continue
             if obs.ref != key or isinstance(obs.result, Rejected):
                 self.obs_has_suspicious = True
@@ -624,9 +308,9 @@ class _ExtendRun:
         if committed is not None:
             return committed.children
         intr = self.pending_intrinsic.get(ref) or self.plan._intrinsic.get(ref)
-        if isinstance(intr, _IntrinsicOk):
+        if isinstance(intr, IntrinsicOk):
             return intr.all_edges
-        return _safe_raw_edges(self.plan._by_ref[ref])
+        return safe_raw_edges(self.plan._by_ref[ref])
 
     def _try_missing_memo(self, ref: Ref, memo: _DagMissing) -> bool:
         obs_len = len(self.observed)
@@ -646,14 +330,14 @@ class _ExtendRun:
         self.local_missing[ref] = memo
         return True
 
-    def _get_intrinsic(self, ref: Ref, artifact: Artifact) -> _IntrinsicResult:
+    def _get_intrinsic(self, ref: Ref, artifact: Artifact) -> IntrinsicResult:
         cached = self.plan._intrinsic.get(ref)
         if cached is not None:
             return cached
         cached = self.pending_intrinsic.get(ref)
         if cached is not None:
             return cached
-        result = _compute_intrinsic(ref, artifact, self.budget)
+        result = compute_intrinsic(ref, artifact, self.budget)
         self.pending_intrinsic[ref] = result
         return result
 
@@ -682,10 +366,10 @@ class _ExtendRun:
         self.live_stack.enter_context(self.budget.reserve(_NODE_LIVE_BYTES))
         art = self.plan._by_ref[ref]
         intrinsic = self._get_intrinsic(ref, art)
-        if isinstance(intrinsic, _IntrinsicError):
+        if isinstance(intrinsic, IntrinsicError):
             self.pending_dag[ref] = _DagInvalid(ref, intrinsic.cause)
             return PlanningFailure(ref, "invalid", intrinsic.cause, ())
-        if not _check_edge_roles(art, intrinsic, self.plan._by_ref):
+        if not _check_edge_roles(art, self.plan._by_ref):
             self.pending_dag[ref] = _DagInvalid(ref, "invalid_edge")
             return PlanningFailure(ref, "invalid", "invalid_edge", ())
         self.visit_state[ref] = _Visit.VISITING
@@ -730,13 +414,16 @@ class _ExtendRun:
             return pending.closure_size
         return self.local_missing[ref].closure_size
 
-    def _build_node_scope(self, ref: Ref, intrinsic: _IntrinsicOk) -> ScopeHandle:
+    def _build_node_scope(self, artifact: Artifact, intrinsic: IntrinsicOk) -> ScopeHandle:
         layout = self.plan._layout
         by_ref = self.plan._by_ref
-        self_trie = build_self_trie(intrinsic.mod_to_folded, ref, layout, budget=self.budget)
+        self_trie = build_self_trie(
+            intrinsic.mod_to_folded, artifact.ref, layout, budget=self.budget
+        )
         imp_strict = None
         open_imports = False
-        for edge in (*intrinsic.dependencies, *intrinsic.assumptions):
+        deps, assumps, _ = artifact_edges(artifact)
+        for edge in (*deps, *assumps):
             if edge not in by_ref:
                 open_imports = True
                 continue
@@ -746,7 +433,7 @@ class _ExtendRun:
         imp_full = merge_tries(imp_strict, self_trie, layout.root_shift, self.budget)
         return ScopeHandle(self_trie, imp_strict, imp_full, open_imports)
 
-    def _check_node_imports(self, intrinsic: _IntrinsicOk, scope: ScopeHandle) -> bool:
+    def _check_node_imports(self, intrinsic: IntrinsicOk, scope: ScopeHandle) -> bool:
         if intrinsic.has_reserved_external:
             return False
         if scope.open_imports:
@@ -758,20 +445,20 @@ class _ExtendRun:
                 return False
         return True
 
-    def _build_node_premises(self, artifact: Artifact, intrinsic: _IntrinsicOk) -> tuple[Ref, ...]:
+    def _build_node_premises(self, artifact: Artifact) -> tuple[Ref, ...]:
         if not isinstance(artifact, Proof | Refutation):
             return ()
         by_ref = self.plan._by_ref
         parents: list[tuple[Ref, ...]] = []
         seen_ids: set[int] = set()
-        for dep in intrinsic.dependencies:
+        for dep in artifact.dependencies:
             if dep not in by_ref:
                 continue
             prem = self._child_premises(dep)
             if prem and id(prem) not in seen_ids:
                 seen_ids.add(id(prem))
                 parents.append(prem)
-        direct = [ref for ref in intrinsic.assumptions if ref in by_ref]
+        direct = [ref for ref in artifact.assumptions if ref in by_ref]
         if not parents and not direct:
             return ()
         if len(parents) == 1 and not direct:
@@ -781,7 +468,7 @@ class _ExtendRun:
             return _merge_single_parent_premise(parents[0], direct[0], self.budget, self.live_stack)
         return _merge_multi_premises(parents, direct, self.budget, self.live_stack)
 
-    def _min_missing_edge(self, intrinsic: _IntrinsicOk) -> Ref | None:
+    def _min_missing_edge(self, intrinsic: IntrinsicOk) -> Ref | None:
         by_ref = self.plan._by_ref
         best: Ref | None = None
         for edge in intrinsic.all_edges:
@@ -806,15 +493,17 @@ class _ExtendRun:
 
     def _finish_frame(self, frame: _Frame) -> PlanningFailure | None:
         ref = frame.ref
+        artifact = frame.artifact
         intrinsic = frame.intrinsic
         by_ref = self.plan._by_ref
         for edge in intrinsic.all_edges:
-            if edge in by_ref and self._child_toolchain(edge) != intrinsic.toolchain:
+            if edge in by_ref and self._child_toolchain(edge) != artifact.toolchain:
                 self.pending_dag[ref] = _DagInvalid(ref, "invalid_edge")
                 return PlanningFailure(ref, "invalid", "invalid_edge", ())
+        _, _, target = artifact_edges(artifact)
         try:
-            scope = self._build_node_scope(ref, intrinsic)
-            self._check_comparison_scope(intrinsic.target, scope)
+            scope = self._build_node_scope(artifact, intrinsic)
+            self._check_comparison_scope(target, scope)
         except ModuleError as err:
             self.pending_dag[ref] = _DagInvalid(ref, err.cause)
             return PlanningFailure(ref, "invalid", err.cause, ())
@@ -826,23 +515,24 @@ class _ExtendRun:
 
     def _store_validated_node(self, frame: _Frame, scope: ScopeHandle) -> None:
         ref = frame.ref
+        artifact = frame.artifact
         intrinsic = frame.intrinsic
         by_ref = self.plan._by_ref
-        premises = self._build_node_premises(frame.artifact, intrinsic)
+        premises = self._build_node_premises(artifact)
         present_sizes = sum(self._child_closure_size(e) for e in intrinsic.all_edges if e in by_ref)
         closure_size = min(len(by_ref), 1 + present_sizes)
         min_missing = self._min_missing_edge(intrinsic)
         if min_missing is not None:
-            dm = _DagMissing(min_missing, scope, premises, intrinsic.toolchain, closure_size)
+            dm = _DagMissing(min_missing, scope, premises, artifact.toolchain, closure_size)
             self.local_missing[ref] = dm
             self.pending_dag[ref] = dm
             return
-        job = PlannedJob(frame.artifact, intrinsic.compilation_order, premises)
+        job = PlannedJob(artifact, intrinsic.compilation_order, premises)
         self.pending_committed[ref] = _CommittedNode(
             job=job,
             scope=scope,
             children=intrinsic.all_edges,
-            toolchain=intrinsic.toolchain,
+            toolchain=artifact.toolchain,
             closure_size=closure_size,
         )
         self.pending_order.append(ref)
@@ -977,14 +667,14 @@ class Plan:
         artifacts = context.artifacts
         budget.charge(1 + len(artifacts))
         with budget.reserve(256 * len(artifacts)):
-            by_ref, total_files = _index_artifacts(artifacts)
+            by_ref, total_files = index_artifacts(artifacts)
         if total_files:
             budget.charge(total_files)
         with budget.reserve(128 * total_files):
-            layout = _build_layout(artifacts, budget)
+            layout = ModuleLayout.from_artifacts(artifacts, budget=budget)
         self._by_ref: dict[Ref, Artifact] = by_ref
         self._layout: ModuleLayout = layout
-        self._intrinsic: dict[Ref, _IntrinsicResult] = {}
+        self._intrinsic: dict[Ref, IntrinsicResult] = {}
         self._dag_memo: dict[Ref, _DagMemo] = {}
         self._committed: dict[Ref, _CommittedNode] = {}
 
@@ -996,7 +686,7 @@ class Plan:
         budget: Budget,
         live_stack: ExitStack,
     ) -> None:
-        for nxt in _safe_raw_edges(self._by_ref[curr]):
+        for nxt in safe_raw_edges(self._by_ref[curr]):
             budget.charge(1)
             if nxt in self._by_ref and nxt not in visited:
                 visited.add(nxt)
@@ -1012,7 +702,7 @@ class Plan:
         """
         budget.charge(1 + len(roots))
         for ref in roots:
-            if not _valid_ref(ref):
+            if not valid_ref(ref):
                 raise ValueError("invalid root ref")
         visited: set[Ref] = {ref for ref in roots if ref in self._by_ref}
         stack = list(visited)
@@ -1042,7 +732,7 @@ class Plan:
                 observation mismatches its key.
             BudgetExceeded: If ``budget`` is exhausted during planning.
         """
-        if not _valid_ref(root):
+        if not valid_ref(root):
             raise ValueError("invalid root ref")
         budget.charge(1)
         if root not in self._by_ref:
