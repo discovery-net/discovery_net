@@ -1,8 +1,8 @@
 """Context-intrinsic per-artifact validation and source compilation ordering.
 
 Validates individual artifact fields, refs, local edge uniqueness, source paths,
-Lean header imports, and deterministic intra-artifact Kahn compilation order,
-plus context artifact indexing.
+Lean header imports, and deterministic intra-artifact topological compilation
+order, plus context artifact indexing.
 
 Excludes all graph-level or context-dependent checks: edge-role compatibility
 across ``by_ref``, cycle detection across artifacts, scope merging, premise
@@ -11,6 +11,7 @@ propagation, and caller ``Observation`` inspection belong outside this module.
 
 import heapq
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from typing import Literal, assert_never
 
 from ..budget import Budget
@@ -22,6 +23,7 @@ from ._modules import (
     index_artifact_modules,
     is_library_module,
     is_reserved_root,
+    is_valid_utf8,
 )
 
 type IntrinsicCause = Literal[
@@ -42,48 +44,35 @@ class IntrinsicError:
 
 @dataclass(frozen=True, slots=True)
 class IntrinsicOk:
-    """Validated context-intrinsic metadata for a single artifact."""
+    """Computed context-intrinsic metadata for a single artifact.
 
-    toolchain: str
+    Stores only computed outputs rather than mirroring fields already available
+    on ``Artifact`` (such as ``toolchain``, ``dependencies``, ``assumptions``,
+    or ``target``).
+    """
+
     compilation_order: tuple[Source, ...]
     mod_to_folded: dict[str, str]
     external_needed: tuple[str, ...]
     has_reserved_external: bool
-    dependencies: tuple[Ref, ...]
-    assumptions: tuple[Ref, ...]
-    target: Ref | None
     all_edges: tuple[Ref, ...]
 
 
 type IntrinsicResult = IntrinsicOk | IntrinsicError
 
 
-def _valid_utf8(text: str) -> bool:
-    if text.isascii():
-        return True
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
 def valid_ref(value: str) -> bool:
     """Returns whether ``value`` is a well-formed, non-blank UTF-8 ``Ref``."""
     if not value or len(value) > MAX_REF_LEN or "\x00" in value or not value.strip():
         return False
-    return _valid_utf8(value)
+    return is_valid_utf8(value)
 
 
 def valid_nonblank(value: str) -> bool:
     """Returns whether ``value`` is non-blank UTF-8 without NUL bytes."""
     if not value or "\x00" in value or not value.strip():
         return False
-    return _valid_utf8(value)
-
-
-def _valid_refs(refs: tuple[Ref, ...]) -> bool:
-    return all(valid_ref(item) for item in refs)
+    return is_valid_utf8(value)
 
 
 def artifact_edges(
@@ -126,11 +115,19 @@ def index_artifacts(
     return by_ref, total_files
 
 
+def _has_valid_basic_fields(artifact: Artifact) -> bool:
+    if not valid_nonblank(artifact.toolchain) or not valid_nonblank(artifact.entrypoint):
+        return False
+    if not artifact.sources:
+        return False
+    return isinstance(artifact, Definition) or valid_nonblank(artifact.declaration)
+
+
 def _extract_edges(
     artifact: Artifact,
 ) -> tuple[tuple[Ref, ...], tuple[Ref, ...], Ref | None] | None:
     deps, assumps, target = artifact_edges(artifact)
-    if not _valid_refs(deps) or not _valid_refs(assumps):
+    if not all(valid_ref(item) for item in (*deps, *assumps)):
         return None
     if target is not None and not valid_ref(target):
         return None
@@ -157,76 +154,32 @@ def _check_local_edges(
     return tuple(ordered)
 
 
-def _add_local_edges(
-    mod: str,
-    imports: tuple[str, ...],
+def _topo_order(
     mod_to_src: dict[str, Source],
-    dependents: dict[str, list[str]],
-    indegree: dict[str, int],
-) -> bool:
-    src_path = mod_to_src[mod].path
-    for imp in imports:
-        if imp not in mod_to_src:
-            continue
-        if imp == mod:
-            return False
-        dep_path = mod_to_src[imp].path
-        dependents[dep_path].append(src_path)
-        indegree[src_path] += 1
-    return True
-
-
-def _release_dependents(
-    children: list[str],
-    indegree: dict[str, int],
-    heap: list[str],
-) -> None:
-    for nxt in children:
-        indegree[nxt] -= 1
-        if indegree[nxt] == 0:
-            heapq.heappush(heap, nxt)
-
-
-def _drain_kahn_heap(
-    heap: list[str],
-    dependents: dict[str, list[str]],
-    indegree: dict[str, int],
-    path_to_src: dict[str, Source],
-) -> list[Source]:
+    mod_imports: dict[str, tuple[str, ...]],
+) -> tuple[Source, ...] | None:
+    if len(mod_to_src) == 1:
+        mod, src = next(iter(mod_to_src.items()))
+        return None if mod in mod_imports[mod] else (src,)
+    path_to_src = {src.path: src for src in mod_to_src.values()}
+    sorter: TopologicalSorter[str] = TopologicalSorter()
+    for mod, src in mod_to_src.items():
+        local_deps = [mod_to_src[imp].path for imp in mod_imports[mod] if imp in mod_to_src]
+        sorter.add(src.path, *local_deps)
+    try:
+        sorter.prepare()
+    except CycleError:
+        return None
+    heap = list(sorter.get_ready())
+    heapq.heapify(heap)
     order: list[Source] = []
     while heap:
         path = heapq.heappop(heap)
         order.append(path_to_src[path])
-        _release_dependents(dependents[path], indegree, heap)
-    return order
-
-
-def _kahn_order(
-    mod_to_src: dict[str, Source],
-    mod_imports: dict[str, tuple[str, ...]],
-) -> tuple[Source, ...] | None:
-    path_to_src = {src.path: src for src in mod_to_src.values()}
-    indegree: dict[str, int] = {src.path: 0 for src in mod_to_src.values()}
-    dependents: dict[str, list[str]] = {src.path: [] for src in mod_to_src.values()}
-    for mod, imports in mod_imports.items():
-        if not _add_local_edges(mod, imports, mod_to_src, dependents, indegree):
-            return None
-    heap = [path for path, deg in indegree.items() if deg == 0]
-    heapq.heapify(heap)
-    order = _drain_kahn_heap(heap, dependents, indegree, path_to_src)
-    return tuple(order) if len(order) == len(mod_to_src) else None
-
-
-def _read_basic_fields(
-    artifact: Artifact,
-) -> tuple[str, str, tuple[Source, ...]] | None:
-    if not valid_nonblank(artifact.toolchain) or not valid_nonblank(artifact.entrypoint):
-        return None
-    if not artifact.sources:
-        return None
-    if not isinstance(artifact, Definition) and not valid_nonblank(artifact.declaration):
-        return None
-    return artifact.toolchain, artifact.entrypoint, artifact.sources
+        sorter.done(path)
+        for ready in sorter.get_ready():
+            heapq.heappush(heap, ready)
+    return tuple(order)
 
 
 def _collect_external_imports(
@@ -263,38 +216,32 @@ def _scan_artifact_imports(
 
 def compute_intrinsic(ref: Ref, artifact: Artifact, budget: Budget) -> IntrinsicResult:
     """Validates one artifact's context-intrinsic properties and compilation order."""
-    fields = _read_basic_fields(artifact)
     edges = _extract_edges(artifact)
-    if fields is None or edges is None:
+    if not _has_valid_basic_fields(artifact) or edges is None:
         return IntrinsicError("invalid_artifact")
-    toolchain, entrypoint, sources = fields
     deps, assumps, target = edges
     try:
-        mod_to_src, mod_to_folded = index_artifact_modules(sources)
+        mod_to_src, mod_to_folded = index_artifact_modules(artifact.sources)
     except ModuleError as err:
         return IntrinsicError(err.cause)
-    if not any(src.path == entrypoint for src in mod_to_src.values()):
+    if not any(src.path == artifact.entrypoint for src in mod_to_src.values()):
         return IntrinsicError("invalid_artifact")
     all_edges = _check_local_edges(ref, deps, assumps, target)
     if all_edges is None:
         return IntrinsicError("invalid_edge")
     try:
         mod_imports, external_needed, has_reserved = _scan_artifact_imports(
-            mod_to_src, toolchain, budget
+            mod_to_src, artifact.toolchain, budget
         )
     except _imports.HeaderError as err:
         return IntrinsicError(err.cause)
-    order = _kahn_order(mod_to_src, mod_imports)
+    order = _topo_order(mod_to_src, mod_imports)
     if order is None:
         return IntrinsicError("cycle")
     return IntrinsicOk(
-        toolchain=toolchain,
         compilation_order=order,
         mod_to_folded=mod_to_folded,
         external_needed=external_needed,
         has_reserved_external=has_reserved,
-        dependencies=deps,
-        assumptions=assumps,
-        target=target,
         all_edges=all_edges,
     )

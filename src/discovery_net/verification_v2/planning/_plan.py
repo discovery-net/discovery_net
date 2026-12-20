@@ -33,6 +33,7 @@ from ._intrinsic import (
     IntrinsicError,
     IntrinsicOk,
     IntrinsicResult,
+    artifact_edges,
     compute_intrinsic,
     index_artifacts,
     safe_raw_edges,
@@ -141,20 +142,20 @@ def _valid_target_role(artifact: Artifact, target_art: Artifact) -> bool:
 
 def _check_edge_roles(
     artifact: Artifact,
-    intrinsic: IntrinsicOk,
     by_ref: dict[Ref, Artifact],
 ) -> bool:
-    for dep in intrinsic.dependencies:
+    deps, assumps, target = artifact_edges(artifact)
+    for dep in deps:
         target_art = by_ref.get(dep)
         if target_art is not None and not _valid_dep_role(artifact, target_art):
             return False
-    for assump in intrinsic.assumptions:
+    for assump in assumps:
         target_art = by_ref.get(assump)
         if target_art is not None and not isinstance(target_art, Claim | Axiom):
             return False
-    if intrinsic.target is None:
+    if target is None:
         return True
-    target_art = by_ref.get(intrinsic.target)
+    target_art = by_ref.get(target)
     return target_art is None or _valid_target_role(artifact, target_art)
 
 
@@ -368,7 +369,7 @@ class _ExtendRun:
         if isinstance(intrinsic, IntrinsicError):
             self.pending_dag[ref] = _DagInvalid(ref, intrinsic.cause)
             return PlanningFailure(ref, "invalid", intrinsic.cause, ())
-        if not _check_edge_roles(art, intrinsic, self.plan._by_ref):
+        if not _check_edge_roles(art, self.plan._by_ref):
             self.pending_dag[ref] = _DagInvalid(ref, "invalid_edge")
             return PlanningFailure(ref, "invalid", "invalid_edge", ())
         self.visit_state[ref] = _Visit.VISITING
@@ -413,13 +414,16 @@ class _ExtendRun:
             return pending.closure_size
         return self.local_missing[ref].closure_size
 
-    def _build_node_scope(self, ref: Ref, intrinsic: IntrinsicOk) -> ScopeHandle:
+    def _build_node_scope(self, artifact: Artifact, intrinsic: IntrinsicOk) -> ScopeHandle:
         layout = self.plan._layout
         by_ref = self.plan._by_ref
-        self_trie = build_self_trie(intrinsic.mod_to_folded, ref, layout, budget=self.budget)
+        self_trie = build_self_trie(
+            intrinsic.mod_to_folded, artifact.ref, layout, budget=self.budget
+        )
         imp_strict = None
         open_imports = False
-        for edge in (*intrinsic.dependencies, *intrinsic.assumptions):
+        deps, assumps, _ = artifact_edges(artifact)
+        for edge in (*deps, *assumps):
             if edge not in by_ref:
                 open_imports = True
                 continue
@@ -441,20 +445,20 @@ class _ExtendRun:
                 return False
         return True
 
-    def _build_node_premises(self, artifact: Artifact, intrinsic: IntrinsicOk) -> tuple[Ref, ...]:
+    def _build_node_premises(self, artifact: Artifact) -> tuple[Ref, ...]:
         if not isinstance(artifact, Proof | Refutation):
             return ()
         by_ref = self.plan._by_ref
         parents: list[tuple[Ref, ...]] = []
         seen_ids: set[int] = set()
-        for dep in intrinsic.dependencies:
+        for dep in artifact.dependencies:
             if dep not in by_ref:
                 continue
             prem = self._child_premises(dep)
             if prem and id(prem) not in seen_ids:
                 seen_ids.add(id(prem))
                 parents.append(prem)
-        direct = [ref for ref in intrinsic.assumptions if ref in by_ref]
+        direct = [ref for ref in artifact.assumptions if ref in by_ref]
         if not parents and not direct:
             return ()
         if len(parents) == 1 and not direct:
@@ -489,15 +493,17 @@ class _ExtendRun:
 
     def _finish_frame(self, frame: _Frame) -> PlanningFailure | None:
         ref = frame.ref
+        artifact = frame.artifact
         intrinsic = frame.intrinsic
         by_ref = self.plan._by_ref
         for edge in intrinsic.all_edges:
-            if edge in by_ref and self._child_toolchain(edge) != intrinsic.toolchain:
+            if edge in by_ref and self._child_toolchain(edge) != artifact.toolchain:
                 self.pending_dag[ref] = _DagInvalid(ref, "invalid_edge")
                 return PlanningFailure(ref, "invalid", "invalid_edge", ())
+        _, _, target = artifact_edges(artifact)
         try:
-            scope = self._build_node_scope(ref, intrinsic)
-            self._check_comparison_scope(intrinsic.target, scope)
+            scope = self._build_node_scope(artifact, intrinsic)
+            self._check_comparison_scope(target, scope)
         except ModuleError as err:
             self.pending_dag[ref] = _DagInvalid(ref, err.cause)
             return PlanningFailure(ref, "invalid", err.cause, ())
@@ -509,23 +515,24 @@ class _ExtendRun:
 
     def _store_validated_node(self, frame: _Frame, scope: ScopeHandle) -> None:
         ref = frame.ref
+        artifact = frame.artifact
         intrinsic = frame.intrinsic
         by_ref = self.plan._by_ref
-        premises = self._build_node_premises(frame.artifact, intrinsic)
+        premises = self._build_node_premises(artifact)
         present_sizes = sum(self._child_closure_size(e) for e in intrinsic.all_edges if e in by_ref)
         closure_size = min(len(by_ref), 1 + present_sizes)
         min_missing = self._min_missing_edge(intrinsic)
         if min_missing is not None:
-            dm = _DagMissing(min_missing, scope, premises, intrinsic.toolchain, closure_size)
+            dm = _DagMissing(min_missing, scope, premises, artifact.toolchain, closure_size)
             self.local_missing[ref] = dm
             self.pending_dag[ref] = dm
             return
-        job = PlannedJob(frame.artifact, intrinsic.compilation_order, premises)
+        job = PlannedJob(artifact, intrinsic.compilation_order, premises)
         self.pending_committed[ref] = _CommittedNode(
             job=job,
             scope=scope,
             children=intrinsic.all_edges,
-            toolchain=intrinsic.toolchain,
+            toolchain=artifact.toolchain,
             closure_size=closure_size,
         )
         self.pending_order.append(ref)

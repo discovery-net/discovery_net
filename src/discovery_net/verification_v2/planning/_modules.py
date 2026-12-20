@@ -17,8 +17,9 @@ type ModuleCause = Literal["invalid_artifact", "module_collision"]
 
 MAX_REF_LEN: Final[int] = 512
 _RADIX_BITS: Final[int] = 4
+_RADIX_MASK: Final[int] = (1 << _RADIX_BITS) - 1
 _MIN_ROOT_SHIFT: Final[int] = 12
-_MIN_SHIFT_CAPACITY: Final[int] = 65_536
+_MIN_SHIFT_CAPACITY: Final[int] = 1 << (_MIN_ROOT_SHIFT + _RADIX_BITS)
 _LONG_PATH_CHARGE_DIVISOR: Final[int] = 1024
 _DEFAULT_LIBRARY_ROOTS: Final[frozenset[str]] = frozenset({"Init", "Std"})
 _TOOLCHAIN_LIBRARY_ROOTS: Final[dict[str, frozenset[str]]] = {}
@@ -67,13 +68,8 @@ class ModuleLayout:
         path = src.path
         if len(path) > MAX_REF_LEN:
             budget.charge(len(path) // _LONG_PATH_CHARGE_DIVISOR)
-        if not path.endswith(".lean") or "\x00" in path or "\\" in path:
+        if not path.endswith(".lean") or "\x00" in path or "\\" in path or not is_valid_utf8(path):
             return None
-        if not path.isascii():
-            try:
-                path.encode("utf-8")
-            except UnicodeEncodeError:
-                return None
         return folded_name(path[:-5].replace("/", "."))
 
     @classmethod
@@ -105,10 +101,7 @@ class ModuleLayout:
         if count <= _MIN_SHIFT_CAPACITY:
             root_shift = _MIN_ROOT_SHIFT
         else:
-            root_shift = max(
-                _MIN_ROOT_SHIFT,
-                ((count - 1).bit_length() - 1) // _RADIX_BITS * _RADIX_BITS,
-            )
+            root_shift = ((count - 1).bit_length() - 1) // _RADIX_BITS * _RADIX_BITS
         return cls(fids=fids, shared_names=frozenset(shared_names), root_shift=root_shift)
 
 
@@ -120,6 +113,17 @@ class ScopeHandle:
     imp_strict: _Node | None
     imp_full: _Node | None
     open_imports: bool
+
+
+def is_valid_utf8(text: str) -> bool:
+    """Returns whether ``text`` encodes cleanly as UTF-8 (contains no lone surrogates)."""
+    if text.isascii():
+        return True
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def folded_name(text: str) -> str:
@@ -146,13 +150,8 @@ def path_to_module(path: str) -> str:
         ModuleError: With ``invalid_artifact`` if ``path`` violates POSIX, UTF-8,
             Lean identifier, or reserved-root rules.
     """
-    if "\x00" in path or "\\" in path or not path.endswith(".lean"):
+    if "\x00" in path or "\\" in path or not path.endswith(".lean") or not is_valid_utf8(path):
         raise ModuleError("invalid_artifact")
-    if not path.isascii():
-        try:
-            path.encode("utf-8")
-        except UnicodeEncodeError as err:
-            raise ModuleError("invalid_artifact") from err
     stem = path[:-5]
     if not stem or "." in stem:
         raise ModuleError("invalid_artifact")
@@ -201,10 +200,10 @@ def _merge_two_leaves(a: _Leaf, b: _Leaf, shift: int) -> _Node:
 
 
 def _split_leaves(a: _Leaf, b: _Leaf, shift: int) -> _Branch:
-    na = (a.fid >> shift) & 0xF
-    nb = (b.fid >> shift) & 0xF
+    na = (a.fid >> shift) & _RADIX_MASK
+    nb = (b.fid >> shift) & _RADIX_MASK
     if na == nb:
-        child = _split_leaves(a, b, shift - 4)
+        child = _split_leaves(a, b, shift - _RADIX_BITS)
         bit = 1 << na
         return _Branch(bit, bit if child.shared_bitmap else 0, (child,))
     ba = 1 << na
@@ -219,11 +218,11 @@ def _insert_leaf(node: _Node | None, leaf: _Leaf, shift: int) -> _Node:
         return leaf
     if isinstance(node, _Leaf):
         return _merge_two_leaves(node, leaf, shift)
-    bit = 1 << ((leaf.fid >> shift) & 0xF)
+    bit = 1 << ((leaf.fid >> shift) & _RADIX_MASK)
     idx = (node.bitmap & (bit - 1)).bit_count()
     if node.bitmap & bit:
         old_child = node.children[idx]
-        new_child = _insert_leaf(old_child, leaf, shift - 4)
+        new_child = _insert_leaf(old_child, leaf, shift - _RADIX_BITS)
         if new_child is old_child:
             return node
         children = (*node.children[:idx], new_child, *node.children[idx + 1 :])
@@ -266,7 +265,7 @@ def _merge_branches(a: _Branch, b: _Branch, shift: int, budget: Budget) -> _Bran
         in_a = bool(a.bitmap & bit)
         in_b = bool(b.bitmap & bit)
         if in_a and in_b:
-            child = _merge_nodes(a.children[ia], b.children[ib], shift - 4, budget)
+            child = _merge_nodes(a.children[ia], b.children[ib], shift - _RADIX_BITS, budget)
             ia += 1
             ib += 1
         elif in_a:
@@ -318,12 +317,12 @@ def merge_tries(
 def _check_leaf_against_branch(leaf: _Leaf, branch: _Branch, shift: int, budget: Budget) -> None:
     if not leaf.is_shared:
         return
-    bit = 1 << ((leaf.fid >> shift) & 0xF)
+    bit = 1 << ((leaf.fid >> shift) & _RADIX_MASK)
     if not (branch.shared_bitmap & bit):
         return
     budget.charge(1)
     idx = (branch.bitmap & (bit - 1)).bit_count()
-    _check_nodes(leaf, branch.children[idx], shift - 4, budget)
+    _check_nodes(leaf, branch.children[idx], shift - _RADIX_BITS, budget)
 
 
 def _check_branches(a: _Branch, b: _Branch, shift: int, budget: Budget) -> None:
@@ -336,7 +335,7 @@ def _check_branches(a: _Branch, b: _Branch, shift: int, budget: Budget) -> None:
         overlap ^= bit
         ia = (a.bitmap & (bit - 1)).bit_count()
         ib = (b.bitmap & (bit - 1)).bit_count()
-        _check_nodes(a.children[ia], b.children[ib], shift - 4, budget)
+        _check_nodes(a.children[ia], b.children[ib], shift - _RADIX_BITS, budget)
 
 
 def _check_nodes(a: _Node, b: _Node, shift: int, budget: Budget) -> None:
@@ -379,9 +378,9 @@ def has_module(node: _Node | None, layout: ModuleLayout, mod_name: str) -> bool:
         return False
     shift = layout.root_shift
     while isinstance(node, _Branch):
-        bit = 1 << ((fid >> shift) & 0xF)
+        bit = 1 << ((fid >> shift) & _RADIX_MASK)
         if not (node.bitmap & bit):
             return False
         node = node.children[(node.bitmap & (bit - 1)).bit_count()]
-        shift -= 4
+        shift -= _RADIX_BITS
     return node.fid == fid and node.module == mod_name
