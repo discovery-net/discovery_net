@@ -759,3 +759,77 @@ def merge_with_inner_helper(a: Node, b: Node) -> int:
             return 3
 """
     assert not list(diagnostics(allowed))
+
+
+def test_dn016_warns_on_god_class_private_methods_and_slots() -> None:
+    many_private_methods = "class Blob:\n" + "".join(
+        f"    def _step_{i}(self) -> None: pass\n" for i in range(16)
+    )
+    [(line, msg)] = diagnostics(many_private_methods)
+    assert line == 1
+    assert msg.startswith("warning DN016 Blob has 16 methods")
+
+    many_slots = (
+        "class TooManySlots:\n    __slots__ = (" + ", ".join(f"'f{i}'" for i in range(13)) + ")\n"
+    )
+    [(line2, msg2)] = diagnostics(many_slots)
+    assert line2 == 1
+    assert msg2.startswith("warning DN016 TooManySlots has 0 methods, 13 attributes")
+
+    many_init_attrs = "class TooManyInitAttrs:\n    def __init__(self) -> None:\n" + "".join(
+        f"        self.f{i} = {i}\n" for i in range(13)
+    )
+    [(line3, msg3)] = diagnostics(many_init_attrs)
+    assert line3 == 1
+    assert "13 attributes" in msg3
+
+
+def test_dn016_warns_on_class_span_and_respects_lint_reason_and_skips() -> None:
+    long_class = "class Tall:\n" + "    x = 1\n" * 250
+    [(line, msg)] = diagnostics(long_class)
+    assert line == 1
+    assert msg.startswith("warning DN016 Tall")
+
+    justified = "# lint-reason: cohesive state machine\n@dataclass\n" + long_class
+    assert not list(diagnostics(justified))
+
+    assert not list(diagnostics(long_class, path=Path("tests/test_big.py")))
+    assert not list(diagnostics(long_class, path=Path("benchmarks/big_bench.py")))
+    assert not list(diagnostics(long_class, path=Path("src/pkg/stub.pyi")))
+
+
+def test_dn017_warns_on_oversized_module_and_respects_lint_reason_and_skips() -> None:
+    many_fns = "".join(f"def _f{i}() -> int:\n    return {i}\n" for i in range(21))
+    [(line, msg)] = diagnostics(many_fns)
+    assert line == 1
+    assert msg.startswith("warning DN017 module spans")
+    assert "21 top-level functions" in msg
+
+    long_mod = '"""Long."""\n' + "x = 1\n" * 500
+    [(line2, msg2)] = diagnostics(long_mod)
+    assert line2 == 1
+    assert msg2.startswith("warning DN017 module spans 501 lines")
+
+    justified = '"""Long."""\n# lint-reason: generated lookup tables\n' + "x = 1\n" * 500
+    assert not list(diagnostics(justified))
+
+    assert not list(diagnostics(many_fns, path=Path("tests/test_many.py")))
+    assert not list(diagnostics(many_fns, path=Path("benchmarks/many_bench.py")))
+    assert not list(diagnostics(many_fns, path=Path("src/pkg/stub.pyi")))
+
+
+@pytest.mark.usefixtures("checkout")
+def test_dn016_and_dn017_are_advisory_and_do_not_block_lint(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    path = Path("src/big.py")
+    path.parent.mkdir(parents=True)
+    body = '"""Big module."""\n\n\n' + "".join(
+        f"def f{i}() -> int:\n    return {i}\n\n\n" for i in range(21)
+    )
+    body += "class Blob:\n    __slots__ = (" + ", ".join(f'"a{i}"' for i in range(13)) + ")\n"
+    path.write_text(body)
+    assert lint([path]) == 0
+    output = capfd.readouterr().out
+    assert "warning DN016 Blob" in output
+    assert "warning DN017 module" in output
