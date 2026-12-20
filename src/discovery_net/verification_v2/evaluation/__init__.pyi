@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
-from ..contracts import Derivation, Observation, Ref, VerificationRequest
+from ..models import Derivation, Observation, Ref, VerificationRequest
 
 class Evaluator:
     """Pure mathematical evaluator over a fixed snapshot of local observations.

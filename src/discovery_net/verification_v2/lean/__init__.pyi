@@ -1,5 +1,5 @@
-"""Namespace reserved for the Lean 4 execution backend.
+"""Namespace reserved for the Lean 4 artifact checker backend.
 
-Implements ``evidence.ports.Execution``, encapsulating Lean compilation,
+Implements ``checking.backends.ArtifactChecker``, encapsulating Lean compilation,
 process confinement, artifact validation, and independent kernel replay.
 """

@@ -1,13 +1,13 @@
-"""Execution and storage protocol boundaries consumed by the evidence layer."""
+"""Checker and storage protocol boundaries consumed by the checking layer."""
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, NewType, Protocol
 
-from ..contracts import Artifact, Checked, LocalOutcome, Ref, Rejected, Source
-from ..resources import Budget
+from ..budget import Budget
+from ..models import Artifact, Checked, LocalOutcome, Ref, Rejected, Source
 
-EvidenceKey = NewType("EvidenceKey", bytes)
+CheckKey = NewType("CheckKey", bytes)
 """Canonical digest of an artifact, its exact input bindings, and policy."""
 
 Bundle = NewType("Bundle", bytes)
@@ -31,7 +31,7 @@ class Binding:
 
 @dataclass(frozen=True, slots=True)
 class CheckRequest:
-    """Self-contained local check request passed to an execution backend.
+    """Self-contained local check request passed to an artifact checker backend.
 
     Attributes:
         artifact: Immutable artifact record to compile or replay.
@@ -45,7 +45,7 @@ class CheckRequest:
 
 @dataclass(frozen=True, slots=True)
 class CheckResult:
-    """Outcome returned by an execution backend for a single check request.
+    """Outcome returned by an artifact checker backend for a single check request.
 
     Attributes:
         outcome: Local check outcome (checked, rejected, or incomplete).
@@ -55,8 +55,8 @@ class CheckResult:
     outcome: LocalOutcome
     bundle: Bundle | None
 
-class Execution(Protocol):
-    """Backend interface for compiling and kernel-checking a single bound job."""
+class ArtifactChecker(Protocol):
+    """Backend interface for compiling and kernel-checking a single bound artifact."""
 
     def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult:
         """Compiles sources from scratch and verifies the resulting declarations."""
@@ -79,7 +79,7 @@ class Record:
 
 @dataclass(frozen=True, slots=True)
 class Dispute:
-    """Two conflicting conclusive records observed for the same evidence key.
+    """Two conflicting conclusive records observed for the same check key.
 
     Attributes:
         first: Previously retained record for the key.
@@ -89,14 +89,14 @@ class Dispute:
     first: Record
     second: Record
 
-class EvidenceStore(Protocol):
+class CheckStore(Protocol):
     """Storage interface for retaining conclusive check records and disputes."""
 
     def pin(
-        self, key: EvidenceKey, *, budget: Budget
+        self, key: CheckKey, *, budget: Budget
     ) -> AbstractContextManager[Record | Dispute | None]:
         """Looks up ``key`` and protects any existing entry from eviction until exit."""
         ...
-    def commit(self, key: EvidenceKey, record: Record, *, budget: Budget) -> Record | Dispute:
+    def commit(self, key: CheckKey, record: Record, *, budget: Budget) -> Record | Dispute:
         """Atomically stores ``record`` or records a ``Dispute`` on contradiction."""
         ...

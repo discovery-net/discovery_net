@@ -4,9 +4,9 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from ..contracts import Derivation, Mode, VerificationRequest
+from ..budget import Limits
 from ..evaluation import AssessmentResult, DerivationResult
-from ..resources import Limits
+from ..models import Derivation, Mode, VerificationRequest
 
 @dataclass(frozen=True, slots=True)
 class InvalidRequest:

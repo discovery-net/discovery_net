@@ -129,11 +129,11 @@ class BudgetExceeded(Exception):
     cause: Literal["work", "transient_bytes", "deadline", "cancelled"]
 ```
 
-### Example 4: Dependency-Inverted Port Protocol
+### Example 4: Dependency-Inverted Backend Protocol
 
 **Bad** — negative exclusion list and imperative bullet:
 ```python
-class Execution(Protocol):
+class ArtifactChecker(Protocol):
     """Check one bound job. Search and persistence are outside this capability."""
 
     def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult: ...
@@ -144,8 +144,8 @@ class Execution(Protocol):
 
 **Good** — defines the capability positively and gives every method a clear contract:
 ```python
-class Execution(Protocol):
-    """Backend interface for compiling and kernel-checking a single bound job."""
+class ArtifactChecker(Protocol):
+    """Backend interface for compiling and kernel-checking a single bound artifact."""
 
     def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CheckResult:
         """Compiles sources from scratch and verifies the resulting declarations."""

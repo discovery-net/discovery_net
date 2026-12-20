@@ -10,8 +10,8 @@ Only the Python standard library and this package belong in the verifier's impor
 
 ## Verifying a claim and checking a derivation
 
-Callers enter `engine.operation()` to obtain a scoped [`Verifier`](engine/__init__.pyi).
-The engine uses the internal [`Evaluator`](evaluation/__init__.pyi) to reason over a
+Callers enter `engine.operation()` to obtain a scoped [`Verifier`](runtime/__init__.pyi).
+The runtime uses the internal [`Evaluator`](evaluation/__init__.pyi) to reason over a
 fixed snapshot of observations.
 
 - `verify(request)` uses `assess(request)` to return an `AssessmentResult`.
@@ -34,32 +34,33 @@ can leave the outcome unsettled even when no further checks can run.
 
 | Owner | Responsibility | First independent example |
 | --- | --- | --- |
-| [Engine](engine/__init__.pyi) | Own exclusive execution, search, retries and the lifetime of one operation. | Two calls inside one operation share one budget and one exclusive run slot. |
-| [Budget](resources.pyi) | Account for cumulative work and live reservations across calls. | Spending 10 units and failing after another 60 leaves at most 30 of 100. |
+| [Models](models.pyi) | Define immutable graph inputs, derivations and local check outcomes. | Removing a proof from `VerificationContext` changes the graph independently of cached records. |
+| [Runtime](runtime/__init__.pyi) | Own exclusive execution, search, retries and the lifetime of one operation. | Two calls inside one operation share one budget and one exclusive run slot. |
+| [Budget](budget.pyi) | Account for cumulative work and live reservations across calls. | Spending 10 units and failing after another 60 leaves at most 30 of 100. |
 | [Planning](planning/__init__.pyi) | Resolve prerequisites, comparison scopes, source order and inherited premises. | If A imports Z, compile Z first regardless of input order. |
+| [Checking](checking/__init__.pyi) | Resolve cached results, enforce replay/rebuild policy and preserve disputes. | Replay preserves a disputed parent and invokes no compiler. |
 | [Evaluation](evaluation/__init__.pyi) | Assess the root and check the selected derivation independently. Keep inference private. | A defeated premise invalidates the cited derivation even when another proof succeeds. |
-| [Evidence](evidence/__init__.pyi) | Bind the selected set once, decide eligibility and reconcile disagreements. | Replay preserves a disputed parent and invokes no compiler. |
-| [Lean](lean/__init__.pyi) | Implement `Execution`. Keep isolation, compilation and independent validation private. | A compiled proof of a different proposition fails its binding. |
-| [Storage](storage/__init__.pyi) | Implement `EvidenceStore`. Retain records and pins under a finite allowance. | A second conflicting result preserves both observations. |
+| [Lean](lean/__init__.pyi) | Implement `ArtifactChecker`. Keep isolation, compilation and independent validation private. | A compiled proof of a different proposition fails its binding. |
+| [Storage](storage/__init__.pyi) | Implement `CheckStore`. Retain records and pins under a finite allowance. | A second conflicting result preserves both observations. |
 
 ## Handing work between modules
 
-1. The engine admits an operation before expensive preparation. One budget covers
-   planning, evaluation and evidence acquisition. A probe includes its prerequisites.
-   Exhaustion of the enclosing operation stops further dispatch.
-2. The engine selects work within the supplied context. Planning supplies the
+1. The runtime opens an exclusive operation before expensive preparation. One budget
+   covers planning, checking and evaluation. A probe includes its prerequisites.
+   Exhaustion of the enclosing operation stops further checks.
+2. The runtime selects work within the supplied context. Planning supplies the
    mandatory jobs in order. Metadata inspection costs work even if a candidate
    cannot run.
-3. Evidence resolves each planned job against exact prerequisite bindings. A cache
+3. Checking resolves each planned job against exact prerequisite bindings. A cache
    hit, missing binding or recorded dispute returns immediately without running the
-   execution backend. Otherwise, Evidence compiles or replays through `Execution`
+   checker backend. Otherwise, Checking compiles or replays through `ArtifactChecker`
    and records any contradiction against the pinned baseline.
-4. The evaluator then reconsiders the question over the updated observations.
+4. Evaluation then reconsiders the question over the updated observations.
    Removing a proof from the context removes its support even if the store still
    contains its record.
 
-[Execution and storage interfaces](evidence/ports.pyi) belong to their consumer.
-The engine binds trusted implementations to its operation. Callers supply no
+[Checker and storage backend interfaces](checking/backends.pyi) belong to their consumer.
+The runtime binds trusted implementations to its operation. Callers supply no
 capabilities in their requests. The Lean and storage packages reserve names for
 future adapters. Bundle layout, durable schemas and production assurance remain open.
 

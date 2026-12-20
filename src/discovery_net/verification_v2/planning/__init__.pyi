@@ -4,8 +4,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from ..contracts import Artifact, Observation, Ref, Source, VerificationContext
-from ..resources import Budget
+from ..budget import Budget
+from ..models import Artifact, Observation, Ref, Source, VerificationContext
 
 @dataclass(frozen=True, slots=True)
 class PlannedJob:
