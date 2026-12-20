@@ -57,11 +57,11 @@ class Limits:
     seconds: float
 
     def __post_init__(self) -> None:
-        if type(self.work) is not int or self.work <= 0:
+        if isinstance(self.work, bool) or self.work <= 0:
             raise ValueError("work must be a positive int")
-        if type(self.transient_bytes) is not int or self.transient_bytes <= 0:
+        if isinstance(self.transient_bytes, bool) or self.transient_bytes <= 0:
             raise ValueError("transient_bytes must be a positive int")
-        if type(self.seconds) not in (int, float) or not 0 < self.seconds <= float_info.max:
+        if isinstance(self.seconds, bool) or not 0 < self.seconds <= float_info.max:
             raise ValueError("seconds must be a finite positive number")
         object.__setattr__(self, "seconds", float(self.seconds))
 
@@ -80,9 +80,9 @@ class BudgetExceeded(Exception):
     __slots__ = ("_cause", "_scope")
 
     def __init__(self, scope: Scope, cause: Cause) -> None:
-        if type(scope) is not str or scope not in _SCOPE_RANK:
+        if scope not in _SCOPE_RANK:
             raise ValueError(f"invalid scope: {scope!r}")
-        if type(cause) is not str or cause not in _CAUSES:
+        if cause not in _CAUSES:
             raise ValueError(f"invalid cause: {cause!r}")
         self._scope: Scope = scope
         self._cause: Cause = cause
@@ -176,8 +176,6 @@ class Budget:
     __slots__ = ("_clock", "_earliest_deadline", "_lock", "_scope", "_scopes")
 
     def __init__(self, limits: Limits, *, _clock: Callable[[], float] = monotonic) -> None:
-        if type(limits) is not Limits:
-            raise TypeError("limits must be a Limits instance")
         root = _Scope(
             name="operation",
             work_limit=limits.work,
@@ -221,10 +219,10 @@ class Budget:
         Charged work is cumulative and is never refunded if a later step fails.
 
         Raises:
-            ValueError: If ``work`` is negative or not an ``int``.
+            ValueError: If ``work`` is negative or a ``bool``.
             BudgetExceeded: If a deadline elapsed or ``work`` exceeds a ceiling.
         """
-        if type(work) is not int or work < 0:
+        if isinstance(work, bool) or work < 0:
             raise ValueError("work must be a non-negative int")
         if work == 0:
             self.check()
@@ -238,12 +236,12 @@ class Budget:
         Bytes are acquired when entering the ``with`` block and released on exit.
 
         Raises:
-            ValueError: If ``transient_bytes`` is negative or not an ``int``.
+            ValueError: If ``transient_bytes`` is negative or a ``bool``.
             BudgetExceeded: Upon entering, if a deadline elapsed or live bytes
                 would exceed a ceiling.
             RuntimeError: Upon entering the returned context manager more than once.
         """
-        if type(transient_bytes) is not int or transient_bytes < 0:
+        if isinstance(transient_bytes, bool) or transient_bytes < 0:
             raise ValueError("transient_bytes must be a non-negative int")
         return _Reservation(self, transient_bytes)
 
@@ -251,12 +249,9 @@ class Budget:
         """Returns a child budget tightened to ``limits`` that shares parent usage.
 
         Raises:
-            TypeError: If ``limits`` is not a ``Limits`` instance.
             ValueError: If ``scope`` is invalid or widens an enclosing scope.
         """
-        if type(limits) is not Limits:
-            raise TypeError("limits must be a Limits instance")
-        if type(scope) is not str or scope not in _CHILD_SCOPES:
+        if scope not in _CHILD_SCOPES:
             raise ValueError(f"invalid child scope: {scope!r}")
         if _SCOPE_RANK[scope] < _SCOPE_RANK[self._scope]:
             raise ValueError(f"cannot widen scope from {self._scope!r} to {scope!r}")

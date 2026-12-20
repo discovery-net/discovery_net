@@ -18,22 +18,6 @@ from discovery_net.verification_v2 import budget as budget_module
 from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
 
 
-class _IntSub(int):
-    pass
-
-
-class _FloatSub(float):
-    pass
-
-
-class _StrSub(str):
-    pass
-
-
-class _LimitsSub(Limits):
-    pass
-
-
 class _FakeClock:
     def __init__(self, initial: float = 100.0) -> None:
         self.now = initial
@@ -67,18 +51,18 @@ def test_limits_valid_normalizes_seconds_and_is_frozen_slotted() -> None:
 
 @pytest.mark.parametrize(
     "bad_work",
-    [0, -1, -100, True, False, 1.0, 1.5, "1", None, _IntSub(1)],
+    [0, -1, -100, True, False],
 )
-def test_limits_rejects_invalid_work(bad_work: Any) -> None:
+def test_limits_rejects_invalid_work(bad_work: int) -> None:
     with pytest.raises(ValueError, match="work"):
         Limits(work=bad_work, transient_bytes=64, seconds=1.0)
 
 
 @pytest.mark.parametrize(
     "bad_bytes",
-    [0, -1, -64, True, False, 1.0, "64", None, _IntSub(1)],
+    [0, -1, -64, True, False],
 )
-def test_limits_rejects_invalid_transient_bytes(bad_bytes: Any) -> None:
+def test_limits_rejects_invalid_transient_bytes(bad_bytes: int) -> None:
     with pytest.raises(ValueError, match="transient_bytes"):
         Limits(work=10, transient_bytes=bad_bytes, seconds=1.0)
 
@@ -98,13 +82,9 @@ def test_limits_rejects_invalid_transient_bytes(bad_bytes: Any) -> None:
         float("-inf"),
         10**400,
         int(sys.float_info.max) + 1,
-        "1.0",
-        None,
-        _IntSub(1),
-        _FloatSub(1.0),
     ],
 )
-def test_limits_rejects_invalid_seconds(bad_seconds: Any) -> None:
+def test_limits_rejects_invalid_seconds(bad_seconds: float) -> None:
     with pytest.raises(ValueError, match="seconds"):
         Limits(work=10, transient_bytes=64, seconds=bad_seconds)
 
@@ -117,18 +97,6 @@ def test_limits_accepts_extreme_finite_seconds() -> None:
     assert huge_float.seconds == sys.float_info.max
     assert type(huge_int.seconds) is float
     assert huge_int.seconds == sys.float_info.max
-
-
-@pytest.mark.parametrize(
-    "bad_limits",
-    [None, "limits", (10, 64, 1.0), _LimitsSub(work=10, transient_bytes=64, seconds=1.0)],
-)
-def test_budget_and_restrict_reject_non_limits(bad_limits: Any) -> None:
-    with pytest.raises(TypeError, match="Limits"):
-        Budget(bad_limits)
-    valid = Budget(Limits(work=10, transient_bytes=64, seconds=5.0))
-    with pytest.raises(TypeError, match="Limits"):
-        valid.restrict(bad_limits, scope="call")
 
 
 def test_budget_exceeded_contract_and_chaining() -> None:
@@ -162,14 +130,8 @@ def test_budget_exceeded_contract_and_chaining() -> None:
         ("operation", "cancelled"),
         ("operation", "memory"),
         ("operation", ""),
-        ("operation", 123),
-        ("operation", ["work"]),
-        ("operation", _StrSub("work")),
         ("root", "work"),
         ("cancelled", "work"),
-        (123, "work"),
-        (["operation"], "work"),
-        (_StrSub("operation"), "work"),
     ],
 )
 def test_budget_exceeded_rejects_invalid_and_cancelled(scope: Any, cause: Any) -> None:
@@ -238,8 +200,8 @@ def test_charge_atomic_refusal_leaves_all_scopes_unchanged() -> None:
     root.charge(50)
 
 
-@pytest.mark.parametrize("bad_work", [-1, -10, True, False, 1.0, "1", None, _IntSub(1)])
-def test_charge_rejects_invalid_work(bad_work: Any) -> None:
+@pytest.mark.parametrize("bad_work", [-1, -10, True, False])
+def test_charge_rejects_invalid_work(bad_work: int) -> None:
     budget = Budget(Limits(work=10, transient_bytes=10, seconds=10.0), _clock=_FakeClock())
     with pytest.raises(ValueError, match="work"):
         budget.charge(bad_work)
@@ -338,8 +300,8 @@ def test_reserve_nested_partial_failure_leaves_outer_intact() -> None:
         pass
 
 
-@pytest.mark.parametrize("bad_bytes", [-1, -10, True, False, 1.0, "1", None, _IntSub(1)])
-def test_reserve_rejects_invalid_bytes_eagerly(bad_bytes: Any) -> None:
+@pytest.mark.parametrize("bad_bytes", [-1, -10, True, False])
+def test_reserve_rejects_invalid_bytes_eagerly(bad_bytes: int) -> None:
     budget = Budget(Limits(work=10, transient_bytes=10, seconds=10.0), _clock=_FakeClock())
     with pytest.raises(ValueError, match="transient_bytes"):
         budget.reserve(bad_bytes)
@@ -373,7 +335,7 @@ def test_restrict_valid_monotonic_transitions() -> None:
     _assert_exceeded(exc_info, "operation", "work")
 
 
-@pytest.mark.parametrize("bad_scope", ["operation", "root", "", 123, ["call"], _StrSub("call")])
+@pytest.mark.parametrize("bad_scope", ["operation", "root", ""])
 def test_restrict_rejects_invalid_scope_names(bad_scope: Any) -> None:
     root = Budget(Limits(work=10, transient_bytes=10, seconds=10.0), _clock=_FakeClock())
     with pytest.raises(ValueError, match="scope"):

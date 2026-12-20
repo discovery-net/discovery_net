@@ -12,17 +12,15 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Literal
+from typing import Final, Literal, assert_never
 
 from ..budget import Budget
 from ..models import (
     Artifact,
     Axiom,
-    Blocked,
     Checked,
     Claim,
     Definition,
-    Incomplete,
     LocalOutcome,
     Observation,
     Proof,
@@ -56,14 +54,9 @@ type IntrinsicCause = Literal[
     "module_collision",
 ]
 
-_ARTIFACT_TYPES: Final[tuple[type[object], ...]] = (Definition, Claim, Axiom, Proof, Refutation)
-_OUTCOME_TYPES: Final[tuple[type[object], ...]] = (Checked, Rejected, Blocked, Incomplete)
-_STATEMENT_TYPES: Final[tuple[type[object], ...]] = (Claim, Axiom)
-_WITNESS_DEP_TYPES: Final[tuple[type[object], ...]] = (Definition, Proof)
 _MAX_REF_LEN: Final[int] = 512
 _NODE_LIVE_BYTES: Final[int] = 256
 _COMMITTED_CHARGE_BATCH: Final[int] = 32
-_MISSING: Final[object] = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,42 +162,33 @@ def _valid_utf8(text: str) -> bool:
     return True
 
 
-def _valid_ref(value: object) -> bool:
-    if type(value) is not str:
-        return False
+def _valid_ref(value: str) -> bool:
     if not value or len(value) > _MAX_REF_LEN or "\x00" in value or not value.strip():
         return False
     return _valid_utf8(value)
 
 
-def _valid_nonblank(value: object) -> bool:
-    if type(value) is not str:
-        return False
+def _valid_nonblank(value: str) -> bool:
     if not value or "\x00" in value or not value.strip():
         return False
     return _valid_utf8(value)
 
 
-def _read_attr(obj: object, name: str) -> tuple[bool, object]:
-    try:
-        return True, getattr(obj, name)
-    except AttributeError:
-        return False, None
-
-
 def _safe_raw_edges(artifact: Artifact) -> tuple[Ref, ...]:
-    edges: list[Ref] = []
-    ok, deps = _read_attr(artifact, "dependencies")
-    if ok and type(deps) is tuple:
-        edges.extend(item for item in deps if _valid_ref(item))
-    if type(artifact) not in (Proof, Refutation):
-        return tuple(edges)
-    ok_a, assumptions = _read_attr(artifact, "assumptions")
-    if ok_a and type(assumptions) is tuple:
-        edges.extend(item for item in assumptions if _valid_ref(item))
-    ok_t, target = _read_attr(artifact, "target")
-    if ok_t and _valid_ref(target):
-        edges.append(target)  # type: ignore[arg-type]
+    edges = [item for item in artifact.dependencies if _valid_ref(item)]
+    match artifact:
+        case Proof(assumptions=assumptions, target=target):
+            edges.extend(item for item in assumptions if _valid_ref(item))
+            if target is not None and _valid_ref(target):
+                edges.append(target)
+        case Refutation(assumptions=assumptions, target=target):
+            edges.extend(item for item in assumptions if _valid_ref(item))
+            if _valid_ref(target):
+                edges.append(target)
+        case Definition() | Claim() | Axiom():
+            pass
+        case _:
+            assert_never(artifact)
     return tuple(edges)
 
 
@@ -214,27 +198,17 @@ def _index_artifacts(
     by_ref: dict[Ref, Artifact] = {}
     total_files = 0
     for item in artifacts:
-        if type(item) not in _ARTIFACT_TYPES:
-            raise TypeError("context.artifacts must contain exact Artifact instances")
-        ok, ref = _read_attr(item, "ref")
-        if not ok or not _valid_ref(ref):
+        if not _valid_ref(item.ref):
             raise ValueError("invalid artifact ref")
-        typed_ref: Ref = ref  # type: ignore[assignment]
-        if typed_ref in by_ref:
+        if item.ref in by_ref:
             raise ValueError("duplicate_ref")
-        by_ref[typed_ref] = item
-        ok_s, sources = _read_attr(item, "sources")
-        if ok_s and type(sources) is tuple:
-            total_files += len(sources)
+        by_ref[item.ref] = item
+        total_files += len(item.sources)
     return by_ref, total_files
 
 
-def _folded_source_path(src: object, budget: Budget) -> str | None:
-    if type(src) is not Source:
-        return None
-    ok_p, path = _read_attr(src, "path")
-    if not ok_p or type(path) is not str:
-        return None
+def _folded_source_path(src: Source, budget: Budget) -> str | None:
+    path = src.path
     if len(path) > _MAX_REF_LEN:
         budget.charge(len(path) // 1024)
     if not path.endswith(".lean") or "\x00" in path or "\\" in path or not _valid_utf8(path):
@@ -243,11 +217,8 @@ def _folded_source_path(src: object, budget: Budget) -> str | None:
 
 
 def _collect_artifact_folded(item: Artifact, budget: Budget) -> set[str]:
-    ok_s, sources = _read_attr(item, "sources")
-    if not ok_s or type(sources) is not tuple:
-        return set()
     folded_set: set[str] = set()
-    for src in sources:
+    for src in item.sources:
         folded = _folded_source_path(src, budget)
         if folded is not None:
             folded_set.add(folded)
@@ -281,36 +252,31 @@ def _build_layout(artifacts: tuple[Artifact, ...], budget: Budget) -> ModuleLayo
     return ModuleLayout(fids=fids, shared_names=frozenset(shared_names), root_shift=root_shift)
 
 
-def _valid_ref_tuple(value: object) -> tuple[Ref, ...] | None:
-    if type(value) is not tuple:
-        return None
-    for item in value:
-        if not _valid_ref(item):
-            return None
-    return value
+def _valid_refs(refs: tuple[Ref, ...]) -> bool:
+    return all(_valid_ref(item) for item in refs)
 
 
 def _extract_edges(
     artifact: Artifact,
 ) -> tuple[tuple[Ref, ...], tuple[Ref, ...], Ref | None] | None:
-    ok_d, raw_deps = _read_attr(artifact, "dependencies")
-    deps = _valid_ref_tuple(raw_deps) if ok_d else None
-    if deps is None:
+    deps = artifact.dependencies
+    if not _valid_refs(deps):
         return None
-    if type(artifact) not in (Proof, Refutation):
-        return deps, (), None
-    ok_a, raw_assumps = _read_attr(artifact, "assumptions")
-    assumps = _valid_ref_tuple(raw_assumps) if ok_a else None
-    if assumps is None:
-        return None
-    ok_t, raw_target = _read_attr(artifact, "target")
-    if not ok_t:
-        return None
-    if type(artifact) is Refutation:
-        return (deps, assumps, raw_target) if _valid_ref(raw_target) else None  # type: ignore[return-value]
-    if raw_target is not None and not _valid_ref(raw_target):
-        return None
-    return deps, assumps, raw_target  # type: ignore[return-value]
+    match artifact:
+        case Definition() | Claim() | Axiom():
+            return deps, (), None
+        case Proof(assumptions=assumps, target=target):
+            if not _valid_refs(assumps):
+                return None
+            if target is not None and not _valid_ref(target):
+                return None
+            return deps, assumps, target
+        case Refutation(assumptions=assumps, target=target):
+            if not _valid_refs(assumps) or not _valid_ref(target):
+                return None
+            return deps, assumps, target
+        case _:
+            assert_never(artifact)
 
 
 def _check_local_edges(
@@ -396,20 +362,13 @@ def _kahn_order(
 def _read_basic_fields(
     artifact: Artifact,
 ) -> tuple[str, str, tuple[Source, ...]] | None:
-    ok_tc, toolchain = _read_attr(artifact, "toolchain")
-    ok_ep, entrypoint = _read_attr(artifact, "entrypoint")
-    ok_src, sources = _read_attr(artifact, "sources")
-    if not (ok_tc and ok_ep and ok_src):
+    if not _valid_nonblank(artifact.toolchain) or not _valid_nonblank(artifact.entrypoint):
         return None
-    if not _valid_nonblank(toolchain) or not _valid_nonblank(entrypoint):
+    if not artifact.sources:
         return None
-    if type(sources) is not tuple or not sources:
+    if not isinstance(artifact, Definition) and not _valid_nonblank(artifact.declaration):
         return None
-    if type(artifact) is not Definition:
-        ok_decl, decl = _read_attr(artifact, "declaration")
-        if not ok_decl or not _valid_nonblank(decl):
-            return None
-    return toolchain, entrypoint, sources  # type: ignore[return-value]
+    return artifact.toolchain, artifact.entrypoint, artifact.sources
 
 
 def _collect_external_imports(
@@ -485,62 +444,41 @@ def _compute_intrinsic(ref: Ref, artifact: Artifact, budget: Budget) -> _Intrins
     )
 
 
+def _valid_dep_role(artifact: Artifact, target_art: Artifact) -> bool:
+    if isinstance(artifact, Proof | Refutation):
+        return isinstance(target_art, Definition | Proof)
+    return isinstance(target_art, Definition)
+
+
+def _valid_target_role(artifact: Artifact, target_art: Artifact) -> bool:
+    if isinstance(artifact, Refutation):
+        return isinstance(target_art, Claim | Axiom)
+    return isinstance(target_art, Claim)
+
+
 def _check_edge_roles(
     artifact: Artifact,
     intrinsic: _IntrinsicOk,
     by_ref: dict[Ref, Artifact],
 ) -> bool:
-    art_type = type(artifact)
-    allowed_deps = _WITNESS_DEP_TYPES if art_type in (Proof, Refutation) else (Definition,)
     for dep in intrinsic.dependencies:
         target_art = by_ref.get(dep)
-        if target_art is not None and type(target_art) not in allowed_deps:
+        if target_art is not None and not _valid_dep_role(artifact, target_art):
             return False
     for assump in intrinsic.assumptions:
         target_art = by_ref.get(assump)
-        if target_art is not None and type(target_art) not in _STATEMENT_TYPES:
+        if target_art is not None and not isinstance(target_art, Claim | Axiom):
             return False
     if intrinsic.target is None:
         return True
     target_art = by_ref.get(intrinsic.target)
-    if target_art is None:
-        return True
-    allowed_target = _STATEMENT_TYPES if art_type is Refutation else (Claim,)
-    return type(target_art) in allowed_target
+    return target_art is None or _valid_target_role(artifact, target_art)
 
 
-def _validate_observation(ref: Ref, raw_obs: object) -> LocalOutcome:
-    if type(raw_obs) is not Observation:
-        raise TypeError("observed values must be Observation instances")
-    try:
-        obs_ref = raw_obs.ref
-        obs_res = raw_obs.result
-        obs_prem = raw_obs.premises
-    except AttributeError as err:
-        raise ValueError("malformed Observation") from err
-    if type(obs_ref) is not str or obs_ref != ref:
+def _validate_observation(ref: Ref, obs: Observation) -> LocalOutcome:
+    if obs.ref != ref:
         raise ValueError("observation ref mismatch")
-    if type(obs_res) not in _OUTCOME_TYPES:
-        raise TypeError("invalid observation result")
-    if type(obs_prem) is not tuple:
-        raise TypeError("invalid observation premises")
-    return obs_res
-
-
-def _try_parse_observation(ref: Ref, raw_obs: object) -> LocalOutcome | None:
-    if type(raw_obs) is not Observation:
-        return None
-    try:
-        obs_ref = raw_obs.ref
-        obs_res = raw_obs.result
-        obs_prem = raw_obs.premises
-    except AttributeError:
-        return None
-    if type(obs_ref) is not str or obs_ref != ref or type(obs_prem) is not tuple:
-        return None
-    if type(obs_res) not in _OUTCOME_TYPES:
-        return None
-    return obs_res
+    return obs.result
 
 
 def _merge_single_parent_premise(
@@ -635,7 +573,7 @@ class _ExtendRun:
         self.stack: list[_Frame] = []
 
     def _record_rejected(self, ref: Ref, outcome: LocalOutcome | None) -> None:
-        if type(outcome) is Rejected and ref not in self.rejected_seen:
+        if isinstance(outcome, Rejected) and ref not in self.rejected_seen:
             self.rejected_seen.add(ref)
             self.rejected_refs.append(ref)
 
@@ -644,11 +582,11 @@ class _ExtendRun:
             outcome = self.obs_cache[ref]
             self._record_rejected(ref, outcome)
             return outcome
-        raw = self.observed.get(ref, _MISSING)
-        if raw is _MISSING:
+        obs = self.observed.get(ref)
+        if obs is None:
             self.obs_cache[ref] = None
             return None
-        outcome = _validate_observation(ref, raw)
+        outcome = _validate_observation(ref, obs)
         self.obs_cache[ref] = outcome
         self._record_rejected(ref, outcome)
         return outcome
@@ -657,20 +595,13 @@ class _ExtendRun:
         self.obs_scan_done = True
         by_ref = self.plan._by_ref
         self.budget.charge(len(self.observed))
-        for key, raw_obs in self.observed.items():
-            if type(key) is not str:
-                self.obs_has_suspicious = True
-                return
+        for key, obs in self.observed.items():
             if len(key) > _MAX_REF_LEN or key not in by_ref:
                 continue
-            outcome = _try_parse_observation(key, raw_obs)
-            if outcome is None:
+            if obs.ref != key or isinstance(obs.result, Rejected):
                 self.obs_has_suspicious = True
                 return
-            self.obs_cache[key] = outcome
-            if type(outcome) is Rejected:
-                self.obs_has_suspicious = True
-                return
+            self.obs_cache[key] = obs.result
 
     def _enqueue_present_children(self, curr: Ref, seen: set[Ref], work: list[Ref]) -> None:
         by_ref = self.plan._by_ref
@@ -828,7 +759,7 @@ class _ExtendRun:
         return True
 
     def _build_node_premises(self, artifact: Artifact, intrinsic: _IntrinsicOk) -> tuple[Ref, ...]:
-        if type(artifact) not in (Proof, Refutation):
+        if not isinstance(artifact, Proof | Refutation):
             return ()
         by_ref = self.plan._by_ref
         parents: list[tuple[Ref, ...]] = []
@@ -974,7 +905,7 @@ class _ExtendRun:
                 self.budget.charge(pending_charge)
                 pending_charge = 0
             outcome = self._lookup_obs(curr)
-            if emit and type(outcome) is not Checked:
+            if emit and not isinstance(outcome, Checked):
                 emitted.append(node.job)
         if pending_charge:
             self.budget.charge(pending_charge)
@@ -1009,7 +940,7 @@ class _ExtendRun:
         emitted = self._walk_committed(emit=True)
         for ref in self.pending_order:
             outcome = self._lookup_obs(ref)
-            if type(outcome) is not Checked:
+            if not isinstance(outcome, Checked):
                 emitted.append(self.pending_committed[ref].job)
         if self.rejected_refs:
             return PlanningFailure(min(self.rejected_refs), "invalid", "rejected_input", ())
@@ -1043,15 +974,7 @@ class Plan:
     __slots__ = ("_by_ref", "_committed", "_dag_memo", "_intrinsic", "_layout")
 
     def __init__(self, context: VerificationContext, *, budget: Budget) -> None:
-        if type(budget) is not Budget:
-            raise TypeError("budget must be a Budget instance")
-        if type(context) is not VerificationContext:
-            raise TypeError("context must be a VerificationContext instance")
-        ok, artifacts = _read_attr(context, "artifacts")
-        if not ok:
-            raise ValueError("malformed_context")
-        if type(artifacts) is not tuple:
-            raise TypeError("context.artifacts must be a tuple")
+        artifacts = context.artifacts
         budget.charge(1 + len(artifacts))
         with budget.reserve(256 * len(artifacts)):
             by_ref, total_files = _index_artifacts(artifacts)
@@ -1084,14 +1007,9 @@ class Plan:
         """Returns all present mandatory prerequisites reachable from ``roots``.
 
         Raises:
-            TypeError: If ``budget`` is not a ``Budget`` or ``roots`` is not a ``frozenset``.
             ValueError: If any element of ``roots`` is not a valid ``Ref``.
             BudgetExceeded: If ``budget`` is exhausted while traversing the graph.
         """
-        if type(budget) is not Budget:
-            raise TypeError("budget must be a Budget instance")
-        if type(roots) is not frozenset:
-            raise TypeError("roots must be a frozenset")
         budget.charge(1 + len(roots))
         for ref in roots:
             if not _valid_ref(ref):
@@ -1120,18 +1038,12 @@ class Plan:
         preserving any known premises if a prerequisite is missing or invalid.
 
         Raises:
-            TypeError: If ``budget`` is not a ``Budget``, ``observed`` is not a
-                ``Mapping``, or an inspected observation has an invalid type.
             ValueError: If ``root`` is not a valid ``Ref`` or an inspected
-                observation is malformed or mismatches its key.
+                observation mismatches its key.
             BudgetExceeded: If ``budget`` is exhausted during planning.
         """
-        if type(budget) is not Budget:
-            raise TypeError("budget must be a Budget instance")
         if not _valid_ref(root):
             raise ValueError("invalid root ref")
-        if not isinstance(observed, Mapping):
-            raise TypeError("observed must be a Mapping")
         budget.charge(1)
         if root not in self._by_ref:
             return PlanningFailure(root, "missing", "missing_input", ())

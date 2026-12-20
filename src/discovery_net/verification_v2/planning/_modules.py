@@ -85,15 +85,13 @@ def is_reserved_root(root: str) -> bool:
     return root.casefold() in _RESERVED_ROOTS
 
 
-def path_to_module(path: object) -> str:
+def path_to_module(path: str) -> str:
     """Validates a relative ``.lean`` POSIX path and returns its Lean module name.
 
     Raises:
         ModuleError: With ``invalid_artifact`` if ``path`` violates POSIX, UTF-8,
             Lean identifier, or reserved-root rules.
     """
-    if type(path) is not str:
-        raise ModuleError("invalid_artifact")
     if "\x00" in path or "\\" in path or not path.endswith(".lean"):
         raise ModuleError("invalid_artifact")
     if not path.isascii():
@@ -126,13 +124,7 @@ def index_artifact_modules(sources: tuple[Source, ...]) -> tuple[dict[str, Sourc
     mod_to_folded: dict[str, str] = {}
     seen_folded: set[str] = set()
     for src in sources:
-        if type(src) is not Source:
-            raise ModuleError("invalid_artifact")
-        try:
-            path = src.path
-        except AttributeError as err:
-            raise ModuleError("invalid_artifact") from err
-        mod = path_to_module(path)
+        mod = path_to_module(src.path)
         folded = folded_name(mod)
         if folded in seen_folded:
             raise ModuleError("module_collision")
@@ -243,13 +235,17 @@ def _merge_nodes(a: _Node, b: _Node, shift: int, budget: Budget) -> _Node:
     if a is b:
         return a
     budget.charge(1)
-    if isinstance(a, _Leaf) and isinstance(b, _Leaf):
-        return _merge_two_leaves(a, b, shift)
-    if isinstance(a, _Leaf):
-        return _insert_leaf(b, a, shift)
-    if isinstance(b, _Leaf):
-        return _insert_leaf(a, b, shift)
-    return _merge_branches(a, b, shift, budget)
+    match a, b:
+        case _Leaf(), _Leaf():
+            return _merge_two_leaves(a, b, shift)
+        case _Leaf(), _Branch():
+            return _insert_leaf(b, a, shift)
+        case _Branch(), _Leaf():
+            return _insert_leaf(a, b, shift)
+        case _Branch(), _Branch():
+            return _merge_branches(a, b, shift, budget)
+        case _:
+            raise AssertionError(f"unexpected node pair: {a!r}, {b!r}")
 
 
 def merge_tries(
@@ -282,21 +278,7 @@ def _check_leaf_against_branch(leaf: _Leaf, branch: _Branch, shift: int, budget:
     _check_nodes(leaf, branch.children[idx], shift - 4, budget)
 
 
-def _check_nodes(a: _Node, b: _Node, shift: int, budget: Budget) -> None:
-    if a is b:
-        return
-    if isinstance(a, _Leaf) and isinstance(b, _Leaf):
-        if a.fid == b.fid and a.owner != b.owner:
-            raise ModuleError("module_collision")
-        return
-    if isinstance(a, _Leaf) and isinstance(b, _Branch):
-        _check_leaf_against_branch(a, b, shift, budget)
-        return
-    if isinstance(b, _Leaf) and isinstance(a, _Branch):
-        _check_leaf_against_branch(b, a, shift, budget)
-        return
-    if not (isinstance(a, _Branch) and isinstance(b, _Branch)):
-        return
+def _check_branches(a: _Branch, b: _Branch, shift: int, budget: Budget) -> None:
     overlap = a.shared_bitmap & b.shared_bitmap
     if not overlap:
         return
@@ -307,6 +289,21 @@ def _check_nodes(a: _Node, b: _Node, shift: int, budget: Budget) -> None:
         ia = (a.bitmap & (bit - 1)).bit_count()
         ib = (b.bitmap & (bit - 1)).bit_count()
         _check_nodes(a.children[ia], b.children[ib], shift - 4, budget)
+
+
+def _check_nodes(a: _Node, b: _Node, shift: int, budget: Budget) -> None:
+    if a is b:
+        return
+    match a, b:
+        case _Leaf(), _Leaf():
+            if a.fid == b.fid and a.owner != b.owner:
+                raise ModuleError("module_collision")
+        case _Leaf(), _Branch():
+            _check_leaf_against_branch(a, b, shift, budget)
+        case _Branch(), _Leaf():
+            _check_leaf_against_branch(b, a, shift, budget)
+        case _Branch(), _Branch():
+            _check_branches(a, b, shift, budget)
 
 
 def check_compatible(

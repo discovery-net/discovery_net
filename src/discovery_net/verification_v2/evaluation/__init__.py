@@ -17,6 +17,7 @@ Typical usage example:
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import assert_never
 
 from ..budget import Budget
 from ..models import (
@@ -25,7 +26,9 @@ from ..models import (
     Definition,
     Derivation,
     Observation,
+    Proof,
     Ref,
+    Refutation,
     VerificationRequest,
 )
 from . import _compiler, _derivation, _solver
@@ -194,6 +197,23 @@ def _assess_witness(
     return AssessmentResult(status, open_premises, conflicts)
 
 
+def _assess_statement(
+    root: Ref,
+    root_art: Claim | Axiom,
+    snapshot: _compiler.ContextSnapshot,
+    work: _solver.WorkTracker,
+) -> AssessmentResult:
+    compiled = _compiler.compile_slice((root,), snapshot, work)
+    analysis = _solver.solve(compiled.required, compiled.possible, budget=work.budget, work=work)
+    match root_art:
+        case Axiom():
+            return _assess_axiom(root, snapshot, compiled, analysis)
+        case Claim():
+            return _assess_claim(root, snapshot, compiled, analysis)
+        case _:
+            assert_never(root_art)
+
+
 def _assess_in_snapshot(
     root: Ref,
     snapshot: _compiler.ContextSnapshot,
@@ -201,24 +221,24 @@ def _assess_in_snapshot(
 ) -> AssessmentResult:
     root_art = snapshot.by_ref[root]
     root_status = snapshot.status[root]
-    if type(root_art) is Definition:
-        work.flush()
-        return _assess_definition(root_status)
     if root_status is _compiler.LocalStatus.REJECTED:
         work.flush()
         return AssessmentResult(AssessmentStatus.FAILED, (), ())
-    if type(root_art) is Claim or type(root_art) is Axiom:
-        compiled = _compiler.compile_slice((root,), snapshot, work)
-        analysis = _solver.solve(
-            compiled.required, compiled.possible, budget=work.budget, work=work
-        )
-        if type(root_art) is Axiom:
-            return _assess_axiom(root, snapshot, compiled, analysis)
-        return _assess_claim(root, snapshot, compiled, analysis)
-    body = _compiler.known_premises(root, snapshot, work)
-    compiled = _compiler.compile_slice(body, snapshot, work)
-    analysis = _solver.solve(compiled.required, compiled.possible, budget=work.budget, work=work)
-    return _assess_witness(root, body, snapshot, compiled, analysis)
+    match root_art:
+        case Definition():
+            work.flush()
+            return _assess_definition(root_status)
+        case Claim() | Axiom():
+            return _assess_statement(root, root_art, snapshot, work)
+        case Proof() | Refutation():
+            body = _compiler.known_premises(root, snapshot, work)
+            compiled = _compiler.compile_slice(body, snapshot, work)
+            analysis = _solver.solve(
+                compiled.required, compiled.possible, budget=work.budget, work=work
+            )
+            return _assess_witness(root, body, snapshot, compiled, analysis)
+        case _:
+            assert_never(root_art)
 
 
 def assess(
@@ -230,16 +250,14 @@ def assess(
     """Evaluates the root artifact's standing across observed support and opposition.
 
     Raises:
-        TypeError: If ``request``, ``observations``, or ``budget`` contains malformed
-            or non-exact value types.
         ValueError: If the context has duplicate references, an unknown root, or
             inconsistent observations.
         BudgetExceeded: If work, transient memory, or deadline limits are exceeded.
     """
-    checked_budget = _compiler.validate_budget(budget)
-    reserve_bytes = _compiler.validate_request_and_observations(request, observations)
-    work = _solver.WorkTracker(checked_budget)
-    with checked_budget.reserve(reserve_bytes):
+    budget.charge(1)
+    reserve_bytes = _compiler.snapshot_reserve_bytes(request)
+    work = _solver.WorkTracker(budget)
+    with budget.reserve(reserve_bytes):
         root, snapshot = _compiler.build_snapshot(request, observations, work)
         return _assess_in_snapshot(root, snapshot, work)
 
@@ -254,7 +272,6 @@ def check_derivation(
     """Evaluates a named derivation using only its selected witnesses and discharges.
 
     Raises:
-        TypeError: If any argument contains malformed or non-exact value types.
         ValueError: If the request, observations, or derivation envelope is invalid
             (including unknown references, duplicate discharges, or discharge cycles).
         BudgetExceeded: If work, transient memory, or deadline limits are exceeded.

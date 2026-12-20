@@ -6,7 +6,7 @@ the reachable derivation DAG once per witness against the exact same
 ``_solver.Analysis`` interval bounds used by ``assess()``.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from typing import Final
@@ -16,12 +16,12 @@ from ..models import (
     Artifact,
     Axiom,
     Claim,
-    Definition,
     Derivation,
-    Discharge,
+    Observation,
     Proof,
     Ref,
     Refutation,
+    VerificationRequest,
 )
 from ._compiler import (
     CompiledSlice,
@@ -30,10 +30,7 @@ from ._compiler import (
     build_snapshot,
     compile_slice,
     known_premises,
-    read_slot,
-    require_ref,
-    validate_budget,
-    validate_request_and_observations,
+    snapshot_reserve_bytes,
 )
 from ._solver import Analysis, Truth, WorkTracker, solve
 
@@ -90,27 +87,6 @@ class _EvalContext:
     discharge_map: dict[Ref, dict[Ref, Ref]]
 
 
-def _validate_derivation_envelope(derivation: object) -> tuple[Ref, tuple[object, ...]]:
-    if type(derivation) is not Derivation:
-        raise TypeError("derivation must be an exact Derivation instance")
-    root_witness = require_ref(read_slot(derivation, "root_witness"), "derivation.root_witness")
-    raw_discharges = read_slot(derivation, "discharges")
-    if type(raw_discharges) is not tuple:
-        raise TypeError("derivation.discharges must be an exact tuple")
-    return root_witness, raw_discharges
-
-
-def _parse_discharge(raw: object, by_ref: dict[Ref, Artifact]) -> tuple[Ref, Ref, Ref]:
-    if type(raw) is not Discharge:
-        raise TypeError("derivation.discharges must contain exact Discharge instances")
-    consumer = require_ref(read_slot(raw, "consumer"), "discharge.consumer")
-    premise = require_ref(read_slot(raw, "premise"), "discharge.premise")
-    witness = require_ref(read_slot(raw, "witness"), "discharge.witness")
-    if consumer not in by_ref or premise not in by_ref or witness not in by_ref:
-        raise ValueError("discharge references an unknown artifact")
-    return consumer, premise, witness
-
-
 def _dfs_acyclic(
     start: Ref,
     discharge_map: dict[Ref, dict[Ref, Ref]],
@@ -136,17 +112,20 @@ def _dfs_acyclic(
 
 
 def _build_discharge_map(
-    root_witness: Ref,
-    raw_discharges: tuple[object, ...],
+    derivation: Derivation,
     by_ref: dict[Ref, Artifact],
     work: WorkTracker,
 ) -> dict[Ref, dict[Ref, Ref]]:
-    if root_witness not in by_ref:
-        raise ValueError(f"unknown root_witness {root_witness!r}")
+    if derivation.root_witness not in by_ref:
+        raise ValueError(f"unknown root_witness {derivation.root_witness!r}")
     discharge_map: dict[Ref, dict[Ref, Ref]] = {}
-    for raw in raw_discharges:
+    for discharge in derivation.discharges:
         work.tick(1)
-        consumer, premise, witness = _parse_discharge(raw, by_ref)
+        consumer = discharge.consumer
+        premise = discharge.premise
+        witness = discharge.witness
+        if consumer not in by_ref or premise not in by_ref or witness not in by_ref:
+            raise ValueError("discharge references an unknown artifact")
         per_consumer = discharge_map.setdefault(consumer, {})
         if premise in per_consumer:
             raise ValueError(f"duplicate discharge for ({consumer!r}, {premise!r})")
@@ -160,17 +139,15 @@ def _build_discharge_map(
 
 
 def _valid_root_binding(root: Ref, root_witness: Ref, by_ref: dict[Ref, Artifact]) -> bool:
-    root_art = by_ref[root]
-    rw_art = by_ref[root_witness]
-    if type(root_art) is Definition or not isinstance(rw_art, Proof | Refutation):
-        return False
-    if isinstance(root_art, Proof | Refutation):
-        return root_witness == root
-    if type(root_art) is Claim:
-        return rw_art.target == root
-    if type(root_art) is Axiom:
-        return type(rw_art) is Refutation and rw_art.target == root
-    return False
+    match by_ref[root], by_ref[root_witness]:
+        case Proof() | Refutation(), Proof() | Refutation():
+            return root_witness == root
+        case Claim(), Proof(target=target) | Refutation(target=target):
+            return target == root
+        case Axiom(), Refutation(target=target):
+            return target == root
+        case _:
+            return False
 
 
 def _premises_finalized(ref: Ref, snapshot: ContextSnapshot) -> bool:
@@ -184,10 +161,11 @@ def _premises_finalized(ref: Ref, snapshot: ContextSnapshot) -> bool:
 
 
 def _valid_discharge_edge(premise: Ref, witness: Ref, by_ref: dict[Ref, Artifact]) -> bool:
-    if type(by_ref[premise]) is not Claim:
-        return False
-    witness_art = by_ref[witness]
-    return type(witness_art) is Proof and witness_art.target == premise
+    match by_ref[premise], by_ref[witness]:
+        case Claim(), Proof(target=target):
+            return target == premise
+        case _:
+            return False
 
 
 def _expand_witness_discharges(
@@ -224,7 +202,9 @@ def _collect_reachable_dag(
         premises_by_witness={},
         seed_statements=set(),
     )
-    if type(snapshot.by_ref[root]) is Claim and type(snapshot.by_ref[root_witness]) is Proof:
+    if isinstance(snapshot.by_ref[root], Claim) and isinstance(
+        snapshot.by_ref[root_witness], Proof
+    ):
         dag.seed_statements.add(root)
     queue: list[Ref] = [root_witness]
     while queue:
@@ -377,9 +357,8 @@ def _evaluate_dag(
     flags = _EvalFlags(open_premises=set(), defeated=set())
     if any(consumer not in dag.visited for consumer in ctx.discharge_map):
         flags.failed = True
-    if (
-        type(ctx.snapshot.by_ref[root]) is Claim
-        and type(ctx.snapshot.by_ref[root_witness]) is Proof
+    if isinstance(ctx.snapshot.by_ref[root], Claim) and isinstance(
+        ctx.snapshot.by_ref[root_witness], Proof
     ):
         _check_proof_root_target(root, ctx, flags)
     for witness_ref in dag.order:
@@ -390,27 +369,27 @@ def _evaluate_dag(
 
 
 def evaluate_derivation(
-    request: object,
-    derivation: object,
-    observations: object,
+    request: VerificationRequest,
+    derivation: Derivation,
+    observations: Mapping[Ref, Observation],
     *,
     budget: Budget,
 ) -> DerivationOutcome:
     """Validates and evaluates a named derivation over fixed observations."""
-    checked_budget = validate_budget(budget)
-    reserve_bytes = validate_request_and_observations(request, observations)
-    root_witness, raw_discharges = _validate_derivation_envelope(derivation)
-    work = WorkTracker(checked_budget)
-    total_bytes = reserve_bytes + max(1, len(raw_discharges)) * _DISCHARGE_BYTES
-    with checked_budget.reserve(total_bytes):
+    budget.charge(1)
+    reserve_bytes = snapshot_reserve_bytes(request)
+    work = WorkTracker(budget)
+    total_bytes = reserve_bytes + max(1, len(derivation.discharges)) * _DISCHARGE_BYTES
+    with budget.reserve(total_bytes):
         root, snapshot = build_snapshot(request, observations, work)
-        discharge_map = _build_discharge_map(root_witness, raw_discharges, snapshot.by_ref, work)
+        discharge_map = _build_discharge_map(derivation, snapshot.by_ref, work)
+        root_witness = derivation.root_witness
         if not _valid_root_binding(root, root_witness, snapshot.by_ref):
             work.flush()
             return DerivationOutcome(OutcomeKind.FAILED, (), ())
         dag = _collect_reachable_dag(root, root_witness, snapshot, discharge_map, work)
         compiled = compile_slice(dag.seed_statements, snapshot, work)
-        analysis = solve(compiled.required, compiled.possible, budget=checked_budget, work=work)
+        analysis = solve(compiled.required, compiled.possible, budget=budget, work=work)
         ctx = _EvalContext(
             snapshot=snapshot,
             compiled=compiled,
