@@ -7,14 +7,19 @@ trie with ``shared_bitmap`` pruning for fast import lookups and collision checks
 
 import re
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, Self
 from unicodedata import normalize
 
 from ..budget import Budget
-from ..models import Ref, Source
+from ..models import Artifact, Ref, Source
 
 type ModuleCause = Literal["invalid_artifact", "module_collision"]
 
+MAX_REF_LEN: Final[int] = 512
+_RADIX_BITS: Final[int] = 4
+_MIN_ROOT_SHIFT: Final[int] = 12
+_MIN_SHIFT_CAPACITY: Final[int] = 65_536
+_LONG_PATH_CHARGE_DIVISOR: Final[int] = 1024
 _DEFAULT_LIBRARY_ROOTS: Final[frozenset[str]] = frozenset({"Init", "Std"})
 _TOOLCHAIN_LIBRARY_ROOTS: Final[dict[str, frozenset[str]]] = {}
 _RESERVED_ROOTS: Final[frozenset[str]] = frozenset({"init", "std", "lean", "lake", "mathlib"})
@@ -56,6 +61,55 @@ class ModuleLayout:
     fids: dict[str, int]
     shared_names: frozenset[str]
     root_shift: int
+
+    @staticmethod
+    def _folded_source_path(src: Source, budget: Budget) -> str | None:
+        path = src.path
+        if len(path) > MAX_REF_LEN:
+            budget.charge(len(path) // _LONG_PATH_CHARGE_DIVISOR)
+        if not path.endswith(".lean") or "\x00" in path or "\\" in path:
+            return None
+        if not path.isascii():
+            try:
+                path.encode("utf-8")
+            except UnicodeEncodeError:
+                return None
+        return folded_name(path[:-5].replace("/", "."))
+
+    @classmethod
+    def _collect_artifact_folded(cls, item: Artifact, budget: Budget) -> set[str]:
+        names: set[str] = set()
+        for src in item.sources:
+            folded = cls._folded_source_path(src, budget)
+            if folded is not None:
+                names.add(folded)
+        return names
+
+    @staticmethod
+    def _record_folded(names: set[str], fids: dict[str, int], shared_names: set[str]) -> None:
+        for folded in names:
+            if folded in fids:
+                shared_names.add(folded)
+            else:
+                fids[folded] = len(fids)
+
+    @classmethod
+    def from_artifacts(cls, artifacts: tuple[Artifact, ...], *, budget: Budget) -> Self:
+        """Builds folded-module numbering across ``artifacts`` with lazy path skipping."""
+        fids: dict[str, int] = {}
+        shared_names: set[str] = set()
+        for item in artifacts:
+            names = cls._collect_artifact_folded(item, budget)
+            cls._record_folded(names, fids, shared_names)
+        count = len(fids)
+        if count <= _MIN_SHIFT_CAPACITY:
+            root_shift = _MIN_ROOT_SHIFT
+        else:
+            root_shift = max(
+                _MIN_ROOT_SHIFT,
+                ((count - 1).bit_length() - 1) // _RADIX_BITS * _RADIX_BITS,
+            )
+        return cls(fids=fids, shared_names=frozenset(shared_names), root_shift=root_shift)
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,17 +289,11 @@ def _merge_nodes(a: _Node, b: _Node, shift: int, budget: Budget) -> _Node:
     if a is b:
         return a
     budget.charge(1)
-    match a, b:
-        case _Leaf(), _Leaf():
-            return _merge_two_leaves(a, b, shift)
-        case _Leaf(), _Branch():
-            return _insert_leaf(b, a, shift)
-        case _Branch(), _Leaf():
-            return _insert_leaf(a, b, shift)
-        case _Branch(), _Branch():
-            return _merge_branches(a, b, shift, budget)
-        case _:
-            raise AssertionError(f"unexpected node pair: {a!r}, {b!r}")
+    if isinstance(a, _Leaf):
+        return _merge_two_leaves(a, b, shift) if isinstance(b, _Leaf) else _insert_leaf(b, a, shift)
+    if isinstance(b, _Leaf):
+        return _insert_leaf(a, b, shift)
+    return _merge_branches(a, b, shift, budget)
 
 
 def merge_tries(
