@@ -46,21 +46,6 @@ class Binding:
 
 
 @dataclass(frozen=True, slots=True)
-class CheckRequest:
-    """Self-contained local check request passed to an artifact checker backend.
-
-    Attributes:
-        artifact: Immutable artifact record to compile or replay.
-        compilation_order: Artifact source files ordered by intra-artifact imports.
-        inputs: Verified bindings for all direct prerequisites of ``artifact``.
-    """
-
-    artifact: Artifact
-    compilation_order: tuple[Source, ...]
-    inputs: tuple[Binding, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class CheckedBundle:
     """Verified local check outcome paired with its serialized replay bundle.
 
@@ -71,6 +56,25 @@ class CheckedBundle:
 
     checked: Checked
     bundle: Bundle
+
+
+@dataclass(frozen=True, slots=True)
+class CheckRequest:
+    """Self-contained local check request passed to an artifact checker backend.
+
+    Attributes:
+        artifact: Immutable artifact record to compile or replay.
+        compilation_order: Artifact source files ordered by intra-artifact imports.
+        inputs: Verified bindings for all direct prerequisites of ``artifact``.
+        ancestors: Verified transitive prerequisite bundles beyond direct ``inputs``,
+            ordered topologically and deduplicated by ``Checked.instance``,
+            populated lazily when invoking the backend.
+    """
+
+    artifact: Artifact
+    compilation_order: tuple[Source, ...]
+    inputs: tuple[Binding, ...]
+    ancestors: tuple[CheckedBundle, ...] = ()
 
 
 type CompileResult = CheckedBundle | Rejected | Incomplete
