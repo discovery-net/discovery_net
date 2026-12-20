@@ -1,6 +1,7 @@
 """Public configuration dataclasses for ``LeanArtifactChecker``."""
 
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -90,6 +91,8 @@ class LeanCheckerConfig:
         max_heartbeats: Lean compiler heartbeat limit applied per module.
         max_rec_depth: Lean compiler recursion depth limit applied per module.
         sandbox: Machine-local OS confinement resource limits.
+        mathlib_root: Optional local pinned Mathlib checkout root; validated
+            lazily under ``Budget`` (zero filesystem I/O at construction).
     """
 
     lean_binary: str = "lean"
@@ -101,10 +104,17 @@ class LeanCheckerConfig:
     max_heartbeats: int = 200_000_000
     max_rec_depth: int = 1024
     sandbox: SandboxConfig = _DEFAULT_SANDBOX
+    mathlib_root: Path | None = None
 
     def __post_init__(self) -> None:
         if not is_clean_text(self.lean_binary):
             raise ValueError("lean_binary must be a non-blank valid UTF-8 path without NUL bytes")
+        if self.mathlib_root is not None:
+            raw_mathlib = str(self.mathlib_root)
+            if not is_clean_text(raw_mathlib) or os.pathsep in raw_mathlib:
+                raise ValueError(
+                    "mathlib_root must be a non-blank UTF-8 path without NUL or pathsep characters"
+                )
         if (
             isinstance(self.timeout_seconds, bool)
             or not math.isfinite(self.timeout_seconds)
