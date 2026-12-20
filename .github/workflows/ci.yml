@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
 
           INTEGRATION_RE='^(localnet/cometbft/|src/discovery_net/(node|wire|submission)/|tests/integration/|tests/runtime_test_support\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
-          LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|tests/test_lean4_.*\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
+          LEAN_RE='^(src/discovery_net/(verification|verification_v2|knowledge_graph)/|tests/test_(lean4_|verification_v2_lean).*\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
           GCP_RE='^(deploy/|localnet/|pyproject\.toml|\.github/workflows/ci\.yml)'
           DOCKER_RE='^(localnet/|deploy/|src/discovery_net/node/|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
 
@@ -184,12 +184,27 @@ jobs:
           bwrap --unshare-net --unshare-pid --size 16777216 --tmpfs /tmp --ro-bind / / true
       - name: Provision delegated cgroup v2 subtree for verifier tests
         run: |
-          if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
-            sudo mkdir -p /sys/fs/cgroup/discovery-net-ci
-            echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true
-            echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/discovery-net-ci/cgroup.subtree_control || true
-            sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/discovery-net-ci
-          fi
+          set -euo pipefail
+          test -f /sys/fs/cgroup/cgroup.controllers
+          sudo mkdir -p /sys/fs/cgroup/discovery-net-ci/runner /sys/fs/cgroup/discovery-net-ci/jobs
+          echo "+memory +pids" | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+          echo "+memory +pids" | sudo tee /sys/fs/cgroup/discovery-net-ci/cgroup.subtree_control
+          echo "+memory +pids" | sudo tee /sys/fs/cgroup/discovery-net-ci/jobs/cgroup.subtree_control
+          echo "+cpu" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true
+          echo "+cpu" | sudo tee /sys/fs/cgroup/discovery-net-ci/cgroup.subtree_control || true
+          echo "+cpu" | sudo tee /sys/fs/cgroup/discovery-net-ci/jobs/cgroup.subtree_control || true
+          sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/discovery-net-ci
+          grep -qw memory /sys/fs/cgroup/discovery-net-ci/jobs/cgroup.controllers
+          grep -qw pids /sys/fs/cgroup/discovery-net-ci/jobs/cgroup.controllers
+          grep -qw memory /sys/fs/cgroup/discovery-net-ci/jobs/cgroup.subtree_control
+          grep -qw pids /sys/fs/cgroup/discovery-net-ci/jobs/cgroup.subtree_control
+          echo "$$" | sudo tee /sys/fs/cgroup/discovery-net-ci/runner/cgroup.procs >/dev/null
+          leaf="/sys/fs/cgroup/discovery-net-ci/jobs/dn_smoke_$$"
+          mkdir "$leaf"
+          trap 'rmdir "$leaf" 2>/dev/null || true' EXIT
+          echo "67108864" > "$leaf/memory.max"
+          echo "16" > "$leaf/pids.max"
+          python3 -c 'import subprocess, sys; p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"]); open(sys.argv[1], "w").write(f"{p.pid}\n"); p.kill(); p.wait()' "$leaf/cgroup.procs"
       - name: Cache Elan & Lean 4.36.0
         id: elan-cache
         uses: actions/cache@v4
@@ -222,6 +237,14 @@ jobs:
           DISCOVERY_NET_CGROUP_ROOT=/sys/fs/cgroup/discovery-net-ci
           DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0"
           pytest -n 2 tests/test_lean4_verifier.py tests/test_lean4_sandbox_dos.py
+      - name: Run verification_v2.lean sandboxed verifier tests in parallel
+        run: |
+          set -euo pipefail
+          echo "$$" | sudo tee /sys/fs/cgroup/discovery-net-ci/runner/cgroup.procs >/dev/null
+          DISCOVERY_NET_CI_LEAN_JOB=1 \
+          DISCOVERY_NET_CGROUP_ROOT=/sys/fs/cgroup/discovery-net-ci/jobs \
+          DISCOVERY_NET_LEAN_436="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" \
+          pytest -n 2 -rs tests/test_verification_v2_lean.py tests/test_verification_v2_lean_sandbox.py
       - name: Run CLI Lean & Mathlib verification tests
         run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest tests/test_cli.py -k "test_cli_verify or test_mathlib"
 

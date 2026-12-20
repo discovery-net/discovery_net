@@ -22,12 +22,12 @@ from typing import Final, Protocol
 from ..budget import Budget
 from ..models import Incomplete
 from ._config import LeanCheckerConfig
+from ._exec import execute_bounded_process
 from ._paths import BUNDLE_MAGIC
 from ._runner import (
-    _BoundedSubprocessRunner,
+    _HostCommandSpec,
     _ProcessExited,
     _ProcessOutcome,
-    _ProcessSpec,
     build_clean_env,
     map_process_outcome,
 )
@@ -162,6 +162,15 @@ def _outcome_stdout(outcome: _ProcessOutcome, *, fail_cause: str) -> bytes:
     return outcome.stdout
 
 
+class _HostProcessRunner:
+    """Trusted host runner for local Lean toolchain queries and checker builds."""
+
+    __slots__ = ()
+
+    def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
+        return execute_bounded_process(spec, budget=budget)
+
+
 class _ToolchainManager:
     """Thread-safe lazy Lean 4 toolchain discoverer and single-build checker cache."""
 
@@ -190,7 +199,7 @@ class _ToolchainManager:
         self._config = config
         self._checker_source = checker_source
         self._workspace_base = workspace_base
-        self._runner = _BoundedSubprocessRunner()
+        self._runner = _HostProcessRunner()
         self._lock = threading.Lock()
         self._discovered: _DiscoveredLean | None = (
             preconfigured.lean if preconfigured is not None else None
@@ -235,7 +244,7 @@ class _ToolchainManager:
             tmp_dir=cwd,
             path_env=os.environ.get("PATH", "/usr/bin:/bin"),
         )
-        spec = _ProcessSpec(
+        spec = _HostCommandSpec(
             args=(self._config.lean_binary, flag),
             cwd=cwd,
             env=env,
@@ -273,7 +282,7 @@ class _ToolchainManager:
     def _run_build_step(
         self, args: tuple[str, ...], cwd: Path, env: dict[str, str], budget: Budget
     ) -> None:
-        spec = _ProcessSpec(
+        spec = _HostCommandSpec(
             args=args,
             cwd=cwd,
             env=env,

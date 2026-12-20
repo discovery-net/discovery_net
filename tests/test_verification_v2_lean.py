@@ -27,7 +27,11 @@ from discovery_net.verification_v2.checking.backends import (
     CheckedBundle,
     CheckRequest,
 )
-from discovery_net.verification_v2.lean import LeanArtifactChecker, LeanCheckerConfig
+from discovery_net.verification_v2.lean import (
+    LeanArtifactChecker,
+    LeanCheckerConfig,
+    SandboxConfig,
+)
 from discovery_net.verification_v2.lean._bundle import (
     BundleFileInput,
     BundleMetadata,
@@ -39,6 +43,7 @@ from discovery_net.verification_v2.lean._closure import (
     _ClosureError,
     _ClosurePolicy,
 )
+from discovery_net.verification_v2.lean._exec import _BoundedSubprocessRunner
 from discovery_net.verification_v2.lean._paths import (
     BUNDLE_MAGIC,
     OLEAN_MAGIC,
@@ -58,15 +63,19 @@ from discovery_net.verification_v2.lean._protocol import (
 )
 from discovery_net.verification_v2.lean._runner import (
     _UNAVAILABLE_RUNNER,
-    _BoundedSubprocessRunner,
+    _HostCommandSpec,
     _ProcessExited,
+    _ProcessFileSizeExceeded,
     _ProcessMemoryExceeded,
     _ProcessOutcome,
     _ProcessOutputExceeded,
     _ProcessSandboxUnavailable,
+    _ProcessSignaled,
     _ProcessSpawnError,
     _ProcessSpec,
     _ProcessTimedOut,
+    _ResourceLimits,
+    _SandboxMountSpec,
     build_clean_env,
     map_process_outcome,
 )
@@ -706,11 +715,27 @@ def test_parse_checker_response_contract(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _py_spec(
+    args: tuple[str, ...],
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: float,
+    max_output_bytes: int,
+) -> _ProcessSpec:
+    return _ProcessSpec(
+        args=args,
+        cwd=cwd,
+        env=env,
+        limits=_ResourceLimits(timeout_seconds=timeout_seconds, max_output_bytes=max_output_bytes),
+        mounts=_SandboxMountSpec(exec_path=Path(args[0])),
+    )
+
+
 def test_runner_unavailable_and_clean_env_scrub(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert _UNAVAILABLE_RUNNER.policy_tag == b"unavailable-v1"
-    spec = _ProcessSpec((sys.executable, "-c", "print('hi')"), tmp_path, {}, 5.0, 4096)
+    spec = _py_spec((sys.executable, "-c", "print('hi')"), tmp_path, {}, 5.0, 4096)
     unavail = _UNAVAILABLE_RUNNER.run(spec, budget=_budget())
     assert isinstance(unavail, _ProcessSandboxUnavailable) and unavail.detail
     monkeypatch.setenv("DN_TEST_SECRET_TOKEN", "top-secret-value")
@@ -726,7 +751,7 @@ def test_runner_unavailable_and_clean_env_scrub(
         "print('err', file=sys.stderr)"
     )
     res = runner.run(
-        _ProcessSpec((sys.executable, "-c", cmd), tmp_path, env, 5.0, 4096), budget=_budget()
+        _py_spec((sys.executable, "-c", cmd), tmp_path, env, 5.0, 4096), budget=_budget()
     )
     assert isinstance(res, _ProcessExited)
     assert res.returncode == 0 and b"NONE" in res.stdout and b"err" in res.stderr
@@ -736,7 +761,7 @@ def test_runner_unavailable_and_clean_env_scrub(
 def test_runner_output_bomb_spawn_error_and_memory_map(tmp_path: Path) -> None:
     runner = _BoundedSubprocessRunner()
     bomb = runner.run(
-        _ProcessSpec(
+        _py_spec(
             (sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 200_000)"),
             tmp_path,
             build_clean_env(lean_path="", home_dir=tmp_path, tmp_dir=tmp_path),
@@ -748,7 +773,7 @@ def test_runner_output_bomb_spawn_error_and_memory_map(tmp_path: Path) -> None:
     assert isinstance(bomb, _ProcessOutputExceeded)
     assert bomb.limit_bytes == 4096 and bomb.observed_bytes > 4096
     missing = runner.run(
-        _ProcessSpec(("/nonexistent/binary/dn_test",), tmp_path, {}, 5.0, 4096), budget=_budget()
+        _py_spec(("/nonexistent/binary/dn_test",), tmp_path, {}, 5.0, 4096), budget=_budget()
     )
     assert isinstance(missing, _ProcessSpawnError) and missing.detail
     mem = _ProcessMemoryExceeded("oom")
@@ -756,6 +781,12 @@ def test_runner_output_bomb_spawn_error_and_memory_map(tmp_path: Path) -> None:
     assert map_process_outcome(mem, non_zero=Rejected("compile_failed")) == Incomplete(
         "memory_limit"
     )
+    assert map_process_outcome(
+        _ProcessFileSizeExceeded(1024), non_zero=Rejected("compile_failed")
+    ) == Incomplete("file_size_limit")
+    assert map_process_outcome(
+        _ProcessSignaled(9), non_zero=Rejected("compile_failed")
+    ) == Incomplete("process_killed")
 
 
 def test_runner_kills_process_group_and_respects_budget_deadline(tmp_path: Path) -> None:
@@ -768,7 +799,7 @@ def test_runner_kills_process_group_and_respects_budget_deadline(tmp_path: Path)
         "time.sleep(60)\n"
     )
     res = runner.run(
-        _ProcessSpec((sys.executable, "-c", script), tmp_path, {}, 0.4, 65536),
+        _py_spec((sys.executable, "-c", script), tmp_path, {}, 0.4, 65536),
         budget=_budget(seconds=10.0),
     )
     assert isinstance(res, _ProcessTimedOut) and res.elapsed_seconds > 0.0
@@ -785,9 +816,7 @@ def test_runner_kills_process_group_and_respects_budget_deadline(tmp_path: Path)
     assert not alive, f"grandchild PID {gc_pid} survived process-group kill!"
     with pytest.raises(BudgetExceeded) as exc:
         runner.run(
-            _ProcessSpec(
-                (sys.executable, "-c", "import time; time.sleep(5)"), tmp_path, {}, 5.0, 4096
-            ),
+            _py_spec((sys.executable, "-c", "import time; time.sleep(5)"), tmp_path, {}, 5.0, 4096),
             budget=_budget(seconds=0.15),
         )
     assert exc.value.cause == "deadline"
@@ -814,8 +843,9 @@ class _MockRunner:
     def policy_tag(self) -> bytes:
         return b"mock-v1"
 
-    def is_available(self) -> bool:
-        return True
+    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | None:
+        budget.check()
+        return None
 
     def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         budget.charge(1)
@@ -873,7 +903,7 @@ def test_toolchain_negative_discovery_cache(
     calls: list[tuple[str, ...]] = []
 
     class _FailProbeRunner:
-        def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
+        def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
             budget.charge(1)
             calls.append(spec.args)
             return _ProcessSpawnError("not found")
@@ -899,7 +929,7 @@ def test_toolchain_native_timeout_skips_interpreted_fallback(
     (fake_bin / "leanc").write_bytes(b"")
 
     class _TimeoutRunner:
-        def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
+        def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
             budget.charge(1)
             native_calls.append(spec.args)
             return _ProcessTimedOut(60.0)
@@ -919,7 +949,7 @@ def test_toolchain_native_timeout_skips_interpreted_fallback(
 def test_warm_up_fail_closed_closed_and_config_utf8_guard(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="lean_binary"):
         LeanCheckerConfig(lean_binary="\ud800")
-    fail_closed = LeanArtifactChecker(LeanCheckerConfig())
+    fail_closed = LeanArtifactChecker(LeanCheckerConfig(), _runner=_UNAVAILABLE_RUNNER)
     assert fail_closed.warm_up(budget=_budget()) == Incomplete("sandbox_unavailable")
     ready = LeanArtifactChecker(
         LeanCheckerConfig(),
@@ -1038,12 +1068,25 @@ def test_config_validation_rejects_invalid_values(kwargs: dict[str, object]) -> 
         LeanCheckerConfig(**kwargs)  # type: ignore[arg-type]
 
 
-def test_static_policy_fingerprint_and_fail_closed_default() -> None:
+def test_static_policy_fingerprint_and_fail_closed_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("discovery_net.verification_v2.lean._sandbox.shutil.which", lambda _n: None)
     c1 = LeanArtifactChecker(
         LeanCheckerConfig(lean_binary="/nonexistent/lean", timeout_seconds=5.0)
     )
     c2 = LeanArtifactChecker(
-        LeanCheckerConfig(lean_binary="/other/lean", timeout_seconds=99.0, max_output_bytes=1234)
+        LeanCheckerConfig(
+            lean_binary="/other/lean",
+            timeout_seconds=99.0,
+            max_output_bytes=1234,
+            sandbox=SandboxConfig(
+                memory_max_bytes=512 * 1024 * 1024,
+                max_tmpfs_bytes=32 * 1024 * 1024,
+                max_pids=16,
+                max_file_size_bytes=64 * 1024 * 1024,
+            ),
+        )
     )
     c3 = LeanArtifactChecker(LeanCheckerConfig(max_heartbeats=123_456))
     c4 = LeanArtifactChecker(LeanCheckerConfig(allow_unsandboxed=True))
@@ -1093,8 +1136,14 @@ def test_lean_import_allowlist_and_stdlib_only_isolation() -> None:
         "v2 = types.ModuleType('discovery_net.verification_v2')\n"
         "v2.__path__ = [root + '/verification_v2']\n"
         "sys.modules['discovery_net.verification_v2'] = v2\n"
-        "from discovery_net.verification_v2.lean import LeanArtifactChecker, LeanCheckerConfig\n"
-        "assert len(LeanArtifactChecker(LeanCheckerConfig()).policy_fingerprint) == 32\n"
+        "from discovery_net.verification_v2.lean import (\n"
+        "    LeanArtifactChecker,\n"
+        "    LeanCheckerConfig,\n"
+        "    SandboxConfig,\n"
+        ")\n"
+        "assert len(\n"
+        "    LeanArtifactChecker(LeanCheckerConfig(sandbox=SandboxConfig())).policy_fingerprint\n"
+        ") == 32\n"
     )
     proc = subprocess.run(
         [sys.executable, "-I", "-S", "-c", script, str(pkg_root)],
@@ -1134,7 +1183,7 @@ def test_open_session_reuse_replay_and_rebuild_with_mock_checker(tmp_path: Path)
 def live_checker() -> Iterator[LeanArtifactChecker]:
     if _LEAN_436_BIN is None:
         pytest.skip("Pinned Lean 4.36.0 toolchain not installed")
-    cfg = LeanCheckerConfig(lean_binary=_LEAN_436_BIN, allow_unsandboxed=True, timeout_seconds=30.0)
+    cfg = LeanCheckerConfig(lean_binary=_LEAN_436_BIN, timeout_seconds=30.0)
     with LeanArtifactChecker(cfg) as checker:
         yield checker
 
@@ -1621,7 +1670,7 @@ def test_live_cross_tempdir_determinism(live_checker: LeanArtifactChecker, tmp_p
     d1, d2 = tmp_path / "dir_one", tmp_path / "dir_two"
     d1.mkdir()
     d2.mkdir()
-    cfg = LeanCheckerConfig(lean_binary=_LEAN_436_BIN, allow_unsandboxed=True, timeout_seconds=30.0)
+    cfg = LeanCheckerConfig(lean_binary=_LEAN_436_BIN, timeout_seconds=30.0)
     with (
         LeanArtifactChecker(cfg, _workspace_base=d1, _toolchain_info=tc) as c1,
         LeanArtifactChecker(cfg, _workspace_base=d2, _toolchain_info=tc) as c2,
@@ -1690,7 +1739,7 @@ def test_live_dos_output_bomb_and_toolchain_mismatch(live_checker: LeanArtifactC
         "theorem bad : True := trivial\n"
     )
     with LeanArtifactChecker(
-        LeanCheckerConfig(lean_binary=_LEAN_436_BIN, allow_unsandboxed=True, max_output_bytes=2048),
+        LeanCheckerConfig(lean_binary=_LEAN_436_BIN, max_output_bytes=2048),
         _toolchain_info=tc,
     ) as out_chk:
         assert out_chk.compile_and_check(
@@ -1756,7 +1805,7 @@ def test_live_dos_timeout_and_olean_cap(live_checker: LeanArtifactChecker) -> No
     tc = live_checker._toolchain.ensure(_budget())
     slow = "set_option maxHeartbeats 0\n#eval IO.sleep 10000\ntheorem bad : True := trivial\n"
     with LeanArtifactChecker(
-        LeanCheckerConfig(lean_binary=_LEAN_436_BIN, allow_unsandboxed=True, timeout_seconds=1.2),
+        LeanCheckerConfig(lean_binary=_LEAN_436_BIN, timeout_seconds=1.2),
         _toolchain_info=tc,
     ) as to_chk:
         assert to_chk.compile_and_check(
@@ -1765,7 +1814,6 @@ def test_live_dos_timeout_and_olean_cap(live_checker: LeanArtifactChecker) -> No
     with LeanArtifactChecker(
         LeanCheckerConfig(
             lean_binary=_LEAN_436_BIN,
-            allow_unsandboxed=True,
             max_olean_bytes=256,
             max_bundle_bytes=1024,
         ),
@@ -1779,12 +1827,13 @@ def test_live_dos_timeout_and_olean_cap(live_checker: LeanArtifactChecker) -> No
 @requires_lean_436
 def test_live_warm_up_idempotent() -> None:
     assert _LEAN_436_BIN is not None
-    cfg = LeanCheckerConfig(lean_binary=_LEAN_436_BIN, allow_unsandboxed=True, timeout_seconds=30.0)
-    with LeanArtifactChecker(cfg) as checker:
-        assert checker.warm_up(budget=_budget()) is None
-        info1 = checker._toolchain.ensure(_budget())
-        assert checker.warm_up(budget=_budget()) is None
-        info2 = checker._toolchain.ensure(_budget())
+    with LeanArtifactChecker(
+        LeanCheckerConfig(lean_binary=_LEAN_436_BIN, allow_unsandboxed=True, timeout_seconds=30.0)
+    ) as unsandboxed:
+        assert unsandboxed.warm_up(budget=_budget()) is None
+        info1 = unsandboxed._toolchain.ensure(_budget())
+        assert unsandboxed.warm_up(budget=_budget()) is None
+        info2 = unsandboxed._toolchain.ensure(_budget())
         assert info1 is info2
 
 

@@ -8,7 +8,7 @@ from typing import Final
 from ._paths import is_clean_text
 
 _MIN_REC_DEPTH: Final[int] = 64
-_MIN_PIDS: Final[int] = 2
+_MIN_PIDS: Final[int] = 4
 
 DEFAULT_MEMORY_MAX_BYTES: Final[int] = 2 * 1024 * 1024 * 1024
 DEFAULT_MAX_TMPFS_BYTES: Final[int] = 256 * 1024 * 1024
@@ -29,7 +29,8 @@ class SandboxConfig:
         max_tmpfs_bytes: Total tmpfs memory ceiling in bytes divided across
             ephemeral Linux ``bwrap`` tmpfs mounts (``/tmp``, ``home``, ``tmp``).
         max_pids: Maximum concurrent PIDs enforced via Linux cgroup v2
-            ``pids.max`` (must be at least 2 for ``bwrap`` monitor + child).
+            ``pids.max`` (must be at least 4 because ``bwrap --unshare-pid``
+            uses 3 tasks before Lean spawns threads).
         max_file_size_bytes: Per-file write ceiling in bytes enforced via
             ``prlimit --fsize`` / POSIX ``RLIMIT_FSIZE``.
         cgroup_root: Optional delegated Linux cgroup v2 directory; when ``None``,
