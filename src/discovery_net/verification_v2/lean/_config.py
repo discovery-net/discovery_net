@@ -1,12 +1,62 @@
-"""Public configuration dataclass for ``LeanArtifactChecker``."""
+"""Public configuration dataclasses for ``LeanArtifactChecker``."""
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 from ._paths import is_clean_text
 
 _MIN_REC_DEPTH: Final[int] = 64
+_MIN_PIDS: Final[int] = 2
+
+DEFAULT_MEMORY_MAX_BYTES: Final[int] = 2 * 1024 * 1024 * 1024
+DEFAULT_MAX_TMPFS_BYTES: Final[int] = 256 * 1024 * 1024
+DEFAULT_MAX_PIDS: Final[int] = 64
+DEFAULT_MAX_FILE_SIZE_BYTES: Final[int] = 256 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxConfig:
+    """Machine-local OS confinement limits for untrusted Lean subprocesses.
+
+    None of these operational ceilings affect ``policy_fingerprint`` (only the
+    active confinement runner's ``policy_tag`` enters the fingerprint).
+
+    Attributes:
+        memory_max_bytes: Maximum memory in bytes enforced via Linux cgroup v2
+            ``memory.max`` or macOS process-group RSS polling.
+        max_tmpfs_bytes: Total tmpfs memory ceiling in bytes divided across
+            ephemeral Linux ``bwrap`` tmpfs mounts (``/tmp``, ``home``, ``tmp``).
+        max_pids: Maximum concurrent PIDs enforced via Linux cgroup v2
+            ``pids.max`` (must be at least 2 for ``bwrap`` monitor + child).
+        max_file_size_bytes: Per-file write ceiling in bytes enforced via
+            ``prlimit --fsize`` / POSIX ``RLIMIT_FSIZE``.
+        cgroup_root: Optional delegated Linux cgroup v2 directory; when ``None``,
+            falls back to ``DISCOVERY_NET_CGROUP_ROOT`` if set and valid.
+    """
+
+    memory_max_bytes: int = DEFAULT_MEMORY_MAX_BYTES
+    max_tmpfs_bytes: int = DEFAULT_MAX_TMPFS_BYTES
+    max_pids: int = DEFAULT_MAX_PIDS
+    max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES
+    cgroup_root: Path | None = None
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("memory_max_bytes", self.memory_max_bytes),
+            ("max_tmpfs_bytes", self.max_tmpfs_bytes),
+            ("max_file_size_bytes", self.max_file_size_bytes),
+        ):
+            if isinstance(value, bool) or value <= 0:
+                raise ValueError(f"{name} must be a positive int")
+        if isinstance(self.max_pids, bool) or self.max_pids < _MIN_PIDS:
+            raise ValueError(f"max_pids must be an int >= {_MIN_PIDS}")
+        if self.cgroup_root is not None and not is_clean_text(str(self.cgroup_root)):
+            raise ValueError("cgroup_root must be a non-blank valid UTF-8 path without NUL bytes")
+
+
+_DEFAULT_SANDBOX: Final[SandboxConfig] = SandboxConfig()
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,9 +65,8 @@ class LeanCheckerConfig:
 
     Captures both semantic verification policy (which contributes to
     ``policy_fingerprint``) and machine-local execution limits (which do not).
-    ``allow_unsandboxed`` defaults to ``False`` so callers fail closed until an
-    OS sandbox runner is installed or unsandboxed local execution is explicitly
-    opted into.
+    ``allow_unsandboxed`` defaults to ``False`` so callers select the host OS
+    sandbox runner and fail closed when no working confinement is available.
 
     Attributes:
         lean_binary: Path or executable name of the ``lean`` binary.
@@ -32,6 +81,7 @@ class LeanCheckerConfig:
             bytes.
         max_heartbeats: Lean compiler heartbeat limit applied per module.
         max_rec_depth: Lean compiler recursion depth limit applied per module.
+        sandbox: Machine-local OS confinement resource limits.
     """
 
     lean_binary: str = "lean"
@@ -42,6 +92,7 @@ class LeanCheckerConfig:
     max_bundle_bytes: int = 128 * 1024 * 1024
     max_heartbeats: int = 200_000_000
     max_rec_depth: int = 1024
+    sandbox: SandboxConfig = _DEFAULT_SANDBOX
 
     def __post_init__(self) -> None:
         if not is_clean_text(self.lean_binary):
