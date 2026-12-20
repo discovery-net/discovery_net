@@ -1,14 +1,14 @@
-"""Ephemeral ``0o700`` workspace staging, ``O_NOFOLLOW`` I/O, and checker JSON codecs.
+"""Ephemeral ``0o700`` workspace staging and ``O_NOFOLLOW`` / ``O_NONBLOCK`` I/O.
 
-Provides ``_Workspace`` (isolated per-check temp directory with read-only trees
-and guaranteed write-bit restoration on exit), ``O_NOFOLLOW`` regular-file
-readers with magic/size bounds, streaming ``type_repr`` hashing, and strict
-request/response codecs for ``_discovery_verify.lean``.
+Pure filesystem helper layer with zero Lean role or wire-protocol coupling.
+Provides ``_Workspace`` (yielding an immutable single-slot ``_WorkspaceDirs``
+handle), ``make_private_tempdir`` / ``make_private_dir`` / ``cleanup_owned_dir``
+(shared with ``_toolchain``), ``write_new_file``, read-only/writable tree
+helpers, and ``O_NOFOLLOW`` / ``O_NONBLOCK`` regular-file readers.
 """
 
 import contextlib
 import hashlib
-import json
 import os
 import shutil
 import stat
@@ -16,42 +16,27 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Final, Self
+from typing import Final
 
 from ..budget import Budget
-from ..models import Incomplete, Rejected
-from ._bundle import MIN_OLEAN_BYTES, OLEAN_MAGIC, ArtifactRole, ProofMode
+from ._paths import is_valid_olean_header
 
 _STREAM_CHUNK_BYTES: Final[int] = 64 * 1024
-_MAX_CHECKER_RESPONSE_BYTES: Final[int] = 1 * 1024 * 1024
 _MAX_TYPE_REPR_BYTES: Final[int] = 64 * 1024 * 1024
 _O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK: Final[int] = getattr(os, "O_NONBLOCK", 0)
-_MAX_JSON_INT_DIGITS: Final[int] = 20
 
-_REJECTED_CODES: Final[frozenset[str]] = frozenset(
-    {
-        "invalid_module",
-        "forbidden_extension",
-        "disallowed_import",
-        "unsafe_constant",
-        "partial_constant",
-        "opaque_or_quot",
-        "duplicate_constant",
-        "conflicting_module",
-        "kernel_replay_failed",
-        "unknown_constant",
-        "sorry_detected",
-        "disallowed_axiom",
-        "unexpected_axiom_declaration",
-        "declaration_not_found",
-        "invalid_declaration_kind",
-        "unresolved_metavariables",
-        "not_a_prop",
-        "universe_mismatch",
-        "type_mismatch",
-        "kernel_check_failed",
-    }
+_WORKSPACE_SUBDIRS: Final[tuple[str, ...]] = (
+    "ro_src",
+    "ro_deps",
+    "ro_self",
+    "out",
+    "target_deps",
+    "target_self",
+    "sealed_staging",
+    "checker_work",
+    "home",
+    "tmp",
 )
 
 
@@ -67,57 +52,54 @@ class _UntrustedFileError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class _CheckerAccepted:
-    """Marker indicating the trusted Lean kernel checker returned ``ok: true``."""
+class _WorkspaceDirs:
+    """Immutable single-slot handle to an active ``0o700`` check workspace."""
+
+    root: Path
+
+    @property
+    def ro_src(self) -> Path:
+        return self.root / "ro_src"
+
+    @property
+    def ro_deps(self) -> Path:
+        return self.root / "ro_deps"
+
+    @property
+    def ro_self(self) -> Path:
+        return self.root / "ro_self"
+
+    @property
+    def out(self) -> Path:
+        return self.root / "out"
+
+    @property
+    def target_deps(self) -> Path:
+        return self.root / "target_deps"
+
+    @property
+    def target_self(self) -> Path:
+        return self.root / "target_self"
+
+    @property
+    def sealed_staging(self) -> Path:
+        return self.root / "sealed_staging"
+
+    @property
+    def checker_work(self) -> Path:
+        return self.root / "checker_work"
+
+    @property
+    def home(self) -> Path:
+        return self.root / "home"
+
+    @property
+    def tmp(self) -> Path:
+        return self.root / "tmp"
 
 
-@dataclass(frozen=True, slots=True)
-class _TargetClosure:
-    """Staged dependency and self ``.olean`` entries for a proof/refutation target."""
-
-    dep_oleans: tuple[tuple[str, Path], ...]
-    self_oleans: tuple[tuple[str, Path], ...]
-    declaration: str
-
-
-@dataclass(frozen=True, slots=True)
-class _StagedClosure:
-    """Validated and staged upstream closure for one artifact check."""
-
-    dep_oleans: tuple[tuple[str, Path], ...]
-    allowed_assumptions: tuple[str, ...]
-    dep_instances: tuple[str, ...]
-    assumption_instances: tuple[str, ...]
-    target: _TargetClosure | None
-
-
-@dataclass(frozen=True, slots=True)
-class _CheckerIO:
-    """Filesystem output and search paths passed to the Lean kernel checker."""
-
-    response_path: Path
-    type_repr_path: Path
-    sealed_out_path: Path | None
-    verified_olean_dirs: tuple[Path, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _CheckerRequestSpec:
-    """Typed parameters for building a Lean kernel checker JSON request."""
-
-    role: ArtifactRole
-    mode: ProofMode | None
-    sysroot: Path
-    closure: _StagedClosure
-    self_oleans: tuple[tuple[str, Path], ...]
-    entrypoint_module: str
-    declaration: str | None
-    io: _CheckerIO
-    max_heartbeats: int
-    max_rec_depth: int
-
-
-def _mkdir_0700(path: Path) -> None:
+def make_private_dir(path: Path) -> None:
+    """Creates ``path`` and any missing parents with explicit ``0o700`` permissions."""
     if path.exists():
         return
     missing: list[Path] = []
@@ -132,9 +114,17 @@ def _mkdir_0700(path: Path) -> None:
         os.chmod(part, 0o700)
 
 
+def make_private_tempdir(prefix: str, *, base_dir: Path | None = None) -> Path:
+    """Creates and returns a resolved ``0o700`` temporary directory."""
+    raw = tempfile.mkdtemp(prefix=prefix, dir=str(base_dir) if base_dir is not None else None)
+    root = Path(raw).resolve()
+    os.chmod(root, 0o700)
+    return root
+
+
 def write_new_file(path: Path, data: bytes | memoryview) -> None:
     """Writes ``data`` to a brand-new ``0o600`` regular file using ``O_EXCL | O_NOFOLLOW``."""
-    _mkdir_0700(path.parent)
+    make_private_dir(path.parent)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
     try:
         view = memoryview(data)
@@ -152,13 +142,11 @@ def _chmod_if_not_symlink(target: Path, mode: int) -> None:
         os.chmod(target, mode)
 
 
-def _chmod_readonly_files(base: Path, filenames: list[str], preserve_executable: bool) -> None:
-    for name in filenames:
-        fpath = base / name
-        if fpath.is_symlink():
-            continue
-        mode = 0o555 if preserve_executable and (fpath.stat().st_mode & 0o111) else 0o444
-        os.chmod(fpath, mode)
+def _chmod_readonly_entry(fpath: Path, preserve_executable: bool) -> None:
+    if fpath.is_symlink():
+        return
+    mode = 0o555 if preserve_executable and (fpath.stat().st_mode & 0o111) else 0o444
+    os.chmod(fpath, mode)
 
 
 def set_tree_readonly(root: Path, *, preserve_executable: bool = False) -> None:
@@ -167,7 +155,8 @@ def set_tree_readonly(root: Path, *, preserve_executable: bool = False) -> None:
         return
     for dirpath, _dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
         base = Path(dirpath)
-        _chmod_readonly_files(base, filenames, preserve_executable)
+        for name in filenames:
+            _chmod_readonly_entry(base / name, preserve_executable)
         os.chmod(base, 0o555)
 
 
@@ -185,6 +174,12 @@ def set_tree_writable(root: Path) -> None:
             _chmod_if_not_symlink(base / name, 0o700)
         for name in filenames:
             _chmod_if_not_symlink(base / name, 0o600)
+
+
+def cleanup_owned_dir(path: Path) -> None:
+    """Restores write permissions on ``path`` and recursively deletes it."""
+    set_tree_writable(path)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def _open_regular_nofollow(path: Path, root_dir: Path) -> tuple[int, int]:
@@ -222,7 +217,7 @@ def read_untrusted_file_nofollow(
     budget: Budget,
     require_olean_magic: bool = False,
 ) -> bytes:
-    """Reads a regular file under ``root_dir`` via ``O_NOFOLLOW`` with hard size and magic caps."""
+    """Reads a regular file under ``root_dir`` via ``O_NOFOLLOW | O_NONBLOCK`` with hard caps."""
     budget.check()
     fd, st_size = _open_regular_nofollow(path, root_dir)
     try:
@@ -230,7 +225,7 @@ def read_untrusted_file_nofollow(
             raise _UntrustedFileError("olean_size_limit", is_limit=True)
         with budget.reserve(st_size):
             buf = _read_fd_chunks(fd, max_bytes, budget)
-        if require_olean_magic and (len(buf) < MIN_OLEAN_BYTES or buf[:5] != OLEAN_MAGIC):
+        if require_olean_magic and not is_valid_olean_header(buf):
             raise _UntrustedFileError("invalid_module", is_limit=False)
         return bytes(buf)
     finally:
@@ -264,72 +259,22 @@ def stream_type_repr_digest(path: Path, *, root_dir: Path, prefix: bytes, budget
 
 
 class _Workspace:
-    """Context manager owning an isolated ``0o700`` directory tree for one check."""
+    """Context manager creating and cleaning up an isolated ``0o700`` check workspace."""
 
-    __slots__ = (
-        "_base_dir",
-        "checker_work",
-        "out",
-        "ro_deps",
-        "ro_self",
-        "ro_src",
-        "root",
-        "sealed_staging",
-        "target_deps",
-        "target_self",
-    )
+    __slots__ = ("_base_dir", "_root")
 
     def __init__(self, base_dir: Path | None = None) -> None:
         self._base_dir = base_dir
-        self.root = Path()
-        self.ro_src = Path()
-        self.ro_deps = Path()
-        self.ro_self = Path()
-        self.out = Path()
-        self.target_deps = Path()
-        self.target_self = Path()
-        self.sealed_staging = Path()
-        self.checker_work = Path()
+        self._root: Path | None = None
 
-    @property
-    def home(self) -> Path:
-        return self.root / "home"
-
-    @property
-    def tmp(self) -> Path:
-        return self.root / "tmp"
-
-    def __enter__(self) -> Self:
-        raw = tempfile.mkdtemp(
-            prefix="dn_v2_ws_",
-            dir=str(self._base_dir) if self._base_dir is not None else None,
-        )
-        root = Path(raw).resolve()
-        os.chmod(root, 0o700)
-        self.root = root
-        self.ro_src = root / "ro_src"
-        self.ro_deps = root / "ro_deps"
-        self.ro_self = root / "ro_self"
-        self.out = root / "out"
-        self.target_deps = root / "target_deps"
-        self.target_self = root / "target_self"
-        self.sealed_staging = root / "sealed_staging"
-        self.checker_work = root / "checker_work"
-        for sub in (
-            self.ro_src,
-            self.ro_deps,
-            self.ro_self,
-            self.out,
-            self.target_deps,
-            self.target_self,
-            self.sealed_staging,
-            self.checker_work,
-            self.home,
-            self.tmp,
-        ):
+    def __enter__(self) -> _WorkspaceDirs:
+        root = make_private_tempdir("dn_v2_ws_", base_dir=self._base_dir)
+        self._root = root
+        for name in _WORKSPACE_SUBDIRS:
+            sub = root / name
             sub.mkdir(mode=0o700)
             os.chmod(sub, 0o700)
-        return self
+        return _WorkspaceDirs(root=root)
 
     def __exit__(
         self,
@@ -337,96 +282,6 @@ class _Workspace:
         _exc_val: BaseException | None,
         _exc_tb: TracebackType | None,
     ) -> None:
-        if self.root != Path():
-            set_tree_writable(self.root)
-            shutil.rmtree(self.root, ignore_errors=True)
-
-
-def _olean_json(entries: tuple[tuple[str, Path], ...]) -> list[dict[str, str]]:
-    return [{"module": mod, "path": str(path)} for mod, path in entries]
-
-
-def _statement_fields(spec: _CheckerRequestSpec) -> dict[str, object]:
-    helpers = tuple(item for item in spec.self_oleans if item[0] != spec.entrypoint_module)
-    entry = next(item for item in spec.self_oleans if item[0] == spec.entrypoint_module)
-    return {
-        "command": "verify_and_seal_statement",
-        "statement_kind": spec.role,
-        "helper_oleans": _olean_json(helpers),
-        "entrypoint_olean": {"module": entry[0], "path": str(entry[1])},
-        "declaration": spec.declaration or "",
-        "sealed_out_path": str(spec.io.sealed_out_path),
-        "verified_olean_dirs": [str(p) for p in spec.io.verified_olean_dirs],
-    }
-
-
-def _proof_fields(spec: _CheckerRequestSpec) -> dict[str, object]:
-    fields: dict[str, object] = {
-        "command": "verify_proof",
-        "self_oleans": _olean_json(spec.self_oleans),
-        "entrypoint_module": spec.entrypoint_module,
-        "declaration": spec.declaration or "",
-        "mode": spec.mode or "standalone",
-    }
-    if spec.closure.target is not None:
-        fields["target"] = {
-            "dep_oleans": _olean_json(spec.closure.target.dep_oleans),
-            "self_oleans": _olean_json(spec.closure.target.self_oleans),
-            "declaration": spec.closure.target.declaration,
-        }
-    return fields
-
-
-def build_checker_request(spec: _CheckerRequestSpec) -> dict[str, object]:
-    """Builds the canonical JSON request payload for ``_discovery_verify.lean``."""
-    base: dict[str, object] = {
-        "sysroot": str(spec.sysroot),
-        "dep_oleans": _olean_json(spec.closure.dep_oleans),
-        "allowed_assumptions": list(spec.closure.allowed_assumptions),
-        "response_path": str(spec.io.response_path),
-        "type_repr_out_path": str(spec.io.type_repr_path),
-        "max_heartbeats": spec.max_heartbeats,
-        "max_rec_depth": spec.max_rec_depth,
-        "mathlib": False,
-    }
-    if spec.role == "definition":
-        base["command"] = "verify_context"
-        base["self_oleans"] = _olean_json(spec.self_oleans)
-        return base
-    extra = _statement_fields(spec) if spec.role in {"claim", "axiom"} else _proof_fields(spec)
-    base.update(extra)
-    return base
-
-
-def _parse_bounded_response_int(token: str) -> int:
-    if len(token) > _MAX_JSON_INT_DIGITS:
-        raise ValueError("integer literal too large")
-    return int(token)
-
-
-def parse_checker_response(
-    response_path: Path, *, root_dir: Path, budget: Budget
-) -> _CheckerAccepted | Rejected | Incomplete:
-    """Reads and strictly validates the Lean kernel checker response JSON file."""
-    try:
-        raw_bytes = read_untrusted_file_nofollow(
-            response_path, root_dir=root_dir, max_bytes=_MAX_CHECKER_RESPONSE_BYTES, budget=budget
-        )
-    except _UntrustedFileError as err:
-        return Incomplete("output_limit" if err.is_limit else "malformed_checker_response")
-    try:
-        parsed: object = json.loads(
-            raw_bytes.decode("utf-8"), parse_int=_parse_bounded_response_int
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return Incomplete("malformed_checker_response")
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("ok"), bool):
-        return Incomplete("malformed_checker_response")
-    if parsed["ok"]:
-        return _CheckerAccepted()
-    code = parsed.get("code")
-    if code == "invalid_request":
-        return Incomplete("checker_protocol_error")
-    if isinstance(code, str) and code in _REJECTED_CODES:
-        return Rejected(code)
-    return Incomplete("malformed_checker_response")
+        if self._root is not None:
+            cleanup_owned_dir(self._root)
+            self._root = None

@@ -14,55 +14,24 @@ from typing import Final, NoReturn
 from ..budget import Budget
 from ..checking.backends import Bundle
 from ._paths import (
-    HASH_CHUNK_BYTES as _HASH_CHUNK_BYTES,
-)
-from ._paths import (
-    ArtifactRole as ArtifactRole,
-)
-from ._paths import (
-    BundleError as BundleError,
-)
-from ._paths import (
-    BundleFileKind as BundleFileKind,
-)
-from ._paths import (
-    ProofMode as ProofMode,
-)
-from ._paths import (
-    compute_instance_digest as compute_instance_digest,
-)
-from ._paths import (
-    expected_bundle_rel_path as expected_bundle_rel_path,
-)
-from ._paths import (
-    folded_module_name as folded_module_name,
-)
-from ._paths import (
-    is_valid_module_name as is_valid_module_name,
-)
-from ._paths import (
-    is_valid_utf8 as is_valid_utf8,
-)
-from ._paths import (
-    module_to_rel_path as module_to_rel_path,
-)
-from ._paths import (
-    path_to_module as path_to_module,
-)
-from ._paths import (
-    stream_sha256 as _stream_sha256,
-)
-from ._paths import (
-    type_digest_prefix as type_digest_prefix,
+    BUNDLE_MAGIC,
+    HASH_CHUNK_BYTES,
+    MAX_MANIFEST_BYTES,
+    MIN_OLEAN_BYTES,
+    ArtifactRole,
+    BundleError,
+    BundleFileKind,
+    expected_bundle_rel_path,
+    folded_module_name,
+    is_clean_text,
+    is_valid_module_name,
+    is_valid_olean_header,
+    parse_bounded_json_int,
+    stream_sha256,
 )
 
-BUNDLE_MAGIC: Final[bytes] = b"DNLEAN\x01\x00"
-OLEAN_MAGIC: Final[bytes] = b"olean"
-MIN_OLEAN_BYTES: Final[int] = 16
-MAX_MANIFEST_BYTES: Final[int] = 4 * 1024 * 1024
 _HEADER_BYTES: Final[int] = 12
 _HEX_DIGEST_LEN: Final[int] = 64
-_MAX_INT_DIGITS: Final[int] = 20
 _HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 
 _ROLE_MAP: Final[dict[str, ArtifactRole]] = {
@@ -77,6 +46,8 @@ _KIND_MAP: Final[dict[str, BundleFileKind]] = {
     "self_server": "self_server",
     "self_private": "self_private",
     "sealed_olean": "sealed_olean",
+    "sealed_server": "sealed_server",
+    "sealed_private": "sealed_private",
 }
 _MANIFEST_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -97,6 +68,8 @@ _FILE_KEYS: Final[frozenset[str]] = frozenset({"kind", "module", "path", "size",
 
 @dataclass(frozen=True, slots=True)
 class BundleFileInput:
+    """In-memory file entry supplied to ``encode_bundle``."""
+
     kind: BundleFileKind
     module: str
     data: bytes
@@ -104,6 +77,8 @@ class BundleFileInput:
 
 @dataclass(frozen=True, slots=True)
 class BundleFileEntry:
+    """Validated file index entry inside a ``BundleManifest``."""
+
     kind: BundleFileKind
     module: str
     path: str
@@ -112,34 +87,27 @@ class BundleFileEntry:
     offset: int
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BundleMetadata:
+    """Canonical semantic metadata shared between ``BundleManifest`` and ``encode_bundle``."""
+
+    policy_fingerprint_hex: str
+    role: ArtifactRole
+    declaration: str | None
+    has_target: bool
+    toolchain: str
+    entrypoint_module: str
+    self_order: tuple[str, ...]
+    dep_instances: tuple[str, ...]
+    assumption_instances: tuple[str, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class BundleManifest:
-    policy_fingerprint_hex: str
-    role: ArtifactRole
-    declaration: str | None
-    has_target: bool
-    toolchain: str
-    entrypoint_module: str
-    self_order: tuple[str, ...]
-    dep_instances: tuple[str, ...]
-    assumption_instances: tuple[str, ...]
+    """Validated manifest pairing semantic metadata with ordered payload entries."""
+
+    meta: BundleMetadata
     files: tuple[BundleFileEntry, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class BundleEncodeRequest:
-    policy_fingerprint_hex: str
-    role: ArtifactRole
-    declaration: str | None
-    has_target: bool
-    toolchain: str
-    entrypoint_module: str
-    self_order: tuple[str, ...]
-    dep_instances: tuple[str, ...]
-    assumption_instances: tuple[str, ...]
-    files: tuple[BundleFileInput, ...]
-    max_bundle_bytes: int
-    max_olean_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,11 +126,15 @@ class DecodedBundle:
                 return entry
         return None
 
-    def sealed_entry(self) -> BundleFileEntry | None:
-        for entry in self.manifest.files:
-            if entry.kind == "sealed_olean":
-                return entry
-        return None
+
+def _is_hex_digest(text: str) -> bool:
+    return len(text) == _HEX_DIGEST_LEN and all(ch in _HEX_CHARS for ch in text)
+
+
+def _canonical_manifest_bytes(payload: dict[str, object]) -> bytes:
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("ascii")
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -178,35 +150,84 @@ def _reject_json_num(_token: str) -> NoReturn:
     raise BundleError("corrupt_bundle")
 
 
-def _parse_bounded_int(token: str) -> int:
-    if len(token) > _MAX_INT_DIGITS:
-        raise BundleError("corrupt_bundle")
-    return int(token)
-
-
 def _parse_manifest_json(manifest_bytes: bytes) -> dict[str, object]:
     try:
         parsed: object = json.loads(
             manifest_bytes.decode("utf-8"),
             object_pairs_hook=_reject_duplicate_keys,
-            parse_int=_parse_bounded_int,
+            parse_int=parse_bounded_json_int,
             parse_float=_reject_json_num,
             parse_constant=_reject_json_num,
         )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as err:
         raise BundleError("corrupt_bundle") from err
-    if not isinstance(parsed, dict):
-        raise BundleError("corrupt_bundle")
-    canonical = json.dumps(
-        parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    ).encode("ascii")
-    if canonical != manifest_bytes:
+    if not isinstance(parsed, dict) or _canonical_manifest_bytes(parsed) != manifest_bytes:
         raise BundleError("corrupt_bundle")
     return parsed
 
 
+def _check_sorted_hex_tuple(values: tuple[str, ...]) -> None:
+    prev: str | None = None
+    for digest in values:
+        if not _is_hex_digest(digest) or (prev is not None and digest <= prev):
+            raise BundleError("corrupt_bundle")
+        prev = digest
+
+
+def _check_metadata_invariants(meta: BundleMetadata) -> None:
+    if (
+        not _is_hex_digest(meta.policy_fingerprint_hex)
+        or not is_clean_text(meta.toolchain)
+        or not is_valid_module_name(meta.entrypoint_module)
+        or not meta.self_order
+    ):
+        raise BundleError("corrupt_bundle")
+    if meta.role == "definition":
+        if meta.declaration is not None:
+            raise BundleError("corrupt_bundle")
+    elif meta.declaration is None or not is_clean_text(meta.declaration):
+        raise BundleError("corrupt_bundle")
+    if (meta.role in {"definition", "claim", "axiom"} and meta.has_target) or (
+        meta.role == "refutation" and not meta.has_target
+    ):
+        raise BundleError("corrupt_bundle")
+    if meta.role in {"definition", "claim", "axiom"} and meta.assumption_instances:
+        raise BundleError("corrupt_bundle")
+    if len(set(meta.self_order)) != len(meta.self_order) or any(
+        not is_valid_module_name(mod) for mod in meta.self_order
+    ):
+        raise BundleError("corrupt_bundle")
+    _check_sorted_hex_tuple(meta.dep_instances)
+    _check_sorted_hex_tuple(meta.assumption_instances)
+
+
+def _check_file_invariants(meta: BundleMetadata, files: tuple[BundleFileEntry, ...]) -> None:
+    by_kind: dict[BundleFileKind, set[str]] = {k: set() for k in _KIND_MAP.values()}
+    for entry in files:
+        by_kind[entry.kind].add(entry.module)
+    self_mods = by_kind["self_olean"]
+    if (
+        len(self_mods) != len(meta.self_order)
+        or self_mods != set(meta.self_order)
+        or meta.entrypoint_module not in self_mods
+        or len({folded_module_name(mod) for mod in self_mods}) != len(self_mods)
+    ):
+        raise BundleError("corrupt_bundle")
+    if by_kind["self_server"] != by_kind["self_private"] or not (
+        by_kind["self_server"] <= self_mods
+    ):
+        raise BundleError("corrupt_bundle")
+    expected_sealed = {meta.entrypoint_module} if meta.role in {"claim", "axiom"} else set()
+    if by_kind["sealed_olean"] != expected_sealed:
+        raise BundleError("corrupt_bundle")
+    if by_kind["sealed_server"] != by_kind["sealed_private"] or not (
+        by_kind["sealed_server"] <= expected_sealed
+    ):
+        raise BundleError("corrupt_bundle")
+
+
 class _ManifestValidator:
-    """Pure schema and invariant validator for untrusted bundle manifest objects."""
+    """Pure schema validator turning untrusted JSON dicts into ``BundleManifest``."""
 
     __slots__ = ("_body_offset", "_max_olean_bytes", "_total_len")
 
@@ -218,33 +239,30 @@ class _ManifestValidator:
     def validate(self, raw: dict[str, object]) -> BundleManifest:
         if set(raw.keys()) != _MANIFEST_KEYS:
             raise BundleError("corrupt_bundle")
-        fp_hex = self._req_hex(raw["policy_fingerprint_hex"])
         role = _ROLE_MAP.get(self._req_str(raw["role"]))
         if role is None:
             raise BundleError("corrupt_bundle")
-        declaration = self._req_declaration(raw["declaration"], role)
-        has_target = self._req_has_target(raw["has_target"], role)
-        toolchain = self._req_clean_str(raw["toolchain"])
-        entrypoint = self._req_module(raw["entrypoint_module"])
-        self_order = self._req_module_order(raw["self_order"])
-        dep_instances = self._req_sorted_hex_list(raw["dep_instances"])
-        assumption_instances = self._req_sorted_hex_list(raw["assumption_instances"])
-        if role in {"definition", "claim", "axiom"} and assumption_instances:
+        decl_val = raw["declaration"]
+        if decl_val is not None and not isinstance(decl_val, str):
             raise BundleError("corrupt_bundle")
-        files = self._parse_files(raw["files"])
-        self._check_file_invariants(role, entrypoint, self_order, files)
-        return BundleManifest(
-            fp_hex,
-            role,
-            declaration,
-            has_target,
-            toolchain,
-            entrypoint,
-            self_order,
-            dep_instances,
-            assumption_instances,
-            files,
+        has_target = raw["has_target"]
+        if not isinstance(has_target, bool):
+            raise BundleError("corrupt_bundle")
+        meta = BundleMetadata(
+            policy_fingerprint_hex=self._req_str(raw["policy_fingerprint_hex"]),
+            role=role,
+            declaration=decl_val,
+            has_target=has_target,
+            toolchain=self._req_str(raw["toolchain"]),
+            entrypoint_module=self._req_str(raw["entrypoint_module"]),
+            self_order=self._req_str_tuple(raw["self_order"]),
+            dep_instances=self._req_str_tuple(raw["dep_instances"]),
+            assumption_instances=self._req_str_tuple(raw["assumption_instances"]),
         )
+        _check_metadata_invariants(meta)
+        files = self._parse_files(raw["files"])
+        _check_file_invariants(meta, files)
+        return BundleManifest(meta=meta, files=files)
 
     # lint-reason: untrusted bundle JSON boundary
     def _req_str(self, value: object) -> str:
@@ -253,71 +271,10 @@ class _ManifestValidator:
         return value
 
     # lint-reason: untrusted bundle JSON boundary
-    def _req_hex(self, value: object) -> str:
-        text = self._req_str(value)
-        if len(text) != _HEX_DIGEST_LEN or not all(ch in _HEX_CHARS for ch in text):
-            raise BundleError("corrupt_bundle")
-        return text
-
-    # lint-reason: untrusted bundle JSON boundary
-    def _req_clean_str(self, value: object) -> str:
-        text = self._req_str(value)
-        if not text.strip() or "\x00" in text or not is_valid_utf8(text):
-            raise BundleError("corrupt_bundle")
-        return text
-
-    # lint-reason: untrusted bundle JSON boundary
-    def _req_module(self, value: object) -> str:
-        mod = self._req_str(value)
-        if not is_valid_module_name(mod):
-            raise BundleError("corrupt_bundle")
-        return mod
-
-    # lint-reason: untrusted bundle JSON boundary
-    def _req_declaration(self, value: object, role: ArtifactRole) -> str | None:
-        if role == "definition":
-            if value is not None:
-                raise BundleError("corrupt_bundle")
-            return None
-        return self._req_clean_str(value)
-
-    # lint-reason: untrusted bundle JSON boundary
-    def _req_has_target(self, value: object, role: ArtifactRole) -> bool:
-        if not isinstance(value, bool):
-            raise BundleError("corrupt_bundle")
-        if (role in {"definition", "claim", "axiom"} and value) or (
-            role == "refutation" and not value
-        ):
-            raise BundleError("corrupt_bundle")
-        return value
-
-    # lint-reason: untrusted bundle JSON boundary
-    def _req_module_order(self, value: object) -> tuple[str, ...]:
-        if not isinstance(value, list) or not value:
-            raise BundleError("corrupt_bundle")
-        mods: list[str] = []
-        seen: set[str] = set()
-        for item in value:
-            mod = self._req_module(item)
-            if mod in seen:
-                raise BundleError("corrupt_bundle")
-            seen.add(mod)
-            mods.append(mod)
-        return tuple(mods)
-
-    # lint-reason: untrusted bundle JSON boundary
-    def _req_sorted_hex_list(self, value: object) -> tuple[str, ...]:
+    def _req_str_tuple(self, value: object) -> tuple[str, ...]:
         if not isinstance(value, list):
             raise BundleError("corrupt_bundle")
-        items: list[str] = []
-        prev: str | None = None
-        for item in value:
-            digest = self._req_hex(item)
-            if prev is not None and digest <= prev:
-                raise BundleError("corrupt_bundle")
-            prev = digest
-            items.append(digest)
-        return tuple(items)
+        return tuple(self._req_str(item) for item in value)
 
     # lint-reason: untrusted bundle JSON boundary
     def _parse_one_file(self, item: object, offset: int) -> BundleFileEntry:
@@ -326,11 +283,15 @@ class _ManifestValidator:
         kind = _KIND_MAP.get(self._req_str(item["kind"]))
         if kind is None:
             raise BundleError("corrupt_bundle")
-        module = self._req_module(item["module"])
+        module = self._req_str(item["module"])
+        if not is_valid_module_name(module):
+            raise BundleError("corrupt_bundle")
         size = item["size"]
         rel_path = expected_bundle_rel_path(kind, module)
+        sha_hex = self._req_str(item["sha256"])
         if (
             self._req_str(item["path"]) != rel_path
+            or not _is_hex_digest(sha_hex)
             or isinstance(size, bool)
             or not isinstance(size, int)
             or size < 0
@@ -340,7 +301,7 @@ class _ManifestValidator:
             raise BundleError("olean_size_limit")
         if kind in {"self_olean", "sealed_olean"} and size < MIN_OLEAN_BYTES:
             raise BundleError("corrupt_bundle")
-        return BundleFileEntry(kind, module, rel_path, size, self._req_hex(item["sha256"]), offset)
+        return BundleFileEntry(kind, module, rel_path, size, sha_hex, offset)
 
     # lint-reason: untrusted bundle JSON boundary
     def _parse_files(self, value: object) -> tuple[BundleFileEntry, ...]:
@@ -363,38 +324,6 @@ class _ManifestValidator:
             raise BundleError("corrupt_bundle")
         return tuple(entries)
 
-    def _check_file_invariants(
-        self,
-        role: ArtifactRole,
-        entrypoint: str,
-        self_order: tuple[str, ...],
-        files: tuple[BundleFileEntry, ...],
-    ) -> None:
-        by_kind: dict[BundleFileKind, set[str]] = {
-            "self_olean": set(),
-            "self_server": set(),
-            "self_private": set(),
-            "sealed_olean": set(),
-        }
-        for entry in files:
-            by_kind[entry.kind].add(entry.module)
-        self_mods = by_kind["self_olean"]
-        if (
-            len(self_mods) != len(self_order)
-            or self_mods != set(self_order)
-            or entrypoint not in self_mods
-        ):
-            raise BundleError("corrupt_bundle")
-        if len({folded_module_name(mod) for mod in self_mods}) != len(self_mods):
-            raise BundleError("corrupt_bundle")
-        if by_kind["self_server"] != by_kind["self_private"] or not (
-            by_kind["self_server"] <= self_mods
-        ):
-            raise BundleError("corrupt_bundle")
-        expected_sealed = {entrypoint} if role in {"claim", "axiom"} else set()
-        if by_kind["sealed_olean"] != expected_sealed:
-            raise BundleError("corrupt_bundle")
-
 
 def decode_bundle(
     raw: bytes, *, max_bundle_bytes: int, max_olean_bytes: int, budget: Budget
@@ -409,7 +338,7 @@ def decode_bundle(
     body_offset = _HEADER_BYTES + manifest_len
     if manifest_len == 0 or manifest_len > MAX_MANIFEST_BYTES or body_offset > len(raw):
         raise BundleError("corrupt_bundle")
-    budget.charge(1 + manifest_len // _HASH_CHUNK_BYTES)
+    budget.charge(1 + manifest_len // HASH_CHUNK_BYTES)
     with budget.reserve(manifest_len * 5):
         manifest_obj = _parse_manifest_json(raw[_HEADER_BYTES:body_offset])
         manifest = _ManifestValidator(
@@ -418,39 +347,44 @@ def decode_bundle(
     view = memoryview(raw)
     for entry in manifest.files:
         chunk = view[entry.offset : entry.offset + entry.size]
-        if entry.kind in {"self_olean", "sealed_olean"} and chunk[:5] != OLEAN_MAGIC:
+        if entry.kind in {"self_olean", "sealed_olean"} and not is_valid_olean_header(chunk):
             raise BundleError("corrupt_bundle")
-        if _stream_sha256(chunk, budget) != entry.sha256:
+        if stream_sha256(chunk, budget) != entry.sha256:
             raise BundleError("corrupt_bundle")
     return DecodedBundle(manifest=manifest, _raw=raw)
 
 
-def _prepare_encode_files(
-    req: BundleEncodeRequest, budget: Budget
-) -> tuple[list[dict[str, object]], list[bytes], int]:
-    meta_list: list[dict[str, object]] = []
+def _prepare_encode_entries(
+    files: tuple[BundleFileInput, ...], max_olean_bytes: int, budget: Budget
+) -> tuple[tuple[BundleFileEntry, ...], list[bytes], int]:
+    entries: list[BundleFileEntry] = []
     blobs: list[bytes] = []
+    prev_key: tuple[str, str] | None = None
     total_payload = 0
-    for item in sorted(req.files, key=lambda x: (x.kind, x.module)):
-        size = len(item.data)
-        if size > req.max_olean_bytes:
-            raise BundleError("olean_size_limit")
-        if item.kind in {"self_olean", "sealed_olean"} and (
-            size < MIN_OLEAN_BYTES or item.data[:5] != OLEAN_MAGIC
-        ):
+    for item in sorted(files, key=lambda x: (x.kind, x.module)):
+        key = (item.kind, item.module)
+        if not is_valid_module_name(item.module) or (prev_key is not None and key <= prev_key):
             raise BundleError("corrupt_bundle")
-        meta_list.append(
-            {
-                "kind": item.kind,
-                "module": item.module,
-                "path": expected_bundle_rel_path(item.kind, item.module),
-                "size": size,
-                "sha256": _stream_sha256(memoryview(item.data), budget),
-            }
+        prev_key = key
+        size = len(item.data)
+        if size > max_olean_bytes:
+            raise BundleError("olean_size_limit")
+        if item.kind in {"self_olean", "sealed_olean"} and not is_valid_olean_header(item.data):
+            raise BundleError("corrupt_bundle")
+        sha_hex = stream_sha256(memoryview(item.data), budget)
+        entries.append(
+            BundleFileEntry(
+                item.kind,
+                item.module,
+                expected_bundle_rel_path(item.kind, item.module),
+                size,
+                sha_hex,
+                total_payload,
+            )
         )
         blobs.append(item.data)
         total_payload += size
-    return meta_list, blobs, total_payload
+    return tuple(entries), blobs, total_payload
 
 
 def _assemble_bundle(manifest_bytes: bytes, blobs: list[bytes], total_size: int) -> Bundle:
@@ -466,32 +400,57 @@ def _assemble_bundle(manifest_bytes: bytes, blobs: list[bytes], total_size: int)
     return Bundle(bytes(out))
 
 
-def encode_bundle(req: BundleEncodeRequest, *, budget: Budget) -> Bundle:
+def _manifest_dict(meta: BundleMetadata, entries: tuple[BundleFileEntry, ...]) -> dict[str, object]:
+    return {
+        "policy_fingerprint_hex": meta.policy_fingerprint_hex,
+        "role": meta.role,
+        "declaration": meta.declaration,
+        "has_target": meta.has_target,
+        "toolchain": meta.toolchain,
+        "entrypoint_module": meta.entrypoint_module,
+        "self_order": list(meta.self_order),
+        "dep_instances": list(meta.dep_instances),
+        "assumption_instances": list(meta.assumption_instances),
+        "files": [
+            {
+                "kind": e.kind,
+                "module": e.module,
+                "path": e.path,
+                "size": e.size,
+                "sha256": e.sha256,
+            }
+            for e in entries
+        ],
+    }
+
+
+def encode_bundle(
+    meta: BundleMetadata,
+    files: tuple[BundleFileInput, ...],
+    *,
+    max_bundle_bytes: int,
+    max_olean_bytes: int,
+    budget: Budget,
+) -> Bundle:
     """Encodes validated artifact outputs into a canonical binary ``Bundle``."""
     budget.check()
-    meta_list, blobs, total_payload = _prepare_encode_files(req, budget)
-    manifest_obj: dict[str, object] = {
-        "policy_fingerprint_hex": req.policy_fingerprint_hex,
-        "role": req.role,
-        "declaration": req.declaration,
-        "has_target": req.has_target,
-        "toolchain": req.toolchain,
-        "entrypoint_module": req.entrypoint_module,
-        "self_order": list(req.self_order),
-        "dep_instances": sorted(set(req.dep_instances)),
-        "assumption_instances": sorted(set(req.assumption_instances)),
-        "files": meta_list,
-    }
-    manifest_bytes = json.dumps(
-        manifest_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    ).encode("ascii")
+    normalized = BundleMetadata(
+        policy_fingerprint_hex=meta.policy_fingerprint_hex,
+        role=meta.role,
+        declaration=meta.declaration,
+        has_target=meta.has_target,
+        toolchain=meta.toolchain,
+        entrypoint_module=meta.entrypoint_module,
+        self_order=meta.self_order,
+        dep_instances=tuple(sorted(set(meta.dep_instances))),
+        assumption_instances=tuple(sorted(set(meta.assumption_instances))),
+    )
+    _check_metadata_invariants(normalized)
+    entries, blobs, total_payload = _prepare_encode_entries(files, max_olean_bytes, budget)
+    _check_file_invariants(normalized, entries)
+    manifest_bytes = _canonical_manifest_bytes(_manifest_dict(normalized, entries))
     total_size = _HEADER_BYTES + len(manifest_bytes) + total_payload
-    if len(manifest_bytes) > MAX_MANIFEST_BYTES or total_size > req.max_bundle_bytes:
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES or total_size > max_bundle_bytes:
         raise BundleError("bundle_size_limit")
-    _ManifestValidator(
-        body_offset=_HEADER_BYTES + len(manifest_bytes),
-        total_len=total_size,
-        max_olean_bytes=req.max_olean_bytes,
-    ).validate(manifest_obj)
     with budget.reserve(total_size * 2):
         return _assemble_bundle(manifest_bytes, blobs, total_size)

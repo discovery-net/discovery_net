@@ -12,7 +12,8 @@ configured or ``allow_unsandboxed=True`` is explicitly requested for local
 development or tests.
 """
 
-from ._checker import LeanArtifactChecker, LeanCheckerConfig
+from ._checker import LeanArtifactChecker
+from ._config import LeanCheckerConfig
 
 __all__ = [
     "LeanArtifactChecker",

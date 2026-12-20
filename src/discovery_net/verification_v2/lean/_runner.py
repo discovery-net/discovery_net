@@ -3,9 +3,8 @@
 Defines the private ``_ProcessRunner`` dependency-injection seam used by
 ``LeanArtifactChecker`` so OS confinement backends can be swapped in without
 changing compilation or replay orchestration. Includes a fail-closed
-``_UnavailableSandboxRunner`` default and a bounded ``_BoundedSubprocessRunner``
-that scrubs environment variables, caps combined output bytes, kills full
-process groups on abort, and respects enclosing ``Budget`` deadlines.
+``_UnavailableSandboxRunner`` default, a bounded ``_BoundedSubprocessRunner``,
+and shared ``map_process_outcome`` translation.
 """
 
 import contextlib
@@ -17,9 +16,10 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, Protocol, assert_never
 
 from ..budget import Budget
+from ..models import Incomplete, Rejected
 
 _MAX_RETAINED_STREAM_BYTES: Final[int] = 64 * 1024
 _READ_CHUNK_BYTES: Final[int] = 64 * 1024
@@ -102,6 +102,10 @@ class _ProcessRunner(Protocol):
         """Stable tag identifying this runner's confinement class for policy digests."""
         ...
 
+    def is_available(self) -> bool:
+        """Returns whether this runner can execute subprocesses (false when failing closed)."""
+        ...
+
     def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         """Executes ``spec`` under ``budget`` and returns a discriminated outcome."""
         ...
@@ -116,6 +120,9 @@ class _UnavailableSandboxRunner:
     def policy_tag(self) -> bytes:
         return b"unavailable-v1"
 
+    def is_available(self) -> bool:
+        return False
+
     def run(self, _spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         budget.check()
         return _ProcessSandboxUnavailable(
@@ -124,6 +131,32 @@ class _UnavailableSandboxRunner:
 
 
 _UNAVAILABLE_RUNNER: Final[_UnavailableSandboxRunner] = _UnavailableSandboxRunner()
+
+
+def map_process_outcome(
+    outcome: _ProcessOutcome,
+    *,
+    non_zero: Rejected | Incomplete,
+    spawn_error_cause: str = "spawn_error",
+) -> Rejected | Incomplete | None:
+    """Maps a ``_ProcessOutcome`` to ``None`` on exit 0 or a typed failure outcome."""
+    match outcome:
+        case _ProcessExited(returncode=0):
+            return None
+        case _ProcessExited():
+            return non_zero
+        case _ProcessTimedOut():
+            return Incomplete("timeout")
+        case _ProcessOutputExceeded():
+            return Incomplete("output_limit")
+        case _ProcessMemoryExceeded():
+            return Incomplete("memory_limit")
+        case _ProcessSandboxUnavailable():
+            return Incomplete("sandbox_unavailable")
+        case _ProcessSpawnError():
+            return Incomplete(spawn_error_cause)
+        case _:
+            assert_never(outcome)
 
 
 def build_clean_env(
@@ -177,23 +210,18 @@ def _close_pipes(proc: subprocess.Popen[bytes]) -> None:
             stream.close()
 
 
-def _read_fd_chunk(fd: int) -> bytes | None:
-    try:
-        return os.read(fd, _READ_CHUNK_BYTES)
-    except BlockingIOError:
-        return None
-    except OSError:
-        return b""
-
-
-def _handle_ready_event(
-    selector: selectors.BaseSelector,
-    key: selectors.SelectorKey,
-    state: _DrainState,
+def _consume_ready_fd(
+    selector: selectors.BaseSelector, key: selectors.SelectorKey, state: _DrainState
 ) -> None:
+    if state.output_exceeded:
+        return
     fd = int(key.fd)
-    chunk = _read_fd_chunk(fd)
-    if chunk is None:
+    try:
+        chunk = os.read(fd, _READ_CHUNK_BYTES)
+    except BlockingIOError:
+        return
+    except OSError:
+        selector.unregister(fd)
         return
     if not chunk:
         selector.unregister(fd)
@@ -207,32 +235,16 @@ def _handle_ready_event(
         state.output_exceeded = True
 
 
-def _drain_batch(
-    selector: selectors.BaseSelector,
-    events: list[tuple[selectors.SelectorKey, int]],
-    state: _DrainState,
-) -> bool:
-    for key, _mask in events:
-        _handle_ready_event(selector, key, state)
-        if state.output_exceeded:
-            return True
-    return False
-
-
 def _drain_pipes(
-    selector: selectors.BaseSelector,
-    state: _DrainState,
-    deadline: float,
-    budget: Budget,
+    selector: selectors.BaseSelector, state: _DrainState, deadline: float, budget: Budget
 ) -> None:
-    while selector.get_map():
+    while selector.get_map() and not state.output_exceeded:
         remaining = deadline - time.monotonic()
         if remaining <= 0.0 or budget.seconds_remaining <= 0.0:
             state.timed_out = True
             return
-        events = selector.select(timeout=min(remaining, _POLL_SLICE_SECONDS))
-        if _drain_batch(selector, events, state):
-            return
+        for key, _mask in selector.select(timeout=min(remaining, _POLL_SLICE_SECONDS)):
+            _consume_ready_fd(selector, key, state)
 
 
 def _wait_after_eof(
@@ -263,10 +275,7 @@ def _wait_after_eof(
 
 
 def _run_and_drain(
-    proc: subprocess.Popen[bytes],
-    spec: _ProcessSpec,
-    effective_timeout: float,
-    budget: Budget,
+    proc: subprocess.Popen[bytes], spec: _ProcessSpec, effective_timeout: float, budget: Budget
 ) -> _ProcessOutcome:
     assert proc.stdout is not None
     assert proc.stderr is not None
@@ -300,6 +309,9 @@ class _BoundedSubprocessRunner:
     @property
     def policy_tag(self) -> bytes:
         return b"unsandboxed-v1"
+
+    def is_available(self) -> bool:
+        return True
 
     def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         budget.check()

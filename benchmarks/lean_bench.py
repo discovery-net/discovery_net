@@ -52,13 +52,15 @@ from discovery_net.verification_v2.checking.backends import (  # noqa: E402
 )
 from discovery_net.verification_v2.lean import LeanArtifactChecker, LeanCheckerConfig  # noqa: E402
 from discovery_net.verification_v2.lean._bundle import (  # noqa: E402
-    BUNDLE_MAGIC,
-    OLEAN_MAGIC,
-    BundleEncodeRequest,
-    BundleError,
     BundleFileInput,
+    BundleMetadata,
     decode_bundle,
     encode_bundle,
+)
+from discovery_net.verification_v2.lean._paths import (  # noqa: E402
+    BUNDLE_MAGIC,
+    OLEAN_MAGIC,
+    BundleError,
 )
 from discovery_net.verification_v2.lean._runner import (  # noqa: E402
     _ProcessExited,
@@ -66,7 +68,10 @@ from discovery_net.verification_v2.lean._runner import (  # noqa: E402
     _ProcessOutputExceeded,
     _ProcessSpec,
 )
-from discovery_net.verification_v2.lean._toolchain import _ToolchainInfo  # noqa: E402
+from discovery_net.verification_v2.lean._toolchain import (  # noqa: E402
+    _DiscoveredLean,
+    _ToolchainInfo,
+)
 from discovery_net.verification_v2.lean._workspace import (  # noqa: E402
     _Workspace,
     set_tree_readonly,
@@ -237,7 +242,7 @@ def _budget(work: int = 10_000_000) -> Budget:
 
 def _encode_payload_bundle(payload_kib: int) -> bytes:
     blob = OLEAN_MAGIC + bytes(payload_kib * _KIB - len(OLEAN_MAGIC))
-    req = BundleEncodeRequest(
+    meta = BundleMetadata(
         policy_fingerprint_hex=_FAKE_FP_HEX,
         role="definition",
         declaration=None,
@@ -247,11 +252,14 @@ def _encode_payload_bundle(payload_kib: int) -> bytes:
         self_order=("Main",),
         dep_instances=(),
         assumption_instances=(),
-        files=(BundleFileInput("self_olean", "Main", blob),),
+    )
+    return encode_bundle(
+        meta,
+        (BundleFileInput("self_olean", "Main", blob),),
         max_bundle_bytes=16 * _MIB,
         max_olean_bytes=16 * _MIB,
+        budget=_budget(),
     )
-    return encode_bundle(req, budget=_budget())
 
 
 def _build_bundle_decode_large_payload(n_kib: int) -> _PreparedTrial:
@@ -407,6 +415,9 @@ class _BombMockRunner:
     def policy_tag(self) -> bytes:
         return b"bench-bomb-v1"
 
+    def is_available(self) -> bool:
+        return True
+
     def run(self, _spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         budget.charge(1)
         return _ProcessOutputExceeded(4096, 100_000)
@@ -423,6 +434,9 @@ class _ReplayMockRunner:
     @property
     def policy_tag(self) -> bytes:
         return b"bench-replay-v1"
+
+    def is_available(self) -> bool:
+        return True
 
     def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         budget.charge(1)
@@ -448,7 +462,8 @@ def _bench_toolchain(base_dir: Path) -> _ToolchainInfo:
     cdir.mkdir(exist_ok=True)
     exe = cdir / "checker"
     exe.write_bytes(b"")
-    return _ToolchainInfo("4.36.0", base_dir, base_dir, "/mock/lean", cdir, cdir / "Run.lean", exe)
+    lean = _DiscoveredLean("4.36.0", base_dir, base_dir, "/mock/lean")
+    return _ToolchainInfo(lean, cdir, cdir / "Run.lean", exe)
 
 
 def _build_mock_runner_output_bomb_abort(n_calls: int) -> _PreparedTrial:
