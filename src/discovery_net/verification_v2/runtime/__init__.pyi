@@ -1,12 +1,13 @@
 """Public verification interfaces, outcomes, and operation lifecycle types.
 
-Defines the two top-level runtime protocols: ``Engine`` (owns exclusive run
-slots, shared budgets, and cleanup) and ``Verifier`` (answers claim assessment
-and named-derivation queries inside an active ``engine.operation()`` block).
+Defines the top-level runtime protocols ``Engine`` and ``Verifier``, their
+concrete sequential implementation ``LocalEngine``, and the typed operational
+outcomes ``InvalidRequest`` and ``LimitExceeded``.
 
-This package orchestrates ``planning``, ``checking``, and ``evaluation``. It
-returns typed ``InvalidRequest`` and ``LimitExceeded`` values instead of
-leaking internal exceptions, and keeps scheduling and locking private.
+This package orchestrates ``planning``, ``checking``, and ``evaluation`` over
+a shared ``CheckStore``. It returns typed ``InvalidRequest`` and
+``LimitExceeded`` values instead of leaking internal planning, budget, or
+validation exceptions, while keeping candidate selection and locking private.
 """
 
 from contextlib import AbstractContextManager
@@ -14,18 +15,31 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from ..budget import Limits
+from ..checking.backends import ArtifactChecker, CheckStore
 from ..evaluation import AssessmentResult, DerivationResult
 from ..models import Derivation, Mode, VerificationRequest
 
+type InvalidRequestCause = Literal[
+    "invalid_ref",
+    "duplicate_ref",
+    "unknown_root",
+    "unknown_derivation_ref",
+    "duplicate_discharge",
+    "derivation_cycle",
+]
+type LimitStage = Literal["admission", "validation", "planning", "checking", "evaluation"]
+type LimitScope = Literal["operation", "call"]
+type LimitCause = Literal["work", "transient_bytes", "deadline", "sandbox_unavailable"]
+
 @dataclass(frozen=True, slots=True)
 class InvalidRequest:
-    """Rejection returned when a verification request fails upfront validation.
+    """Rejection returned when a verification request or derivation fails upfront validation.
 
     Attributes:
-        cause: Reason the request envelope could not be accepted.
+        cause: Specific graph or derivation envelope invariant that failed.
     """
 
-    cause: Literal["malformed_envelope", "unknown_root", "duplicate_ref"]
+    cause: InvalidRequestCause
 
 @dataclass(frozen=True, slots=True)
 class LimitExceeded:
@@ -33,11 +47,13 @@ class LimitExceeded:
 
     Attributes:
         stage: Pipeline stage where execution stopped.
-        cause: Resource ceiling, cancellation, or sandbox error that fired.
+        scope: Governing resource scope that fired (``operation`` or ``call``).
+        cause: Resource ceiling or sandbox availability condition that stopped execution.
     """
 
-    stage: str
-    cause: Literal["size", "memory", "deadline", "work", "cancelled", "sandbox_unavailable"]
+    stage: LimitStage
+    scope: LimitScope
+    cause: LimitCause
 
 type VerificationOutcome = AssessmentResult | InvalidRequest | LimitExceeded
 type DerivationOutcome = DerivationResult | InvalidRequest | LimitExceeded
@@ -101,4 +117,36 @@ class Engine(Protocol):
         ...
     def close(self) -> None:
         """Releases resources held by the engine and rejects subsequent operations."""
+        ...
+
+class LocalEngine:
+    """In-process sequential ``Engine`` wiring planning, checking, evaluation, and storage.
+
+    Manages an exclusive execution slot with deadline-bounded admission wait,
+    cumulative per-operation budgets, optional per-attempt probe ceilings, and
+    a shared ``CheckStore``.
+    """
+
+    def __init__(
+        self,
+        *,
+        checker: ArtifactChecker,
+        limits: Limits,
+        store: CheckStore | None = None,
+        attempt_limits: Limits | None = None,
+    ) -> None:
+        """Initializes an engine bound to ``checker`` and default operation ``limits``.
+
+        Args:
+            checker: Backend verifying individual bound artifacts.
+            limits: Default resource ceilings for each operation.
+            store: Optional shared check store (defaults to a fresh ``MemoryCheckStore``).
+            attempt_limits: Optional tighter ceilings applied to each optional candidate probe.
+        """
+        ...
+    def operation(self, *, limits: Limits | None = None) -> AbstractContextManager[Verifier]:
+        """Opens an exclusive verification scope yielding a scoped ``Verifier``."""
+        ...
+    def close(self) -> None:
+        """Prevents new operations from starting without cancelling an active call."""
         ...
