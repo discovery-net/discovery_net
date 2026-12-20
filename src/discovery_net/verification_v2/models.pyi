@@ -32,6 +32,10 @@ class Source:
 class Artifact:
     """An immutable mathematical artifact submitted for verification.
 
+    Carries only inputs that affect Lean checking or mathematical inference.
+    Ledger metadata (authors, timestamps, signatures) and derived verification
+    results belong outside this record.
+
     Attributes:
         ref: Unique identifier for this artifact within its context.
         kind: Mathematical role (definition, claim, axiom, proof, or refutation).
