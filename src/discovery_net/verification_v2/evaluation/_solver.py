@@ -67,22 +67,18 @@ class Rule:
     unless: int | None = None
 
     def __post_init__(self) -> None:
-        if type(self.head) is not int or self.head < 0:
+        if isinstance(self.head, bool) or self.head < 0:
             raise ValueError("rule head must be a non-negative int")
-        if type(self.requires) is not tuple:
-            raise TypeError("rule requires must be a tuple of ints")
         prev = -1
         for atom in self.requires:
-            if type(atom) is not int or atom <= prev:
+            if isinstance(atom, bool) or atom <= prev:
                 raise ValueError("rule requires must be strictly increasing non-negative ints")
             prev = atom
-        if self.unless is not None and (type(self.unless) is not int or self.unless < 0):
+        if self.unless is not None and (isinstance(self.unless, bool) or self.unless < 0):
             raise ValueError("rule unless must be None or a non-negative int")
 
 
 def _validate_rule_bounds(rule: Rule, atom_count: int) -> int:
-    if type(rule) is not Rule:
-        raise TypeError("program rules must be Rule instances")
     if rule.head >= atom_count:
         raise ValueError("rule head out of range")
     if rule.requires and rule.requires[-1] >= atom_count:
@@ -101,10 +97,8 @@ class Program:
     premise_count: int = field(init=False)
 
     def __post_init__(self) -> None:
-        if type(self.atom_count) is not int or self.atom_count < 0:
+        if isinstance(self.atom_count, bool) or self.atom_count < 0:
             raise ValueError("atom_count must be a non-negative int")
-        if type(self.rules) is not tuple:
-            raise TypeError("rules must be a tuple of Rule instances")
         total = 0
         for rule in self.rules:
             total += _validate_rule_bounds(rule, self.atom_count)
@@ -289,10 +283,6 @@ def solve(
     work: WorkTracker | None = None,
 ) -> Analysis:
     """Solves the observed well-founded model and sound completion interval bounds."""
-    if type(required) is not Program or type(possible) is not Program:
-        raise TypeError("required and possible must be Program instances")
-    if type(budget) is not Budget:
-        raise TypeError("budget must be a Budget instance")
     if required.atom_count != possible.atom_count:
         raise ValueError("required and possible programs must share atom_count")
     tracker = WorkTracker(budget) if work is None else work

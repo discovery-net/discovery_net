@@ -52,60 +52,6 @@ _TC_ALT = "leanprover/lean4:v4.35.0"
 _PLANNING_DIR = Path(planning.__file__).resolve().parent
 
 
-class _HostileStr(str):
-    def __hash__(self) -> int:
-        raise AssertionError("hostile __hash__ invoked")
-
-    def __len__(self) -> int:
-        raise AssertionError("hostile __len__ invoked")
-
-    def __eq__(self, _other: object) -> bool:
-        raise AssertionError("hostile __eq__ invoked")
-
-    def encode(self, *_args: object, **_kwargs: object) -> bytes:
-        raise AssertionError("hostile encode invoked")
-
-
-class _HashableHostileStr(str):
-    def __len__(self) -> int:
-        raise AssertionError("hostile __len__ invoked")
-
-    def encode(self, *_args: object, **_kwargs: object) -> bytes:
-        raise AssertionError("hostile encode invoked")
-
-
-class _HostileBytes(bytes):
-    def __len__(self) -> int:
-        raise AssertionError("hostile __len__ invoked")
-
-    def decode(self, *_args: object, **_kwargs: object) -> str:
-        raise AssertionError("hostile decode invoked")
-
-
-class _DefSub(Definition):
-    pass
-
-
-class _SourceSub(Source):
-    pass
-
-
-class _CtxSub(VerificationContext):
-    pass
-
-
-class _BudgetSub(Budget):
-    pass
-
-
-class _ObsSub(Observation):
-    pass
-
-
-class _CheckedSub(Checked):
-    pass
-
-
 class _FakeClock:
     def __init__(self, initial: float = 100.0) -> None:
         self.now = initial
@@ -420,17 +366,15 @@ def test_invalid_optional_witness_and_disconnected_broken_artifacts_are_isolated
     bad_w = _proof("bad_w", deps=("good",), sources=(Source("M_good.lean", b"def y := 1\n"),))
     bad_empty = _defn("bad_empty", sources=(), entrypoint="A.lean")
     bad_utf8 = _defn("bad_utf8", sources=(Source("BadU.lean", b"\xff\xfe"),))
-    bad_uninit = object.__new__(Definition)
-    object.__setattr__(bad_uninit, "ref", Ref("bad_uninit"))
     b = _budget()
-    ctx = VerificationContext((good, bad_w, bad_empty, bad_utf8, bad_uninit))
+    ctx = VerificationContext((good, bad_w, bad_empty, bad_utf8))
     plan = Plan(ctx, budget=b)
     ok = plan.extend(good.ref, {}, budget=b)
     assert isinstance(ok, tuple) and [j.artifact.ref for j in ok] == [good.ref]
     fail = plan.extend(bad_w.ref, {good.ref: _checked(good.ref)}, budget=b)
     assert fail == PlanningFailure(bad_w.ref, "invalid", "module_collision", ())
     assert plan.extend(good.ref, {good.ref: _checked(good.ref)}, budget=b) == ()
-    for bad_ref in (bad_empty.ref, bad_utf8.ref, Ref("bad_uninit")):
+    for bad_ref in (bad_empty.ref, bad_utf8.ref):
         assert plan.extend(bad_ref, {}, budget=b) == PlanningFailure(
             bad_ref, "invalid", "invalid_artifact", ()
         )
@@ -476,16 +420,12 @@ def test_required_closure_semantics_cycles_and_zero_header_parsing(
     assert plan.required_closure(frozenset(), budget=b) == frozenset()
 
 
-def test_required_closure_exact_type_and_budget_guards() -> None:
+def test_required_closure_ref_validation_and_budget_guards() -> None:
     d0, d1 = _defn("d0"), _defn("d1", deps=("d0",))
     plan = Plan(VerificationContext((d0, d1)), budget=_budget())
-    with pytest.raises(TypeError):
-        plan.required_closure({d0.ref}, budget=_budget())  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        plan.required_closure(frozenset({d0.ref}), budget=None)  # type: ignore[arg-type]
-    for bad in (Ref(""), Ref("   "), _HashableHostileStr("d0"), 123):
+    for bad in (Ref(""), Ref("   "), Ref("a\x00b"), Ref("x" * 513)):
         with pytest.raises(ValueError):
-            plan.required_closure(frozenset({bad}), budget=_budget())  # type: ignore[arg-type]
+            plan.required_closure(frozenset({bad}), budget=_budget())
     b_tiny = Budget(Limits(work=2, transient_bytes=100, seconds=5.0))
     with pytest.raises(BudgetExceeded):
         plan.required_closure(frozenset({d1.ref}), budget=b_tiny)
@@ -630,7 +570,7 @@ def test_invalid_artifact_fields_and_duplicate_ref_in_init() -> None:
         entrypoint="R.lean",
         sources=(Source("R.lean", b"def x := 1\n"),),
         declaration="r",
-        target=None,  # type: ignore[arg-type]
+        target=Ref("   "),
     )
     bad_decl = Claim(
         ref=Ref("blank_decl"),
@@ -1019,8 +959,11 @@ def test_observed_checked_traverses_behind_stale_and_non_checked_reemit() -> Non
     assert d_ok.ref not in plan._committed
     inc = Observation(d_ok.ref, Incomplete("timeout"), ())
     blk = Observation(d_top.ref, Blocked("wait", d_ok.ref), ())
-    obs_retry: dict[Ref, Observation] = {d_ok.ref: inc, d_top.ref: blk}
-    obs_retry[Ref("ghost")] = "ignored"  # type: ignore[assignment]
+    obs_retry: dict[Ref, Observation] = {
+        d_ok.ref: inc,
+        d_top.ref: blk,
+        Ref("ghost"): Observation(Ref("wrong_ref"), Rejected("ignored"), ()),
+    }
     emitted = plan.extend(d_top.ref, obs_retry, budget=_budget())
     assert isinstance(emitted, tuple) and [j.artifact.ref for j in emitted] == [d_ok.ref, d_top.ref]
 
@@ -1066,53 +1009,29 @@ def test_committed_base_rejected_ancestor_beats_missing_dep() -> None:
     )
 
 
-def test_malformed_observation_raises_type_or_value_error() -> None:
+def test_observation_ref_mismatch_raises_value_error() -> None:
     d = _defn("d")
     plan = Plan(VerificationContext((d,)), budget=_budget())
-    bad_cases: list[tuple[object, type[Exception]]] = [
-        (None, TypeError),
-        ("not_obs", TypeError),
-        (_ObsSub(d.ref, Checked(b"i", b"t"), ()), TypeError),
-        (Observation(Ref("other"), Checked(b"i", b"t"), ()), ValueError),
-        (Observation(d.ref, _CheckedSub(b"i", b"t"), ()), TypeError),
-        (Observation(d.ref, Checked(b"i", b"t"), []), TypeError),  # type: ignore[arg-type]
-        (object.__new__(Observation), ValueError),
-    ]
-    for bad_obs, exc_type in bad_cases:
-        with pytest.raises(exc_type):
-            plan.extend(d.ref, {d.ref: bad_obs}, budget=_budget())  # type: ignore[dict-item]
+    mismatched = Observation(Ref("other"), Checked(b"i", b"t"), ())
+    with pytest.raises(ValueError, match="mismatch"):
+        plan.extend(d.ref, {d.ref: mismatched}, budget=_budget())
 
 
-def test_observed_none_and_str_subclass_keys_on_memoized_missing_chain() -> None:
-    class _SubStr(str):
-        pass
-
+def test_observation_ref_mismatch_on_memoized_missing_chain() -> None:
     chain = [_defn("c0", deps=("m0",))] + [_defn(f"c{i}", deps=(f"c{i - 1}",)) for i in range(1, 4)]
     w1, w2, extra = _defn("w1", deps=("c3",)), _defn("w2", deps=("c3",)), _defn("extra")
     plan = Plan(VerificationContext((*chain, w1, w2, extra)), budget=_budget())
     assert plan.extend(w1.ref, {}, budget=_budget()) == PlanningFailure(
         Ref("m0"), "missing", "missing_input", ()
     )
-    with pytest.raises(TypeError):
-        plan.extend(w2.ref, {Ref("c0"): None}, budget=_budget())  # type: ignore[dict-item]
-    big_none: dict[object, object] = {Ref(f"c{i}"): _checked(Ref(f"c{i}")) for i in range(4)}
-    big_none.update({Ref("c0"): None, w2.ref: _checked(w2.ref), extra.ref: _checked(extra.ref)})
-    with pytest.raises(TypeError):
-        plan.extend(w2.ref, big_none, budget=_budget())  # type: ignore[arg-type]
-
-    sub_key: object = _SubStr("c0")
-    small_sub: dict[object, object] = {sub_key: _rejected(Ref("c0"))}
-    assert plan.extend(w2.ref, small_sub, budget=_budget()) == PlanningFailure(  # type: ignore[arg-type]
-        Ref("c0"), "invalid", "rejected_input", ()
-    )
-    big_sub: dict[object, object] = {Ref(f"c{i}"): _checked(Ref(f"c{i}")) for i in range(1, 4)}
-    big_sub.update(
-        {sub_key: _rejected(Ref("c0")), w2.ref: _checked(w2.ref), extra.ref: _checked(extra.ref)}
-    )
-    assert plan.extend(w2.ref, big_sub, budget=_budget()) == PlanningFailure(  # type: ignore[arg-type]
-        Ref("c0"), "invalid", "rejected_input", ()
-    )
-    assert plan.extend(w2.ref, {123: "ignored"}, budget=_budget()) == PlanningFailure(  # type: ignore[dict-item]
+    bad_c0 = Observation(Ref("wrong"), Checked(b"i", b"t"), ())
+    with pytest.raises(ValueError, match="mismatch"):
+        plan.extend(w2.ref, {Ref("c0"): bad_c0}, budget=_budget())
+    big_obs = {Ref(f"c{i}"): _checked(Ref(f"c{i}")) for i in range(1, 4)}
+    big_obs.update({Ref("c0"): bad_c0, w2.ref: _checked(w2.ref), extra.ref: _checked(extra.ref)})
+    with pytest.raises(ValueError, match="mismatch"):
+        plan.extend(w2.ref, big_obs, budget=_budget())
+    assert plan.extend(w2.ref, {extra.ref: bad_c0}, budget=_budget()) == PlanningFailure(
         Ref("m0"), "missing", "missing_input", ()
     )
 
@@ -1199,72 +1118,19 @@ def test_budget_deadline_pre_commit_rollback_and_expanding_premises_dos() -> Non
         pass
 
 
-# --- Group 9: Hostile inputs & exact-type enforcement ---
+# --- Group 9: Invalid ref values & folded name ---
 
 
-def test_hostile_init_and_scanner_inputs() -> None:
-    h_str = _HostileStr("bad")
-    h_bytes = _HostileBytes(b"def x := 1\n")
-    with pytest.raises(HeaderError) as exc_h:
-        extract_imports(Source("Main.lean", h_bytes), budget=_budget())
-    assert exc_h.value.cause == "invalid_artifact"
-    with pytest.raises(HeaderError):
-        extract_imports(_SourceSub("Main.lean", b""), budget=_budget())
-    with pytest.raises(ModuleError):
-        path_to_module(h_str)
-    with pytest.raises(TypeError):
-        Plan(_CtxSub(()), budget=_budget())
-    with pytest.raises(TypeError):
-        Plan(VerificationContext(()), budget=_BudgetSub(Limits(10, 100, 1.0)))
-    with pytest.raises(TypeError):
-        Plan(VerificationContext([]), budget=_budget())  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        Plan(object.__new__(VerificationContext), budget=_budget())
-    sub_def = _DefSub(
-        ref=Ref("a"), toolchain=_TC, entrypoint="A.lean", sources=(Source("A.lean", b""),)
+def test_invalid_ref_values_and_folded_name() -> None:
+    for bad_ref in (Ref(""), Ref("   "), Ref("a\x00b"), Ref("x" * 513), Ref("\ud800")):
+        with pytest.raises(ValueError, match="invalid artifact ref"):
+            Plan(VerificationContext((_defn(bad_ref),)), budget=_budget())
+    bad_dep = _defn("bad_dep", deps=("   ",))
+    plan = Plan(VerificationContext((bad_dep,)), budget=_budget())
+    assert plan.extend(bad_dep.ref, {}, budget=_budget()) == PlanningFailure(
+        bad_dep.ref, "invalid", "invalid_artifact", ()
     )
-    with pytest.raises(TypeError):
-        Plan(VerificationContext((sub_def,)), budget=_budget())
-    with pytest.raises(ValueError):
-        Plan(VerificationContext((object.__new__(Definition),)), budget=_budget())
-    hostile_def = Definition(
-        ref=h_str,  # type: ignore[arg-type]
-        toolchain=_TC,
-        entrypoint="A.lean",
-        sources=(Source("A.lean", b""),),
-    )
-    with pytest.raises(ValueError):
-        Plan(VerificationContext((hostile_def,)), budget=_budget())
-
-
-def test_hostile_lazy_artifact_fields_and_extend_guards() -> None:
-    h_str = _HostileStr("bad")
-    h_bytes = _HostileBytes(b"def x := 1\n")
-    bad_bytes = _defn("h_bytes", sources=(Source("HB.lean", h_bytes),))
-    bad_path = _defn("h_path", sources=(Source(h_str, b""),), entrypoint="HB.lean")
-    bad_dep = Definition(
-        ref=Ref("h_dep"),
-        toolchain=_TC,
-        entrypoint="HD.lean",
-        sources=(Source("HD.lean", b""),),
-        dependencies=(h_str,),  # type: ignore[arg-type]
-    )
-    bad_list = Definition(
-        ref=Ref("l_dep"),
-        toolchain=_TC,
-        entrypoint="LD.lean",
-        sources=(Source("LD.lean", b""),),
-        dependencies=[],  # type: ignore[arg-type]
-    )
-    plan = Plan(VerificationContext((bad_bytes, bad_path, bad_dep, bad_list)), budget=_budget())
-    for art in (bad_bytes, bad_path, bad_dep, bad_list):
-        assert plan.extend(art.ref, {}, budget=_budget()) == PlanningFailure(
-            art.ref, "invalid", "invalid_artifact", ()
-        )
-    with pytest.raises(ValueError):
-        plan.extend(h_str, {}, budget=_budget())  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        plan.extend(Ref("h_bytes"), [], budget=_budget())  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        plan.extend(Ref("h_bytes"), {}, budget=None)  # type: ignore[arg-type]
+    for bad_root in (Ref(""), Ref("   "), Ref("a\x00b"), Ref("x" * 513)):
+        with pytest.raises(ValueError, match="invalid root ref"):
+            plan.extend(bad_root, {}, budget=_budget())
     assert modules_mod.folded_name("Foo") == "foo"

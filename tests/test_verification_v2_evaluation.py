@@ -59,40 +59,6 @@ _EXPECTED_EXPORTS = [
 _EVAL_DIR = Path(evaluation.__file__).resolve().parent
 
 
-class _HostileStr(str):
-    def __hash__(self) -> int:
-        raise AssertionError("must not hash hostile str")
-
-    def __len__(self) -> int:
-        raise AssertionError("must not measure hostile str")
-
-    def __eq__(self, _other: object) -> bool:
-        raise AssertionError("must not compare hostile str")
-
-
-class _HostileBytes(bytes):
-    def __hash__(self) -> int:
-        raise AssertionError("must not hash hostile bytes")
-
-    def __len__(self) -> int:
-        raise AssertionError("must not measure hostile bytes")
-
-    def __eq__(self, _other: object) -> bool:
-        raise AssertionError("must not compare hostile bytes")
-
-
-class _SubClaim(Claim):
-    pass
-
-
-class _SubBudget(Budget):
-    pass
-
-
-class _SubTuple(tuple[Artifact, ...]):
-    pass
-
-
 class _FakeClock:
     def __init__(self, initial: float = 100.0) -> None:
         self.now = initial
@@ -104,17 +70,17 @@ class _FakeClock:
         self.now += delta
 
 
-class _SingleReadMapping(Mapping[Any, Any]):
-    """Yields raw pairs on the first items() call and raises on any second read."""
+class _SingleReadMapping(Mapping[Ref, Observation]):
+    """Yields pairs on the first items() call and raises on any second read."""
 
-    def __init__(self, pairs: list[tuple[Any, Any]]) -> None:
+    def __init__(self, pairs: list[tuple[Ref, Observation]]) -> None:
         self._pairs = list(pairs)
         self.items_calls = 0
 
-    def __getitem__(self, _key: Any) -> Any:
+    def __getitem__(self, _key: Ref) -> Observation:
         raise AssertionError("must snapshot via items(), never __getitem__")
 
-    def __iter__(self) -> Iterator[Any]:
+    def __iter__(self) -> Iterator[Ref]:
         raise AssertionError("must snapshot via items(), never __iter__")
 
     def __len__(self) -> int:
@@ -1499,71 +1465,11 @@ def test_budget_enforced_on_large_observation_premises() -> None:
         assert (exc_mem.value.scope, exc_mem.value.cause) == ("operation", "transient_bytes")
         with b_mem.reserve(16_384):
             pass
-    # Hostile element at index 0 of obs.premises still raises TypeError cleanly on tight work.
-    hostile_obs = {Ref("P"): Observation(Ref("P"), Incomplete("t"), (Ref(_HostileStr("x")),))}
-    with pytest.raises(TypeError):
-        assess(req, hostile_obs, budget=_budget(work=2))
 
 
-def test_hostile_request_and_budget_inputs() -> None:
-    hs, hb = _HostileStr("A"), _HostileBytes(b"ok")
-    valid_c = _claim("A")
-    valid_req, valid_obs = _req((valid_c,), "A"), dict([_obs("A")])
-    sub_c = _SubClaim(ref=Ref("A"), toolchain=_PIN, entrypoint="M", sources=_SRC, declaration="A")
-    hostile_c = Claim(ref=Ref(hs), toolchain=_PIN, entrypoint="M", sources=_SRC, declaration="A")
-    hostile_b = Claim(
-        ref=Ref("A"), toolchain=_PIN, entrypoint="M", sources=(Source("M", hb),), declaration="A"
-    )
-    bad_requests: list[Any] = [
-        None,
-        object.__new__(VerificationRequest),
-        VerificationRequest(context=object.__new__(VerificationContext), root=Ref("A")),
-        VerificationRequest(context=VerificationContext(_SubTuple((valid_c,))), root=Ref("A")),
-        VerificationRequest(context=VerificationContext((valid_c,)), root=Ref(hs)),
-        _req((sub_c,), "A"),
-        _req((object.__new__(Claim),), "A"),
-        _req((hostile_c,), "A"),
-        _req((hostile_b,), "A"),
-    ]
-    for bad in bad_requests:
-        with pytest.raises(TypeError):
-            assess(bad, valid_obs, budget=_budget())
-    bad_budgets: list[Any] = [
-        None,
-        object.__new__(Budget),
-        _SubBudget(Limits(work=10, transient_bytes=1024, seconds=1.0)),
-    ]
-    for bad_b in bad_budgets:
-        with pytest.raises(TypeError):
-            assess(valid_req, valid_obs, budget=bad_b)
-
-
-def test_hostile_observations_derivation_and_mutating_mapping() -> None:
-    hs, hb = _HostileStr("A"), _HostileBytes(b"ok")
+def test_observations_mapping_snapshot_single_read() -> None:
     valid_c, valid_p = _claim("A"), _proof("P", target="A")
     valid_req, valid_obs = _req((valid_c, valid_p), "A"), dict([_obs("A"), _obs("P")])
-    bad_obs_cases: list[Any] = [
-        None,
-        _SingleReadMapping([(Ref(hs), Observation(Ref("A"), _OK, ()))]),
-        {Ref("A"): object.__new__(Observation)},
-        {Ref("A"): Observation(Ref("A"), Checked(hb, b"t"), ())},
-        {Ref("A"): Observation(Ref("A"), Checked(b"i", hb), ())},
-        {Ref("A"): Observation(Ref("A"), Rejected(hs), ())},
-        {Ref("A"): Observation(Ref("A"), Blocked("c", Ref(hs)), ())},
-    ]
-    for bad_o in bad_obs_cases:
-        with pytest.raises(TypeError):
-            assess(valid_req, bad_o, budget=_budget())
-    bad_derivs: list[Any] = [
-        None,
-        object.__new__(Derivation),
-        Derivation(Ref(hs)),
-        Derivation(Ref("P"), (object.__new__(Discharge),)),
-        Derivation(Ref("P"), (Discharge(Ref(hs), Ref("A"), Ref("P")),)),
-    ]
-    for bad_d in bad_derivs:
-        with pytest.raises(TypeError):
-            check_derivation(valid_req, bad_d, valid_obs, budget=_budget())
     mm = _SingleReadMapping(list(valid_obs.items()))
     assert assess(valid_req, mm, budget=_budget()).status is AssessmentStatus.VERIFIED
     assert mm.items_calls == 1

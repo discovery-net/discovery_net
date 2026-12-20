@@ -183,18 +183,11 @@ def extract_imports(source: Source, *, budget: Budget) -> tuple[str, ...]:
     """Extracts ordered unique module names imported in a Lean source header.
 
     Raises:
-        HeaderError: If ``source`` is malformed, not valid UTF-8, contains NUL,
+        HeaderError: If ``source.content`` is not valid UTF-8, contains NUL,
             or has unsupported Lean header syntax.
         BudgetExceeded: If ``budget`` is exhausted while decoding or scanning.
     """
-    if type(source) is not Source:
-        raise HeaderError("invalid_artifact")
-    try:
-        raw = source.content
-    except AttributeError as err:
-        raise HeaderError("invalid_artifact") from err
-    if type(raw) is not bytes:
-        raise HeaderError("invalid_artifact")
+    raw = source.content
     budget.charge(1 + len(raw) // 1024)
     with budget.reserve(4 * len(raw) + 256):
         try:

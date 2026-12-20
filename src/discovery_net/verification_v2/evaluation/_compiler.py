@@ -1,18 +1,16 @@
-"""Boundary validation, observation closure, and slice compilation for evaluation.
+"""Observation validation, rejection closure, and slice compilation for evaluation.
 
-Validates exact value types at the public boundary before inspecting lengths,
-hashes, or equality; builds an immutable context-scoped observation snapshot;
-propagates ``Rejected`` outcomes across mandatory and ``Blocked.blocker`` edges;
-and compiles the backward relevant slice into dense ``Program`` instances for
-``_solver.py``.
+Builds an immutable context-scoped observation snapshot, validates checked
+invariants, propagates ``Rejected`` outcomes across mandatory and
+``Blocked.blocker`` edges, and compiles the backward relevant slice into dense
+``Program`` instances for ``_solver.py``.
 """
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Final
+from typing import Final, assert_never
 
-from ..budget import Budget
 from ..models import (
     Artifact,
     Axiom,
@@ -27,22 +25,10 @@ from ..models import (
     Ref,
     Refutation,
     Rejected,
-    Source,
-    VerificationContext,
     VerificationRequest,
 )
 from ._solver import Program, Rule, WorkTracker
 
-_ARTIFACT_TYPES: Final[tuple[type[object], ...]] = (
-    Definition,
-    Claim,
-    Axiom,
-    Proof,
-    Refutation,
-)
-_STATEMENT_TYPES: Final[tuple[type[object], ...]] = (Claim, Axiom)
-_WITNESS_TYPES: Final[tuple[type[object], ...]] = (Proof, Refutation)
-_NON_WITNESS_TYPES: Final[tuple[type[object], ...]] = (Definition, Claim, Axiom)
 _SNAPSHOT_BYTES_PER_ARTIFACT: Final[int] = 256
 _SLICE_BYTES_PER_NODE: Final[int] = 192
 _PREMISE_SET_BYTES: Final[int] = 64
@@ -103,113 +89,24 @@ class _SliceBuilder:
     aux_checked: list[Ref]
 
 
-def read_slot(obj: object, name: str) -> object:
-    """Reads ``name`` from ``obj``, raising ``TypeError`` on missing slots."""
-    try:
-        return getattr(obj, name)
-    except AttributeError as err:
-        raise TypeError(f"malformed {type(obj).__name__}: missing {name}") from err
+def _meter_artifact(artifact: Artifact, work: WorkTracker) -> None:
+    units = 1 + len(artifact.sources) + len(artifact.dependencies)
+    if isinstance(artifact, Proof | Refutation):
+        units += len(artifact.assumptions)
+    work.tick(units)
 
 
-def require_str(value: object, label: str) -> str:
-    """Ensures ``value`` is an exact ``str`` before any hashing or inspection."""
-    if type(value) is not str:
-        raise TypeError(f"{label} must be an exact str")
-    return value
-
-
-def require_ref(value: object, label: str) -> Ref:
-    """Ensures ``value`` is an exact ``str`` and returns it typed as ``Ref``."""
-    return Ref(require_str(value, label))
-
-
-def require_refs(value: object, label: str, work: WorkTracker) -> tuple[Ref, ...]:
-    """Ensures ``value`` is an exact tuple of exact ``str`` references."""
-    if type(value) is not tuple:
-        raise TypeError(f"{label} must be an exact tuple")
-    for item in value:
-        require_str(item, label)
-        work.tick(1)
-    return value
-
-
-def validate_budget(budget: object) -> Budget:
-    """Validates exact ``Budget`` type and charges one entry work unit."""
-    if type(budget) is not Budget:
-        raise TypeError("budget must be a Budget instance")
-    try:
-        budget.charge(1)
-    except AttributeError as err:
-        raise TypeError("malformed Budget instance") from err
-    return budget
-
-
-def _validate_sources(raw_sources: object, work: WorkTracker) -> None:
-    if type(raw_sources) is not tuple:
-        raise TypeError("sources must be an exact tuple")
-    for raw_source in raw_sources:
-        work.tick(1)
-        if type(raw_source) is not Source:
-            raise TypeError("sources must contain exact Source instances")
-        require_str(read_slot(raw_source, "path"), "source.path")
-        content = read_slot(raw_source, "content")
-        if type(content) is not bytes:
-            raise TypeError("source.content must be exact bytes")
-
-
-def _validate_witness_fields(artifact: Proof | Refutation, work: WorkTracker) -> None:
-    require_refs(read_slot(artifact, "assumptions"), "artifact.assumptions", work)
-    target = read_slot(artifact, "target")
-    if type(artifact) is Proof:
-        if target is not None:
-            require_str(target, "proof.target")
-        return
-    require_str(target, "refutation.target")
-
-
-def _validate_artifact(raw: object, work: WorkTracker) -> Artifact:
-    if type(raw) not in _ARTIFACT_TYPES:
-        raise TypeError("context.artifacts must contain exact Artifact instances")
-    require_str(read_slot(raw, "ref"), "artifact.ref")
-    require_str(read_slot(raw, "toolchain"), "artifact.toolchain")
-    require_str(read_slot(raw, "entrypoint"), "artifact.entrypoint")
-    _validate_sources(read_slot(raw, "sources"), work)
-    require_refs(read_slot(raw, "dependencies"), "artifact.dependencies", work)
-    work.tick(1)
-    if type(raw) is Definition:
-        return raw
-    require_str(read_slot(raw, "declaration"), "artifact.declaration")
-    if type(raw) is Claim or type(raw) is Axiom:
-        return raw
-    if isinstance(raw, Proof | Refutation):
-        _validate_witness_fields(raw, work)
-        return raw
-    raise TypeError("context.artifacts must contain exact Artifact instances")
-
-
-def _validate_checked_bytes(value: object, label: str) -> None:
-    if type(value) is not bytes:
-        raise TypeError(f"{label} must be exact bytes")
-    if len(value) == 0:
-        raise ValueError(f"{label} must be non-empty")
-
-
-def _validate_outcome(raw: object) -> LocalOutcome:
-    if type(raw) is Checked:
-        _validate_checked_bytes(read_slot(raw, "instance"), "checked.instance")
-        _validate_checked_bytes(read_slot(raw, "checked_type"), "checked.checked_type")
-        return raw
-    if type(raw) is Rejected:
-        require_str(read_slot(raw, "cause"), "rejected.cause")
-        return raw
-    if type(raw) is Blocked:
-        require_str(read_slot(raw, "cause"), "blocked.cause")
-        require_str(read_slot(raw, "blocker"), "blocked.blocker")
-        return raw
-    if type(raw) is Incomplete:
-        require_str(read_slot(raw, "cause"), "incomplete.cause")
-        return raw
-    raise TypeError("observation.result must be an exact LocalOutcome instance")
+def _validate_outcome(outcome: LocalOutcome) -> None:
+    match outcome:
+        case Checked(instance=instance, checked_type=checked_type):
+            if not instance:
+                raise ValueError("checked.instance must be non-empty")
+            if not checked_type:
+                raise ValueError("checked.checked_type must be non-empty")
+        case Rejected() | Blocked() | Incomplete():
+            return
+        case _:
+            assert_never(outcome)
 
 
 def _check_unique_premises(key: Ref, premises: tuple[Ref, ...], work: WorkTracker) -> None:
@@ -220,58 +117,43 @@ def _check_unique_premises(key: Ref, premises: tuple[Ref, ...], work: WorkTracke
             raise ValueError(f"duplicate premise in observation for {key!r}")
 
 
-def _validate_observation_entry(
-    raw_key: object, raw_obs: object, work: WorkTracker
-) -> tuple[Ref, Observation]:
-    key = require_ref(raw_key, "observation key")
-    if type(raw_obs) is not Observation:
-        raise TypeError("observations values must be exact Observation instances")
-    obs_ref = require_ref(read_slot(raw_obs, "ref"), "observation.ref")
-    _validate_outcome(read_slot(raw_obs, "result"))
-    premises = require_refs(read_slot(raw_obs, "premises"), "observation.premises", work)
-    if obs_ref != key:
-        raise ValueError(f"observation ref {obs_ref!r} does not match key {key!r}")
-    _check_unique_premises(key, premises, work)
-    return key, raw_obs
+def _validate_observation_entry(key: Ref, obs: Observation, work: WorkTracker) -> None:
+    _validate_outcome(obs.result)
+    if obs.premises:
+        work.tick(len(obs.premises))
+    if obs.ref != key:
+        raise ValueError(f"observation ref {obs.ref!r} does not match key {key!r}")
+    _check_unique_premises(key, obs.premises, work)
 
 
-def _index_request(request: object, work: WorkTracker) -> tuple[Ref, dict[Ref, Artifact]]:
-    if type(request) is not VerificationRequest:
-        raise TypeError("request must be an exact VerificationRequest instance")
-    context = read_slot(request, "context")
-    root = require_ref(read_slot(request, "root"), "request.root")
-    if type(context) is not VerificationContext:
-        raise TypeError("request.context must be an exact VerificationContext instance")
-    raw_artifacts = read_slot(context, "artifacts")
-    if type(raw_artifacts) is not tuple:
-        raise TypeError("context.artifacts must be an exact tuple")
+def _index_request(
+    request: VerificationRequest, work: WorkTracker
+) -> tuple[Ref, dict[Ref, Artifact]]:
     by_ref: dict[Ref, Artifact] = {}
-    for raw in raw_artifacts:
-        artifact = _validate_artifact(raw, work)
+    for artifact in request.context.artifacts:
+        _meter_artifact(artifact, work)
         if artifact.ref in by_ref:
             raise ValueError(f"duplicate_ref: {artifact.ref!r}")
         by_ref[artifact.ref] = artifact
-    if root not in by_ref:
-        raise ValueError(f"unknown_root: {root!r}")
-    return root, by_ref
+    if request.root not in by_ref:
+        raise ValueError(f"unknown_root: {request.root!r}")
+    return request.root, by_ref
 
 
 def _snapshot_observations(
-    observations: object,
+    observations: Mapping[Ref, Observation],
     by_ref: dict[Ref, Artifact],
     work: WorkTracker,
 ) -> dict[Ref, Observation]:
-    if not isinstance(observations, Mapping):
-        raise TypeError("observations must be a Mapping")
     obs_by_ref: dict[Ref, Observation] = {}
-    for raw_key, raw_obs in observations.items():
+    for key, obs in observations.items():
         work.tick(1)
-        key, obs = _validate_observation_entry(raw_key, raw_obs, work)
+        _validate_observation_entry(key, obs, work)
         if key not in by_ref:
             continue
         if key in obs_by_ref:
             raise ValueError(f"duplicate observation key: {key!r}")
-        if type(by_ref[key]) in _NON_WITNESS_TYPES and obs.premises:
+        if not isinstance(by_ref[key], Proof | Refutation) and obs.premises:
             raise ValueError(f"non-witness artifact {key!r} cannot carry premises")
         obs_by_ref[key] = obs
     return obs_by_ref
@@ -286,7 +168,7 @@ def _require_checked_ref(
     if ref not in by_ref:
         raise ValueError(f"checked artifact references missing {label} {ref!r}")
     obs = obs_by_ref.get(ref)
-    if obs is None or type(obs.result) is not Checked:
+    if obs is None or not isinstance(obs.result, Checked):
         raise ValueError(f"checked artifact {label} {ref!r} must be Checked")
     return obs
 
@@ -303,7 +185,7 @@ def _validate_checked_witness_inputs(
         if asm == artifact.ref:
             raise ValueError(f"self-loop in assumptions of {artifact.ref!r}")
         _require_checked_ref(asm, by_ref, obs_by_ref, "assumption")
-        if type(by_ref[asm]) not in _STATEMENT_TYPES:
+        if not isinstance(by_ref[asm], Claim | Axiom):
             raise ValueError(f"assumption {asm!r} must be a Claim or Axiom")
         if asm not in premise_set:
             raise ValueError(f"checked witness {artifact.ref!r} missing assumption {asm!r}")
@@ -313,8 +195,13 @@ def _validate_checked_witness_inputs(
     if target == artifact.ref:
         raise ValueError(f"self-loop in target of {artifact.ref!r}")
     _require_checked_ref(target, by_ref, obs_by_ref, "target")
-    allowed = (Claim,) if type(artifact) is Proof else _STATEMENT_TYPES
-    if type(by_ref[target]) not in allowed:
+    target_art = by_ref[target]
+    valid_target = (
+        isinstance(target_art, Claim)
+        if isinstance(artifact, Proof)
+        else isinstance(target_art, Claim | Axiom)
+    )
+    if not valid_target:
         raise ValueError(f"invalid target role for checked witness {artifact.ref!r}")
 
 
@@ -329,7 +216,7 @@ def _validate_one_checked(
     for prem in obs.premises:
         work.tick(1)
         _require_checked_ref(prem, by_ref, obs_by_ref, "premise")
-        if type(by_ref[prem]) not in _STATEMENT_TYPES:
+        if not isinstance(by_ref[prem], Claim | Axiom):
             raise ValueError(f"premise {prem!r} must be a Claim or Axiom")
     for dep in artifact.dependencies:
         work.tick(1)
@@ -389,7 +276,7 @@ def _validate_checked_observations(
 ) -> None:
     checked_with_deps: list[Ref] = []
     for ref, obs in obs_by_ref.items():
-        if type(obs.result) is not Checked:
+        if not isinstance(obs.result, Checked):
             continue
         _validate_one_checked_reserved(by_ref[ref], obs, by_ref, obs_by_ref, work)
         if by_ref[ref].dependencies:
@@ -428,7 +315,7 @@ def _add_reverse_edges(
             _link_dependents(ref, (artifact.target,), by_ref, dependents, work)
     if obs is not None:
         _link_dependents(ref, obs.premises, by_ref, dependents, work)
-        if type(obs.result) is Blocked:
+        if isinstance(obs.result, Blocked):
             _link_dependents(ref, (obs.result.blocker,), by_ref, dependents, work)
 
 
@@ -445,7 +332,7 @@ def _reject_parents(
         if parent in rejected:
             continue
         parent_obs = obs_by_ref.get(parent)
-        if parent_obs is not None and type(parent_obs.result) is Checked:
+        if parent_obs is not None and isinstance(parent_obs.result, Checked):
             raise ValueError(f"checked artifact {parent!r} depends on rejected {cur!r}")
         rejected.add(parent)
         added.append(parent)
@@ -457,7 +344,7 @@ def _propagate_rejected(
     obs_by_ref: dict[Ref, Observation],
     work: WorkTracker,
 ) -> set[Ref]:
-    rejected = {ref for ref, obs in obs_by_ref.items() if type(obs.result) is Rejected}
+    rejected = {ref for ref, obs in obs_by_ref.items() if isinstance(obs.result, Rejected)}
     queue = list(rejected)
     while queue:
         cur = queue.pop()
@@ -483,11 +370,33 @@ def _compute_local_statuses(
             status[ref] = LocalStatus.REJECTED
         elif ref not in obs_by_ref:
             status[ref] = LocalStatus.UNOBSERVED
-        elif type(obs_by_ref[ref].result) is Checked:
+        elif isinstance(obs_by_ref[ref].result, Checked):
             status[ref] = LocalStatus.CHECKED
         else:
             status[ref] = LocalStatus.UNCERTAIN
     return status
+
+
+def _witness_target_if_valid(
+    artifact: Artifact,
+    by_ref: dict[Ref, Artifact],
+    status: dict[Ref, LocalStatus],
+) -> Ref | None:
+    match artifact:
+        case Proof(target=target) if target is not None:
+            target_art = by_ref.get(target)
+            if isinstance(target_art, Claim) and status[target] is not LocalStatus.REJECTED:
+                return target
+            return None
+        case Refutation(target=target):
+            target_art = by_ref.get(target)
+            if isinstance(target_art, Claim | Axiom) and status[target] is not LocalStatus.REJECTED:
+                return target
+            return None
+        case Definition() | Claim() | Axiom() | Proof():
+            return None
+        case _:
+            assert_never(artifact)
 
 
 def _index_witnesses(
@@ -500,41 +409,20 @@ def _index_witnesses(
         work.tick(1)
         if status[ref] is LocalStatus.REJECTED:
             continue
-        if type(artifact) is Proof:
-            target = artifact.target
-            allowed: tuple[type[object], ...] = (Claim,)
-        elif type(artifact) is Refutation:
-            target = artifact.target
-            allowed = _STATEMENT_TYPES
-        else:
-            continue
-        if target is None or target not in by_ref:
-            continue
-        if type(by_ref[target]) not in allowed or status[target] is LocalStatus.REJECTED:
-            continue
-        raw_targets.setdefault(target, []).append(ref)
+        target = _witness_target_if_valid(artifact, by_ref, status)
+        if target is not None:
+            raw_targets.setdefault(target, []).append(ref)
     return {target: tuple(sorted(refs)) for target, refs in raw_targets.items()}
 
 
-def validate_request_and_observations(request: object, observations: object) -> int:
-    """Validates top-level request and observations containers and returns reserve bytes."""
-    if type(request) is not VerificationRequest:
-        raise TypeError("request must be an exact VerificationRequest instance")
-    context = read_slot(request, "context")
-    require_str(read_slot(request, "root"), "request.root")
-    if type(context) is not VerificationContext:
-        raise TypeError("request.context must be an exact VerificationContext instance")
-    raw_artifacts = read_slot(context, "artifacts")
-    if type(raw_artifacts) is not tuple:
-        raise TypeError("context.artifacts must be an exact tuple")
-    if not isinstance(observations, Mapping):
-        raise TypeError("observations must be a Mapping")
-    return max(1, len(raw_artifacts)) * _SNAPSHOT_BYTES_PER_ARTIFACT
+def snapshot_reserve_bytes(request: VerificationRequest) -> int:
+    """Returns transient bytes to reserve for snapshotting ``request``."""
+    return max(1, len(request.context.artifacts)) * _SNAPSHOT_BYTES_PER_ARTIFACT
 
 
 def build_snapshot(
-    request: object,
-    observations: object,
+    request: VerificationRequest,
+    observations: Mapping[Ref, Observation],
     work: WorkTracker,
 ) -> tuple[Ref, ContextSnapshot]:
     """Validates request and observations and builds a closed context snapshot."""
@@ -554,7 +442,7 @@ def build_snapshot(
 
 def _add_statement_refs(refs: Iterable[Ref], by_ref: dict[Ref, Artifact], out: set[Ref]) -> None:
     for item in refs:
-        if type(by_ref.get(item)) in _STATEMENT_TYPES:
+        if isinstance(by_ref.get(item), Claim | Axiom):
             out.add(item)
 
 
@@ -565,7 +453,7 @@ def _push_witness_deps(
     stack: list[Ref],
 ) -> None:
     for dep in artifact.dependencies:
-        if dep not in visited and type(by_ref.get(dep)) in _WITNESS_TYPES:
+        if dep not in visited and isinstance(by_ref.get(dep), Proof | Refutation):
             visited.add(dep)
             stack.append(dep)
 
@@ -610,7 +498,7 @@ def _enqueue_statements(
     builder: _SliceBuilder,
 ) -> None:
     for ref in refs:
-        if ref not in builder.stmt_seen and type(by_ref.get(ref)) in _STATEMENT_TYPES:
+        if ref not in builder.stmt_seen and isinstance(by_ref.get(ref), Claim | Axiom):
             builder.stmt_seen.add(ref)
             builder.stmt_queue.append(ref)
 
@@ -662,11 +550,13 @@ def _expand_target_witnesses(
 
 
 def _witness_head_atom(artifact: Artifact, atoms: dict[Ref, StmtAtoms]) -> int:
-    if type(artifact) is Proof and artifact.target is not None:
-        return atoms[artifact.target].positive
-    if type(artifact) is Refutation:
-        return atoms[artifact.target].negative
-    raise TypeError(f"artifact {artifact.ref!r} has no statement target")
+    match artifact:
+        case Proof(target=target) if target is not None:
+            return atoms[target].positive
+        case Refutation(target=target):
+            return atoms[target].negative
+        case _:
+            raise TypeError(f"artifact {artifact.ref!r} has no statement target")
 
 
 def _build_required_rules(
@@ -677,7 +567,7 @@ def _build_required_rules(
 ) -> tuple[Rule, ...]:
     rules: list[Rule] = []
     for ref in sorted_stmts:
-        if type(snapshot.by_ref[ref]) is Claim:
+        if isinstance(snapshot.by_ref[ref], Claim):
             ids = atoms[ref]
             rules.append(Rule(head=ids.usable, requires=(ids.positive,), unless=ids.negative))
     for w_ref in sorted(checked_witnesses):
