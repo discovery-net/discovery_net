@@ -1,9 +1,9 @@
 """Call-scoped verification orchestration for claims and named derivations.
 
-Coordinates ``Plan``, ``CheckSession``, ``evaluation``, and ``_WorkSelector``
-without holding engine locks. Re-evaluates only when a checked outcome or the
-last pending refutation can change a verdict, while refreshing dirty state once
-before settling.
+Coordinates ``Plan``, ``CheckSession``, ``evaluation``, ``_PremiseResolver``,
+and ``_SequentialSelector`` without holding engine locks. Re-evaluates only
+when a checked outcome or the last pending refutation can change a verdict,
+while refreshing dirty state once before settling.
 """
 
 from collections import deque
@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from ..budget import Budget, BudgetExceeded, Limits
-from ..checking import open_session
+from ..checking import CheckSession, open_session
 from ..checking.backends import ArtifactChecker, CheckStore
 from ..evaluation import (
     AssessmentResult,
@@ -23,7 +23,6 @@ from ..evaluation import (
     check_derivation,
 )
 from ..models import (
-    Artifact,
     Axiom,
     Checked,
     Claim,
@@ -37,22 +36,27 @@ from ..models import (
     VerificationRequest,
 )
 from ..planning import Plan
-from ._execution import ExecPolicy, _ExecutionUnit
-from ._selector import _SequentialSelector, _WorkSelector
-from ._validation import (
-    LimitExceeded,
-    ValidatedDerivation,
-    limit_from_budget,
-    valid_discharge_edge,
-    valid_root_binding,
-)
+from ._execution import ExecPolicy, TargetOutcome, TargetStatus, _ExecutionUnit
+from ._selector import _PremiseResolver, _SequentialSelector
+from ._validation import LimitExceeded, ValidatedDerivation, ValidatedRequest, limit_from_budget
 
 
-class _SettledSentinel:
+class _Settled:
     __slots__ = ()
 
 
-_SETTLED: Final[_SettledSentinel] = _SettledSentinel()
+class _GlobalSearch:
+    __slots__ = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetedSearch:
+    targets: tuple[Ref, ...]
+
+
+_SETTLED: Final[_Settled] = _Settled()
+_GLOBAL: Final[_GlobalSearch] = _GlobalSearch()
+type _SearchDirective = _Settled | _GlobalSearch | _TargetedSearch
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,8 +64,7 @@ class CallEnv:
     """Validated inputs and backend capabilities for a single verifier call."""
 
     request: VerificationRequest
-    by_ref: Mapping[Ref, Artifact]
-    witnesses_by_target: Mapping[Ref, tuple[Ref, ...]]
+    validated: ValidatedRequest
     checker: ArtifactChecker
     store: CheckStore
     budget: Budget
@@ -105,291 +108,232 @@ def _eval_derivation(
         return limit_from_budget("evaluation", exc)
 
 
-def _next_candidate(
-    selector: _WorkSelector,
-    budget: Budget,
-    positive_targets: tuple[Ref, ...] | None,
-) -> Ref | LimitExceeded | None:
-    try:
-        return selector.next_candidate(budget=budget, positive_targets=positive_targets)
-    except BudgetExceeded as exc:
-        return limit_from_budget("evaluation", exc)
+class _CallCoordinator:
+    """Per-call coordinator binding planning, checking, premise resolution, and search."""
 
+    __slots__ = ("_env", "_observations", "_premises", "_refut_targets", "_selector", "_unit")
 
-def _record_checked_refut(
-    ref: Ref, by_ref: Mapping[Ref, Artifact], checked: bool, refut_targets: set[Ref]
-) -> None:
-    if checked and isinstance(art := by_ref[ref], Refutation):
-        refut_targets.add(art.target)
+    def __init__(
+        self, env: CallEnv, plan: Plan, session: CheckSession, forced: frozenset[Ref]
+    ) -> None:
+        self._env = env
+        self._observations: dict[Ref, Observation] = {}
+        self._refut_targets: set[Ref] = set()
+        self._premises = _PremiseResolver(env.validated.by_ref)
+        self._selector = _SequentialSelector(
+            env.validated.by_ref, env.validated.witnesses_by_target
+        )
+        policy = ExecPolicy(env.mode, forced, env.attempt_limits)
+        self._unit = _ExecutionUnit(plan, session, env.budget, policy, self._observations)
 
+    def _record_outcome(
+        self, ref: Ref, out: TargetOutcome, *, expand_premises: bool
+    ) -> tuple[Ref, ...] | LimitExceeded:
+        art = self._env.validated.by_ref[ref]
+        if out.status is TargetStatus.CHECKED and isinstance(art, Refutation):
+            self._refut_targets.add(art.target)
+        if out.status is TargetStatus.CHECKED:
+            resolved = out.premises
+        elif out.status is TargetStatus.REJECTED:
+            resolved = ()
+        else:
+            try:
+                resolved = self._premises.resolve(ref, known=out.premises, budget=self._env.budget)
+            except BudgetExceeded as exc:
+                return limit_from_budget("planning", exc)
+        self._selector.record_outcome(ref, out.status, resolved, expand_premises=expand_premises)
+        return resolved
 
-def _failed_targets(
-    assessed: AssessmentResult,
-    env: CallEnv,
-    observations: Mapping[Ref, Observation],
-    refut_targets: set[Ref],
-) -> tuple[Ref, ...] | _SettledSentinel:
-    root = env.request.root
-    root_art = env.by_ref[root]
-    if isinstance(root_art, Definition | Axiom):
-        return _SETTLED
-    root_obs = observations.get(root)
-    if root_obs is None or not isinstance(root_obs.result, Checked):
-        return _SETTLED
-    if isinstance(root_art, Claim):
-        return _SETTLED if root in assessed.conflicts else (root,)
-    conflicts = set(assessed.conflicts)
-    open_set = set(assessed.open_premises)
-    defeated = tuple(
-        prem
-        for prem in root_obs.premises
-        if prem not in conflicts and prem not in open_set and prem in refut_targets
-    )
-    return defeated if defeated else _SETTLED
+    def _run_candidate(self, cand: Ref) -> bool | LimitExceeded:
+        is_refut = isinstance(self._env.validated.by_ref[cand], Refutation)
+        out = self._unit.execute_target(cand, is_optional=True)
+        if isinstance(out, LimitExceeded):
+            return out
+        recorded = self._record_outcome(cand, out, expand_premises=True)
+        if isinstance(recorded, LimitExceeded):
+            return recorded
+        # Rejected witnesses never add support; a rejected refutation only clears an
+        # upper-bound obstruction once no pending refutations remain to check.
+        return out.status is TargetStatus.CHECKED or (
+            out.status is TargetStatus.REJECTED
+            and is_refut
+            and not self._selector.has_pending_refutations()
+        )
 
+    def _failed_directive(self, assessed: AssessmentResult) -> _SearchDirective:
+        root = self._env.request.root
+        root_art = self._env.validated.by_ref[root]
+        if isinstance(root_art, Definition | Axiom):
+            return _SETTLED
+        root_obs = self._observations.get(root)
+        if root_obs is None or not isinstance(root_obs.result, Checked):
+            return _SETTLED
+        if isinstance(root_art, Claim):
+            return _SETTLED if root in assessed.conflicts else _TargetedSearch((root,))
+        conflicts = set(assessed.conflicts)
+        open_set = set(assessed.open_premises)
+        defeated = tuple(
+            prem
+            for prem in root_obs.premises
+            if prem not in conflicts and prem not in open_set and prem in self._refut_targets
+        )
+        return _TargetedSearch(defeated) if defeated else _SETTLED
 
-def _settlement_targets(
-    assessed: AssessmentResult,
-    env: CallEnv,
-    observations: Mapping[Ref, Observation],
-    refut_targets: set[Ref],
-) -> tuple[Ref, ...] | _SettledSentinel | None:
-    status = assessed.status
-    if status in (AssessmentStatus.VERIFIED, AssessmentStatus.WELL_FORMED):
-        return _SETTLED
-    if status is AssessmentStatus.UNVERIFIABLE:
+    def _verify_directive(self, assessed: AssessmentResult) -> _SearchDirective:
+        status = assessed.status
+        if status in (AssessmentStatus.VERIFIED, AssessmentStatus.WELL_FORMED):
+            return _SETTLED
+        if status is AssessmentStatus.UNVERIFIABLE:
+            return _GLOBAL
+        if status is AssessmentStatus.CONDITIONAL:
+            return _TargetedSearch(assessed.open_premises) if assessed.open_premises else _SETTLED
+        return self._failed_directive(assessed)
+
+    def _select_next(self, directive: _SearchDirective) -> Ref | LimitExceeded | None:
+        if isinstance(directive, _GlobalSearch):
+            return self._selector.next_global()
+        if isinstance(directive, _TargetedSearch):
+            try:
+                return self._selector.next_for_targets(directive.targets, budget=self._env.budget)
+            except BudgetExceeded as exc:
+                return limit_from_budget("evaluation", exc)
         return None
-    if status is AssessmentStatus.CONDITIONAL:
-        return assessed.open_premises if assessed.open_premises else _SETTLED
-    return _failed_targets(assessed, env, observations, refut_targets)
 
+    def _run_loop[T](
+        self,
+        assessed: T,
+        directive_for: Callable[[T], _SearchDirective],
+        reassess: Callable[[], T | LimitExceeded],
+    ) -> T | LimitExceeded:
+        dirty = False
+        directive: _SearchDirective | None = None
+        while True:
+            if directive is None:
+                directive = directive_for(assessed)
+            if isinstance(directive, _Settled):
+                return assessed
+            cand = self._select_next(directive)
+            if isinstance(cand, LimitExceeded):
+                return cand
+            if cand is None and not dirty:
+                return assessed
+            need_refresh = True if cand is None else self._run_candidate(cand)
+            if isinstance(need_refresh, LimitExceeded):
+                return need_refresh
+            if not need_refresh:
+                dirty = True
+                continue
+            refreshed = reassess()
+            if isinstance(refreshed, LimitExceeded):
+                return refreshed
+            assessed, dirty, directive = refreshed, False, None
 
-def _should_reassess(
-    *, checked: bool, rejected: bool, is_refutation: bool, selector: _WorkSelector
-) -> bool:
-    return checked or (rejected and is_refutation and not selector.has_pending_refutations())
-
-
-def _seed_verify_root(
-    env: CallEnv, unit: _ExecutionUnit, selector: _WorkSelector, refut_targets: set[Ref]
-) -> bool | LimitExceeded:
-    root = env.request.root
-    out = unit.execute_target(root, is_optional=False)
-    if isinstance(out, LimitExceeded):
-        return out
-    _record_checked_refut(root, env.by_ref, out.checked, refut_targets)
-    root_art = env.by_ref[root]
-    if out.rejected or isinstance(root_art, Definition):
-        return True
-    try:
+    def verify(self) -> AssessmentResult | LimitExceeded:
+        """Executes the root, expands witnesses, and runs search until settled."""
+        root = self._env.request.root
+        out = self._unit.execute_target(root, is_optional=False)
+        if isinstance(out, LimitExceeded):
+            return out
+        root_art = self._env.validated.by_ref[root]
+        if out.status is TargetStatus.REJECTED or isinstance(root_art, Definition):
+            return _eval_assess(self._env, self._observations)
         if isinstance(root_art, Claim | Axiom):
-            selector.mark_observed(
-                root, rejected=False, checked=out.checked, premises=(), budget=env.budget
-            )
-            selector.expand_statement(root, challenges_only=False)
-            return False
-        selector.on_witness_outcome(
-            root, rejected=False, checked=out.checked, premises=out.premises, budget=env.budget
+            recorded = self._record_outcome(root, out, expand_premises=False)
+            if isinstance(recorded, LimitExceeded):
+                return recorded
+            self._selector.expand_statement(root, challenges_only=False)
+        else:
+            recorded = self._record_outcome(root, out, expand_premises=True)
+            if isinstance(recorded, LimitExceeded):
+                return recorded
+        initial = _eval_assess(self._env, self._observations)
+        if isinstance(initial, LimitExceeded):
+            return initial
+        return self._run_loop(
+            initial, self._verify_directive, lambda: _eval_assess(self._env, self._observations)
         )
-    except BudgetExceeded as exc:
-        return limit_from_budget("planning", exc)
-    return False
 
+    def _run_phase_a(
+        self, derivation: Derivation, validated: ValidatedDerivation
+    ) -> set[Ref] | LimitExceeded:
+        seeds: set[Ref] = set()
+        root = self._env.request.root
+        by_ref = self._env.validated.by_ref
+        if isinstance(by_ref[root], Claim) and isinstance(by_ref[derivation.root_witness], Proof):
+            seeds.add(root)
+        visited: set[Ref] = {derivation.root_witness}
+        queue: deque[Ref] = deque((derivation.root_witness,))
+        while queue:
+            w_ref = queue.popleft()
+            out = self._unit.execute_target(w_ref, is_optional=False)
+            if isinstance(out, LimitExceeded):
+                return out
+            body = self._record_outcome(w_ref, out, expand_premises=False)
+            if isinstance(body, LimitExceeded):
+                return body
+            if out.status is TargetStatus.REJECTED:
+                continue
+            seeds.update(body)
+            discharges = validated.discharge_map.get(w_ref, {})
+            new_children = _matching_discharges(discharges, out.status, frozenset(body), seeds)
+            queue.extend(child for child in new_children if child not in visited)
+            visited.update(new_children)
+        return seeds
 
-def _run_candidate(
-    cand: Ref, env: CallEnv, unit: _ExecutionUnit, selector: _WorkSelector, refut_targets: set[Ref]
-) -> bool | LimitExceeded:
-    is_refut = isinstance(env.by_ref[cand], Refutation)
-    out = unit.execute_target(cand, is_optional=True)
-    if isinstance(out, LimitExceeded):
-        return out
-    _record_checked_refut(cand, env.by_ref, out.checked, refut_targets)
-    try:
-        selector.on_witness_outcome(
-            cand,
-            rejected=out.rejected,
-            checked=out.checked,
-            premises=out.premises,
-            budget=env.budget,
+    def verify_derivation(
+        self, derivation: Derivation, validated: ValidatedDerivation
+    ) -> DerivationResult | LimitExceeded:
+        """Checks the named derivation closure first, then probes challenges if incomplete."""
+        seeds = self._run_phase_a(derivation, validated)
+        if isinstance(seeds, LimitExceeded):
+            return seeds
+        initial = _eval_derivation(self._env, derivation, self._observations)
+        if isinstance(initial, LimitExceeded) or initial.status is not DerivationStatus.INCOMPLETE:
+            return initial
+        for stmt in sorted(seeds):
+            self._selector.expand_statement(stmt, challenges_only=True)
+        return self._run_loop(
+            initial,
+            lambda res: _GLOBAL if res.status is DerivationStatus.INCOMPLETE else _SETTLED,
+            lambda: _eval_derivation(self._env, derivation, self._observations),
         )
-    except BudgetExceeded as exc:
-        return limit_from_budget("planning", exc)
-    return _should_reassess(
-        checked=out.checked, rejected=out.rejected, is_refutation=is_refut, selector=selector
-    )
 
 
-@dataclass(frozen=True, slots=True)
-class _SearchHooks[T]:
-    targets_for: Callable[[T], tuple[Ref, ...] | _SettledSentinel | None]
-    reassess: Callable[[], T | LimitExceeded]
-    refut_targets: set[Ref]
-
-
-def _run_search_loop[T](
-    assessed: T,
-    env: CallEnv,
-    unit: _ExecutionUnit,
-    selector: _WorkSelector,
-    hooks: _SearchHooks[T],
-) -> T | LimitExceeded:
-    dirty = False
-    targets: tuple[Ref, ...] | _SettledSentinel | None = None
-    targets_valid = False
-    while True:
-        if not targets_valid:
-            targets = hooks.targets_for(assessed)
-            targets_valid = True
-        if isinstance(targets, _SettledSentinel):
-            return assessed
-        cand = _next_candidate(selector, env.budget, targets)
-        if isinstance(cand, LimitExceeded):
-            return cand
-        if cand is None and not dirty:
-            return assessed
-        need_refresh = (
-            True if cand is None else _run_candidate(cand, env, unit, selector, hooks.refut_targets)
-        )
-        if isinstance(need_refresh, LimitExceeded):
-            return need_refresh
-        if not need_refresh:
-            dirty = True
+def _matching_discharges(
+    discharges: Mapping[Ref, Ref],
+    status: TargetStatus,
+    body: frozenset[Ref],
+    seeds: set[Ref],
+) -> list[Ref]:
+    children: list[Ref] = []
+    for prem, child in sorted(discharges.items()):
+        if status is TargetStatus.CHECKED and prem not in body:
             continue
-        refreshed = hooks.reassess()
-        if isinstance(refreshed, LimitExceeded):
-            return refreshed
-        assessed, dirty, targets_valid = refreshed, False, False
+        seeds.add(prem)
+        children.append(child)
+    return children
 
 
-def _search_verify(
+def _run_with_coordinator[T](
     env: CallEnv,
-    unit: _ExecutionUnit,
-    selector: _WorkSelector,
-    observations: dict[Ref, Observation],
-    refut_targets: set[Ref],
-) -> AssessmentResult | LimitExceeded:
-    assessed = _eval_assess(env, observations)
-    if isinstance(assessed, LimitExceeded):
-        return assessed
-    hooks = _SearchHooks(
-        targets_for=lambda res: _settlement_targets(res, env, observations, refut_targets),
-        reassess=lambda: _eval_assess(env, observations),
-        refut_targets=refut_targets,
-    )
-    return _run_search_loop(assessed, env, unit, selector, hooks)
-
-
-def run_verify(env: CallEnv) -> AssessmentResult | LimitExceeded:
-    """Plans, checks, searches, and assesses a pointed ``VerificationRequest``."""
-    plan_and_forced = _init_plan_and_forced(env, frozenset({env.request.root}))
+    requested: frozenset[Ref],
+    action: Callable[[_CallCoordinator], T | LimitExceeded],
+) -> T | LimitExceeded:
+    plan_and_forced = _init_plan_and_forced(env, requested)
     if isinstance(plan_and_forced, LimitExceeded):
         return plan_and_forced
     plan, forced = plan_and_forced
-    observations: dict[Ref, Observation] = {}
-    refut_targets: set[Ref] = set()
-    selector: _WorkSelector = _SequentialSelector(env.by_ref, env.witnesses_by_target)
     try:
         session_cm = open_session(checker=env.checker, store=env.store, budget=env.budget)
     except BudgetExceeded as exc:
         return limit_from_budget("checking", exc)
     with session_cm as session:
-        policy = ExecPolicy(env.mode, forced, env.attempt_limits)
-        unit = _ExecutionUnit(plan, session, env.budget, policy, observations)
-        done = _seed_verify_root(env, unit, selector, refut_targets)
-        if isinstance(done, LimitExceeded):
-            return done
-        if done:
-            return _eval_assess(env, observations)
-        return _search_verify(env, unit, selector, observations, refut_targets)
+        return action(_CallCoordinator(env, plan, session, forced))
 
 
-def _derivation_targets(derivation: Derivation) -> frozenset[Ref]:
-    return frozenset((derivation.root_witness, *(item.witness for item in derivation.discharges)))
-
-
-def _enqueue_discharge_children(
-    witness_ref: Ref,
-    body: frozenset[Ref],
-    checked: bool,
-    env: CallEnv,
-    discharge_map: Mapping[Ref, Mapping[Ref, Ref]],
-) -> tuple[list[Ref], list[Ref]]:
-    seed_stmts: list[Ref] = []
-    children: list[Ref] = []
-    for prem, child in sorted(discharge_map.get(witness_ref, {}).items()):
-        if checked and prem not in body:
-            continue
-        if not valid_discharge_edge(prem, child, env.by_ref):
-            continue
-        seed_stmts.append(prem)
-        children.append(child)
-    return seed_stmts, children
-
-
-def _push_unseen(children: list[Ref], visited: set[Ref], queue: deque[Ref]) -> None:
-    for child in children:
-        if child not in visited:
-            visited.add(child)
-            queue.append(child)
-
-
-def _run_phase_a(
-    env: CallEnv,
-    derivation: Derivation,
-    validated: ValidatedDerivation,
-    unit: _ExecutionUnit,
-    selector: _WorkSelector,
-) -> set[Ref] | LimitExceeded:
-    seeds: set[Ref] = set()
-    root = env.request.root
-    if isinstance(env.by_ref[root], Claim) and isinstance(
-        env.by_ref[derivation.root_witness], Proof
-    ):
-        seeds.add(root)
-    visited: set[Ref] = {derivation.root_witness}
-    queue: deque[Ref] = deque((derivation.root_witness,))
-    while queue:
-        w_ref = queue.popleft()
-        out = unit.execute_target(w_ref, is_optional=False)
-        if isinstance(out, LimitExceeded):
-            return out
-        try:
-            body = selector.mark_observed(
-                w_ref,
-                rejected=out.rejected,
-                checked=out.checked,
-                premises=out.premises,
-                budget=env.budget,
-            )
-        except BudgetExceeded as exc:
-            return limit_from_budget("planning", exc)
-        if out.rejected:
-            continue
-        seeds.update(body)
-        more_seeds, children = _enqueue_discharge_children(
-            w_ref, frozenset(body), out.checked, env, validated.discharge_map
-        )
-        seeds.update(more_seeds)
-        _push_unseen(children, visited, queue)
-    return seeds
-
-
-def _run_phase_b(
-    env: CallEnv,
-    derivation: Derivation,
-    unit: _ExecutionUnit,
-    selector: _WorkSelector,
-    observations: dict[Ref, Observation],
-) -> DerivationResult | LimitExceeded:
-    assessed = _eval_derivation(env, derivation, observations)
-    if isinstance(assessed, LimitExceeded):
-        return assessed
-    hooks = _SearchHooks(
-        targets_for=lambda res: None if res.status is DerivationStatus.INCOMPLETE else _SETTLED,
-        reassess=lambda: _eval_derivation(env, derivation, observations),
-        refut_targets=set(),
-    )
-    return _run_search_loop(assessed, env, unit, selector, hooks)
+def run_verify(env: CallEnv) -> AssessmentResult | LimitExceeded:
+    """Plans, checks, searches, and assesses a pointed ``VerificationRequest``."""
+    return _run_with_coordinator(env, frozenset({env.request.root}), lambda coord: coord.verify())
 
 
 def run_verify_derivation(
@@ -398,27 +342,12 @@ def run_verify_derivation(
     validated: ValidatedDerivation,
 ) -> DerivationResult | LimitExceeded:
     """Checks a named derivation's closure first, then probes challenges if incomplete."""
-    if not valid_root_binding(env.request.root, derivation.root_witness, env.by_ref):
-        return DerivationResult(DerivationStatus.FAILED, (), ())
-    plan_and_forced = _init_plan_and_forced(env, _derivation_targets(derivation))
-    if isinstance(plan_and_forced, LimitExceeded):
-        return plan_and_forced
-    plan, forced = plan_and_forced
-    observations: dict[Ref, Observation] = {}
-    selector: _WorkSelector = _SequentialSelector(env.by_ref, env.witnesses_by_target)
-    try:
-        session_cm = open_session(checker=env.checker, store=env.store, budget=env.budget)
-    except BudgetExceeded as exc:
-        return limit_from_budget("checking", exc)
-    with session_cm as session:
-        policy = ExecPolicy(env.mode, forced, env.attempt_limits)
-        unit = _ExecutionUnit(plan, session, env.budget, policy, observations)
-        seeds = _run_phase_a(env, derivation, validated, unit, selector)
-        if isinstance(seeds, LimitExceeded):
-            return seeds
-        initial = _eval_derivation(env, derivation, observations)
-        if isinstance(initial, LimitExceeded) or initial.status is not DerivationStatus.INCOMPLETE:
-            return initial
-        for stmt in sorted(seeds):
-            selector.expand_statement(stmt, challenges_only=True)
-        return _run_phase_b(env, derivation, unit, selector, observations)
+    initial = _eval_derivation(env, derivation, {})
+    if isinstance(initial, LimitExceeded) or initial.status is not DerivationStatus.INCOMPLETE:
+        return initial
+    requested = frozenset(
+        (derivation.root_witness, *(item.witness for item in derivation.discharges))
+    )
+    return _run_with_coordinator(
+        env, requested, lambda coord: coord.verify_derivation(derivation, validated)
+    )

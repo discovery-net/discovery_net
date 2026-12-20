@@ -1,48 +1,17 @@
-"""Candidate scheduling seam and deterministic sequential v1 selector.
+"""Syntactic premise resolution and deterministic sequential candidate scheduling.
 
-Maintains pending refutations and proofs behind a single private ``Protocol``
-seam using insertion-ordered ``dict[Ref, None]`` sets so candidate selection
-stays deterministic, O(1) per bucket lookup, and free of parallel list/set
-bookkeeping.
+Separates metered, cycle-safe premise closure computation (``_PremiseResolver``)
+from candidate queue management (``_SequentialSelector``) using insertion-ordered
+``dict[Ref, None]`` sets for deterministic selection and O(1) bucket lookups.
 """
 
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
 
 from ..budget import Budget
 from ..models import Artifact, Axiom, Claim, Proof, Ref, Refutation
-
-
-class _WorkSelector(Protocol):
-    def expand_statement(self, stmt: Ref, *, challenges_only: bool = False) -> None: ...
-
-    def mark_observed(
-        self,
-        ref: Ref,
-        *,
-        rejected: bool,
-        checked: bool,
-        premises: tuple[Ref, ...],
-        budget: Budget,
-    ) -> tuple[Ref, ...]: ...
-
-    def on_witness_outcome(
-        self,
-        ref: Ref,
-        *,
-        rejected: bool,
-        checked: bool,
-        premises: tuple[Ref, ...],
-        budget: Budget,
-    ) -> None: ...
-
-    def next_candidate(
-        self, *, budget: Budget, positive_targets: tuple[Ref, ...] | None = None
-    ) -> Ref | None: ...
-
-    def has_pending_refutations(self) -> bool: ...
+from ._execution import TargetStatus
 
 
 @dataclass(slots=True)
@@ -52,6 +21,12 @@ class _WalkFrame:
     direct: list[Ref]
     index: int = 0
     touched_cycle: bool = False
+
+
+@dataclass(slots=True)
+class _TargetBucket:
+    refutations: dict[Ref, None]
+    proofs: dict[Ref, None]
 
 
 def _witness_target(artifact: Artifact) -> Ref | None:
@@ -64,16 +39,15 @@ def _witness_target(artifact: Artifact) -> Ref | None:
             return None
 
 
-def _node_edges(
-    art: Artifact, by_ref: Mapping[Ref, Artifact], budget: Budget
-) -> tuple[list[Ref], list[Ref]]:
+def _make_frame(ref: Ref, by_ref: Mapping[Ref, Artifact], budget: Budget) -> _WalkFrame:
+    art = by_ref[ref]
     if not isinstance(art, Proof | Refutation):
         budget.charge(1)
-        return [], []
+        return _WalkFrame(ref=ref, children=[], direct=[])
     budget.charge(1 + len(art.assumptions) + len(art.dependencies))
     direct = [item for item in art.assumptions if isinstance(by_ref.get(item), Claim | Axiom)]
     children = [dep for dep in art.dependencies if isinstance(by_ref.get(dep), Proof | Refutation)]
-    return direct, children
+    return _WalkFrame(ref=ref, children=children, direct=direct)
 
 
 def _merge_premises(
@@ -100,90 +74,73 @@ def _merge_premises(
     return tuple(sorted(merged))
 
 
-def _make_frame(ref: Ref, by_ref: Mapping[Ref, Artifact], budget: Budget) -> _WalkFrame:
-    direct, children = _node_edges(by_ref[ref], by_ref, budget)
-    return _WalkFrame(ref=ref, children=children, direct=direct)
-
-
-@dataclass(frozen=True, slots=True)
-class _WalkState:
-    by_ref: Mapping[Ref, Artifact]
-    budget: Budget
-    cache: dict[Ref, tuple[Ref, ...]]
-    local_done: dict[Ref, tuple[Ref, ...]]
-    on_stack: set[Ref]
-    stack: list[_WalkFrame]
-
-
-def _advance_frame(frame: _WalkFrame, state: _WalkState) -> bool:
-    if frame.index >= len(frame.children):
-        return False
-    child = frame.children[frame.index]
-    frame.index += 1
-    if child in state.cache:
-        state.local_done[child] = state.cache[child]
-        return True
-    if child in state.local_done:
-        return True
-    if child in state.on_stack:
-        frame.touched_cycle = True
-        return True
-    state.on_stack.add(child)
-    state.stack.append(_make_frame(child, state.by_ref, state.budget))
-    return True
-
-
-def _compute_premises(
-    ref: Ref,
-    by_ref: Mapping[Ref, Artifact],
-    budget: Budget,
-    cache: dict[Ref, tuple[Ref, ...]],
-) -> tuple[Ref, ...]:
-    if (cached := cache.get(ref)) is not None:
-        budget.charge(1)
-        return cached
-    state = _WalkState(
-        by_ref=by_ref,
-        budget=budget,
-        cache=cache,
-        local_done={},
-        on_stack={ref},
-        stack=[_make_frame(ref, by_ref, budget)],
-    )
-    while state.stack:
-        frame = state.stack[-1]
-        if _advance_frame(frame, state):
+def _next_unvisited_child(
+    frame: _WalkFrame,
+    cache: Mapping[Ref, tuple[Ref, ...]],
+    local_done: dict[Ref, tuple[Ref, ...]],
+    on_stack: set[Ref],
+) -> Ref | None:
+    while frame.index < len(frame.children):
+        child = frame.children[frame.index]
+        frame.index += 1
+        if child in cache:
+            local_done[child] = cache[child]
             continue
-        state.stack.pop()
-        state.on_stack.remove(frame.ref)
-        merged = _merge_premises(frame.direct, frame.children, state.local_done, budget)
-        state.local_done[frame.ref] = merged
-        if not frame.touched_cycle:
-            cache[frame.ref] = merged
-        elif state.stack:
-            state.stack[-1].touched_cycle = True
-    return state.local_done[ref]
+        if child in local_done:
+            continue
+        if child in on_stack:
+            frame.touched_cycle = True
+            continue
+        return child
+    return None
 
 
-def _syntactic_premises(
-    ref: Ref,
-    by_ref: Mapping[Ref, Artifact],
-    known: tuple[Ref, ...],
-    *,
-    budget: Budget,
-    cache: dict[Ref, tuple[Ref, ...]],
-) -> tuple[Ref, ...]:
-    base = _compute_premises(ref, by_ref, budget, cache)
-    if not known:
-        return base
-    budget.charge(len(known))
-    extra = {item for item in known if isinstance(by_ref.get(item), Claim | Axiom)}
-    if not extra or extra.issubset(base):
-        return base
-    merged = set(base)
-    merged.update(extra)
-    budget.charge(len(merged))
-    return tuple(sorted(merged))
+class _PremiseResolver:
+    """Computes and memoizes metered, cycle-safe syntactic witness premises."""
+
+    __slots__ = ("_by_ref", "_cache")
+
+    def __init__(self, by_ref: Mapping[Ref, Artifact]) -> None:
+        self._by_ref = by_ref
+        self._cache: dict[Ref, tuple[Ref, ...]] = {}
+
+    def _compute(self, ref: Ref, budget: Budget) -> tuple[Ref, ...]:
+        if (cached := self._cache.get(ref)) is not None:
+            budget.charge(1)
+            return cached
+        local_done: dict[Ref, tuple[Ref, ...]] = {}
+        on_stack: set[Ref] = {ref}
+        stack: list[_WalkFrame] = [_make_frame(ref, self._by_ref, budget)]
+        while stack:
+            frame = stack[-1]
+            nxt = _next_unvisited_child(frame, self._cache, local_done, on_stack)
+            if nxt is not None:
+                on_stack.add(nxt)
+                stack.append(_make_frame(nxt, self._by_ref, budget))
+                continue
+            stack.pop()
+            on_stack.remove(frame.ref)
+            merged = _merge_premises(frame.direct, frame.children, local_done, budget)
+            local_done[frame.ref] = merged
+            if not frame.touched_cycle:
+                self._cache[frame.ref] = merged
+            elif stack:
+                stack[-1].touched_cycle = True
+        return local_done[ref]
+
+    def resolve(self, ref: Ref, *, known: tuple[Ref, ...], budget: Budget) -> tuple[Ref, ...]:
+        """Returns sorted in-context statement premises reachable from ``ref``."""
+        base = self._compute(ref, budget)
+        if not known:
+            return base
+        budget.charge(len(known))
+        extra = {item for item in known if isinstance(self._by_ref.get(item), Claim | Axiom)}
+        if not extra or extra.issubset(base):
+            return base
+        merged = set(base)
+        merged.update(extra)
+        budget.charge(len(merged))
+        return tuple(sorted(merged))
 
 
 class _SequentialSelector:
@@ -198,7 +155,6 @@ class _SequentialSelector:
         "_pending_by_target",
         "_pending_proofs",
         "_pending_refutations",
-        "_premise_cache",
         "_witnesses_by_target",
     )
 
@@ -211,23 +167,25 @@ class _SequentialSelector:
         self._witnesses_by_target = witnesses_by_target
         self._pending_refutations: dict[Ref, None] = {}
         self._pending_proofs: dict[Ref, None] = {}
-        self._pending_by_target: dict[Ref, tuple[dict[Ref, None], dict[Ref, None]]] = {}
+        self._pending_by_target: dict[Ref, _TargetBucket] = {}
         self._active_by_target: dict[Ref, dict[Ref, tuple[Ref, ...]]] = {}
         self._completed: dict[Ref, None] = {}
         self._expanded_challenges: dict[Ref, None] = {}
         self._expanded_full: dict[Ref, None] = {}
-        self._premise_cache: dict[Ref, tuple[Ref, ...]] = {}
 
     def _enqueue(self, target: Ref, witness: Ref) -> None:
         if witness in self._completed:
             return
-        refuts, proofs = self._pending_by_target.setdefault(target, ({}, {}))
+        bucket = self._pending_by_target.get(target)
+        if bucket is None:
+            bucket = _TargetBucket(refutations={}, proofs={})
+            self._pending_by_target[target] = bucket
         if isinstance(self._by_ref[witness], Refutation):
             self._pending_refutations[witness] = None
-            refuts[witness] = None
+            bucket.refutations[witness] = None
             return
         self._pending_proofs[witness] = None
-        proofs[witness] = None
+        bucket.proofs[witness] = None
 
     def _dequeue(self, witness: Ref) -> None:
         self._pending_refutations.pop(witness, None)
@@ -235,9 +193,9 @@ class _SequentialSelector:
         target = _witness_target(self._by_ref[witness])
         if target is None or (bucket := self._pending_by_target.get(target)) is None:
             return
-        bucket[0].pop(witness, None)
-        bucket[1].pop(witness, None)
-        if not bucket[0] and not bucket[1]:
+        bucket.refutations.pop(witness, None)
+        bucket.proofs.pop(witness, None)
+        if not bucket.refutations and not bucket.proofs:
             del self._pending_by_target[target]
 
     def _expand_challenges(self, stmt: Ref) -> None:
@@ -271,53 +229,25 @@ class _SequentialSelector:
             for premises in self._active_by_target.get(cur, {}).values():
                 stack.extend(prem for prem in premises if prem not in self._expanded_full)
 
-    def _record_active(
-        self, ref: Ref, *, checked: bool, premises: tuple[Ref, ...], budget: Budget
-    ) -> tuple[Ref, ...]:
-        resolved = (
-            premises
-            if checked
-            else _syntactic_premises(
-                ref, self._by_ref, premises, budget=budget, cache=self._premise_cache
-            )
-        )
+    def record_outcome(
+        self,
+        ref: Ref,
+        status: TargetStatus,
+        premises: tuple[Ref, ...],
+        *,
+        expand_premises: bool,
+    ) -> None:
+        """Marks ``ref`` completed and records active premises, optionally expanding them."""
+        self._dequeue(ref)
+        self._completed[ref] = None
+        if status is TargetStatus.REJECTED:
+            return
         target = _witness_target(self._by_ref[ref])
         if target is not None and target in self._witnesses_by_target:
-            self._active_by_target.setdefault(target, {})[ref] = resolved
-        return resolved
-
-    def mark_observed(
-        self,
-        ref: Ref,
-        *,
-        rejected: bool,
-        checked: bool,
-        premises: tuple[Ref, ...],
-        budget: Budget,
-    ) -> tuple[Ref, ...]:
-        """Marks ``ref`` observed without expanding its premises into search."""
-        self._dequeue(ref)
-        self._completed[ref] = None
-        if rejected:
-            return ()
-        return self._record_active(ref, checked=checked, premises=premises, budget=budget)
-
-    def on_witness_outcome(
-        self,
-        ref: Ref,
-        *,
-        rejected: bool,
-        checked: bool,
-        premises: tuple[Ref, ...],
-        budget: Budget,
-    ) -> None:
-        """Updates pending/active tracking after executing ``ref`` and expands premises."""
-        self._dequeue(ref)
-        self._completed[ref] = None
-        if rejected:
+            self._active_by_target.setdefault(target, {})[ref] = premises
+        if not expand_premises:
             return
-        resolved = self._record_active(ref, checked=checked, premises=premises, budget=budget)
-        for prem in resolved:
+        for prem in premises:
             self.expand_statement(prem, challenges_only=False)
 
     def has_pending_refutations(self) -> bool:
@@ -328,20 +258,11 @@ class _SequentialSelector:
         bucket = self._pending_by_target.get(stmt)
         if bucket is None:
             return None, None
-        refuts, proofs = bucket
-        if allow_refutations and refuts:
-            return next(iter(refuts)), None
-        if proofs:
-            return None, next(iter(proofs))
+        if allow_refutations and bucket.refutations:
+            return next(iter(bucket.refutations)), None
+        if bucket.proofs:
+            return None, next(iter(bucket.proofs))
         return None, None
-
-    def _enqueue_witness_premises(
-        self, premises: tuple[Ref, ...], visited: set[Ref], queue: deque[Ref]
-    ) -> None:
-        for prem in premises:
-            if prem not in visited:
-                visited.add(prem)
-                queue.append(prem)
 
     def _enqueue_active_premises(
         self,
@@ -357,9 +278,20 @@ class _SequentialSelector:
         for witness, premises in active.items():
             if proofs_only and not isinstance(self._by_ref[witness], Proof):
                 continue
-            self._enqueue_witness_premises(premises, visited, queue)
+            new_prems = [prem for prem in premises if prem not in visited]
+            visited.update(new_prems)
+            queue.extend(new_prems)
 
-    def _find_positive_pending(self, targets: tuple[Ref, ...], budget: Budget) -> Ref | None:
+    def next_global(self) -> Ref | None:
+        """Returns the next pending witness in refutation-first global order."""
+        if self._pending_refutations:
+            return next(iter(self._pending_refutations))
+        if self._pending_proofs:
+            return next(iter(self._pending_proofs))
+        return None
+
+    def next_for_targets(self, targets: tuple[Ref, ...], *, budget: Budget) -> Ref | None:
+        """Returns the next pending witness in the positive cone of ``targets``."""
         target_seen: set[Ref] = set()
         deep_visited: set[Ref] = set()
         deep_queue: deque[Ref] = deque()
@@ -387,15 +319,3 @@ class _SequentialSelector:
                 stmt, proofs_only=False, visited=deep_visited, queue=deep_queue
             )
         return fallback_proof
-
-    def next_candidate(
-        self, *, budget: Budget, positive_targets: tuple[Ref, ...] | None = None
-    ) -> Ref | None:
-        """Selects the next witness to check, preferring refutations in normal mode."""
-        if positive_targets is not None:
-            return self._find_positive_pending(positive_targets, budget)
-        if self._pending_refutations:
-            return next(iter(self._pending_refutations))
-        if self._pending_proofs:
-            return next(iter(self._pending_proofs))
-        return None

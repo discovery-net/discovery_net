@@ -7,6 +7,7 @@ exhaustions without poisoning shared prerequisites, and fails closed on
 """
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 from ..budget import Budget, BudgetExceeded, Limits
 from ..checking import CheckPolicy, CheckSession
@@ -24,6 +25,14 @@ from ..planning import Plan, PlannedJob, PlanningFailure
 from ._validation import LimitExceeded, limit_from_budget, policy_for
 
 
+class TargetStatus(StrEnum):
+    """Outcome classification for one executed target artifact."""
+
+    CHECKED = "checked"
+    REJECTED = "rejected"
+    UNCERTAIN = "uncertain"
+
+
 @dataclass(frozen=True, slots=True)
 class ExecPolicy:
     """Execution mode, forced rebuild targets, and optional probe ceiling."""
@@ -37,8 +46,7 @@ class ExecPolicy:
 class TargetOutcome:
     """Recorded result for one executed target artifact."""
 
-    checked: bool
-    rejected: bool
+    status: TargetStatus
     premises: tuple[Ref, ...]
 
 
@@ -111,17 +119,17 @@ class _ExecutionUnit:
             self._record_non_checked(
                 target, Blocked("missing_input", failure.culprit), failure.known_premises
             )
-            return TargetOutcome(checked=False, rejected=False, premises=failure.known_premises)
+            return TargetOutcome(TargetStatus.UNCERTAIN, failure.known_premises)
         culprit = failure.culprit
         rejected = Rejected(failure.cause)
         if culprit != target and not _is_checked(self._observations.get(culprit)):
             self._observations[culprit] = Observation(culprit, rejected, ())
         self._record_non_checked(target, rejected, ())
-        return TargetOutcome(checked=False, rejected=True, premises=())
+        return TargetOutcome(TargetStatus.REJECTED, ())
 
     def _handle_attempt_budget(self, target: _BatchTarget, exc: BudgetExceeded) -> TargetOutcome:
         self._record_non_checked(target.ref, Incomplete(exc.cause), target.premises)
-        return TargetOutcome(checked=False, rejected=False, premises=target.premises)
+        return TargetOutcome(TargetStatus.UNCERTAIN, target.premises)
 
     def _finish_failed_job(
         self,
@@ -140,11 +148,9 @@ class _ExecutionUnit:
             self._record_non_checked(
                 target.ref, Blocked(_block_cause(outcome), job_ref), target.premises
             )
-        return TargetOutcome(
-            checked=False,
-            rejected=is_rej,
-            premises=() if is_rej else target.premises,
-        )
+        if is_rej:
+            return TargetOutcome(TargetStatus.REJECTED, ())
+        return TargetOutcome(TargetStatus.UNCERTAIN, target.premises)
 
     def _resolve_job(
         self,
@@ -182,14 +188,13 @@ class _ExecutionUnit:
             stopped = self._resolve_job(batch, job, active_budget)
             if stopped is not None:
                 return stopped
-        obs = self._observations[target]
-        return TargetOutcome(checked=True, rejected=False, premises=obs.premises)
+        return TargetOutcome(TargetStatus.CHECKED, self._observations[target].premises)
 
     def execute_target(self, target: Ref, *, is_optional: bool) -> TargetOutcome | LimitExceeded:
         """Plans and checks ``target`` and its unchecked prerequisites."""
         prior = self._observations.get(target)
         if prior is not None and isinstance(prior.result, Checked):
-            return TargetOutcome(checked=True, rejected=False, premises=prior.premises)
+            return TargetOutcome(TargetStatus.CHECKED, prior.premises)
         active_budget = (
             self._call_budget.restrict(self._policy.attempt_limits, scope="attempt")
             if is_optional and self._policy.attempt_limits is not None

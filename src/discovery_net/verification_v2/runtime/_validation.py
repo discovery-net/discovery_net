@@ -296,25 +296,3 @@ def validate_derivation(
         if _has_discharge_cycle(discharge_map, budget):
             return InvalidRequest("derivation_cycle")
     return ValidatedDerivation(discharge_map=discharge_map)
-
-
-def valid_root_binding(root: Ref, root_witness: Ref, by_ref: Mapping[Ref, Artifact]) -> bool:
-    """Returns whether ``root_witness`` validly witnesses ``root``."""
-    match by_ref[root], by_ref[root_witness]:
-        case Proof() | Refutation(), Proof() | Refutation():
-            return root_witness == root
-        case Claim(), Proof(target=target) | Refutation(target=target):
-            return target == root
-        case Axiom(), Refutation(target=target):
-            return target == root
-        case _:
-            return False
-
-
-def valid_discharge_edge(premise: Ref, witness: Ref, by_ref: Mapping[Ref, Artifact]) -> bool:
-    """Returns whether ``witness`` validly discharges ``premise``."""
-    match by_ref[premise], by_ref[witness]:
-        case Claim(), Proof(target=target):
-            return target == premise
-        case _:
-            return False

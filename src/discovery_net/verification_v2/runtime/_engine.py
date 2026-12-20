@@ -56,6 +56,10 @@ class Verifier(Protocol):
     ) -> VerificationOutcome:
         """Assesses the root artifact using relevant proofs and refutations in context.
 
+        Under ``mode="replay"``, previously ``Rejected`` witnesses stored without a
+        bundle surface as unreplayable ``Incomplete`` outcomes; a stored ``Rejected``
+        refutation therefore yields ``UNVERIFIABLE`` rather than trusting the rejection.
+
         Args:
             request: Pointed verification graph naming the root artifact.
             mode: Cache and reproduction policy for this call.
@@ -72,6 +76,10 @@ class Verifier(Protocol):
         limits: Limits | None = ...,
     ) -> DerivationOutcome:
         """Checks whether a specific named derivation holds without substituting other proofs.
+
+        Under ``mode="replay"``, previously ``Rejected`` witnesses stored without a
+        bundle surface as unreplayable ``Incomplete`` outcomes; a stored ``Rejected``
+        refutation therefore yields ``INCOMPLETE`` rather than trusting the rejection.
 
         Args:
             request: Pointed verification graph containing the derivation's artifacts.
@@ -228,8 +236,7 @@ class _ActiveVerifier:
                 return validated
             env = CallEnv(
                 request=request,
-                by_ref=validated.by_ref,
-                witnesses_by_target=validated.witnesses_by_target,
+                validated=validated,
                 checker=self._checker,
                 store=self._store,
                 budget=call_budget,
@@ -240,7 +247,7 @@ class _ActiveVerifier:
         finally:
             self._end_call(tid)
 
-    def _verify_derivation_unlocked(
+    def _verify_derivation_body(
         self,
         request: VerificationRequest,
         derivation: Derivation,
@@ -259,8 +266,7 @@ class _ActiveVerifier:
             return der_val
         env = CallEnv(
             request=request,
-            by_ref=req_val.by_ref,
-            witnesses_by_target=req_val.witnesses_by_target,
+            validated=req_val,
             checker=self._checker,
             store=self._store,
             budget=call_budget,
@@ -280,7 +286,7 @@ class _ActiveVerifier:
         """Checks whether a specific named derivation holds without substituting other proofs."""
         tid = self._begin_call(mode)
         try:
-            return self._verify_derivation_unlocked(request, derivation, mode, limits)
+            return self._verify_derivation_body(request, derivation, mode, limits)
         finally:
             self._end_call(tid)
 
@@ -354,6 +360,9 @@ class LocalEngine:
     ) -> None:
         """Initializes an engine bound to ``checker`` and default operation ``limits``.
 
+        The caller retains ownership of ``checker``'s lifecycle; ``close()`` does
+        not close ``checker``.
+
         Args:
             checker: Backend verifying individual bound artifacts.
             limits: Default resource ceilings for each operation.
@@ -423,7 +432,10 @@ class LocalEngine:
         return _OperationScope(self, limits)
 
     def close(self) -> None:
-        """Prevents new operations from starting without interrupting an active call."""
+        """Prevents new operations from starting without interrupting an active call.
+
+        Does not close the injected ``checker``; callers own checker cleanup.
+        """
         with self._cond:
             self._closed = True
             self._cond.notify_all()

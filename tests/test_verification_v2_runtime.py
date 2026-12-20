@@ -52,7 +52,8 @@ from discovery_net.verification_v2.checking.backends import (
     ReplayResult,
 )
 from discovery_net.verification_v2.models import Checked, Incomplete, Rejected
-from discovery_net.verification_v2.runtime._selector import _SequentialSelector
+from discovery_net.verification_v2.runtime._execution import TargetStatus
+from discovery_net.verification_v2.runtime._selector import _PremiseResolver, _SequentialSelector
 from discovery_net.verification_v2.storage import MemoryCheckStore
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1055,6 +1056,11 @@ def test_mode_rebuild_closure_recompiles_mandatory_closure_only() -> None:
 # Group 4: All five root kinds, RFC section 2, conflicts, and short-circuits.
 
 
+def _status(outcome: rt.VerificationOutcome) -> AssessmentStatus:
+    assert isinstance(outcome, AssessmentResult)
+    return outcome.status
+
+
 def _five_kind_checker(req: CheckRequest, _budget: Budget) -> CompileResult:
     if req.artifact.ref in {Ref("d_bad"), Ref("p_bad"), Ref("r_bad")}:
         return Rejected("bad")
@@ -1071,33 +1077,35 @@ def test_all_five_root_kinds() -> None:
     r_open = _refut("r_open", "C", assumptions=("A",))
     eng, _chk, st = _engine(_FakeChecker(compile_fn=_five_kind_checker))
     with eng.operation() as v:
-        assert v.verify(_req((_defn("d_ok"),), "d_ok")).status is AssessmentStatus.WELL_FORMED  # type: ignore[union-attr]
-        assert v.verify(_req((_defn("d_bad"),), "d_bad")).status is AssessmentStatus.FAILED  # type: ignore[union-attr]
-        assert v.verify(_req((_defn("d_inc"),), "d_inc")).status is AssessmentStatus.UNVERIFIABLE  # type: ignore[union-attr]
+        assert _status(v.verify(_req((_defn("d_ok"),), "d_ok"))) is AssessmentStatus.WELL_FORMED
+        assert _status(v.verify(_req((_defn("d_bad"),), "d_bad"))) is AssessmentStatus.FAILED
+        assert _status(v.verify(_req((_defn("d_inc"),), "d_inc"))) is AssessmentStatus.UNVERIFIABLE
         assert v.verify(_req((c, p_closed), "C")) == AssessmentResult(
             AssessmentStatus.VERIFIED, (), ()
         )
-        assert v.verify(_req((c, _refut("r_c", "C")), "C")).status is AssessmentStatus.FAILED  # type: ignore[union-attr]
-        assert v.verify(_req((c,), "C")).status is AssessmentStatus.WELL_FORMED  # type: ignore[union-attr]
-        assert v.verify(_req((_claim("c_inc"),), "c_inc")).status is AssessmentStatus.UNVERIFIABLE  # type: ignore[union-attr]
-        assert v.verify(_req((ax,), "Ax")).status is AssessmentStatus.WELL_FORMED  # type: ignore[union-attr]
-        assert v.verify(_req((ax, r_ok), "Ax")).status is AssessmentStatus.FAILED  # type: ignore[union-attr]
-        assert v.verify(_req((_axiom("ax_inc"),), "ax_inc")).status is AssessmentStatus.UNVERIFIABLE  # type: ignore[union-attr]
-        assert v.verify(_req((c, p_closed), "p_ok")).status is AssessmentStatus.VERIFIED  # type: ignore[union-attr]
+        assert _status(v.verify(_req((c, _refut("r_c", "C")), "C"))) is AssessmentStatus.FAILED
+        assert _status(v.verify(_req((c,), "C"))) is AssessmentStatus.WELL_FORMED
+        assert _status(v.verify(_req((_claim("c_inc"),), "c_inc"))) is AssessmentStatus.UNVERIFIABLE
+        assert _status(v.verify(_req((ax,), "Ax"))) is AssessmentStatus.WELL_FORMED
+        assert _status(v.verify(_req((ax, r_ok), "Ax"))) is AssessmentStatus.FAILED
+        assert _status(v.verify(_req((_axiom("ax_inc"),), "ax_inc"))) is (
+            AssessmentStatus.UNVERIFIABLE
+        )
+        assert _status(v.verify(_req((c, p_closed), "p_ok"))) is AssessmentStatus.VERIFIED
         assert v.verify(_req((c, a, p_open), "p_open")) == AssessmentResult(
             AssessmentStatus.CONDITIONAL, (Ref("A"),), ()
         )
-        assert v.verify(_req((c, _proof("p_bad", target="C")), "p_bad")).status is (  # type: ignore[union-attr]
+        assert _status(v.verify(_req((c, _proof("p_bad", target="C")), "p_bad"))) is (
             AssessmentStatus.FAILED
         )
-        assert v.verify(_req((c, _proof("p_inc", target="C")), "p_inc")).status is (  # type: ignore[union-attr]
+        assert _status(v.verify(_req((c, _proof("p_inc", target="C")), "p_inc"))) is (
             AssessmentStatus.UNVERIFIABLE
         )
         assert v.verify(_req((c, a, r_open), "r_open")) == AssessmentResult(
             AssessmentStatus.CONDITIONAL, (Ref("A"),), ()
         )
-        assert v.verify(_req((c, r_bad), "r_bad")).status is AssessmentStatus.FAILED  # type: ignore[union-attr]
-        assert v.verify(_req((c, _refut("r_inc", "C")), "r_inc")).status is (  # type: ignore[union-attr]
+        assert _status(v.verify(_req((c, r_bad), "r_bad"))) is AssessmentStatus.FAILED
+        assert _status(v.verify(_req((c, _refut("r_inc", "C")), "r_inc"))) is (
             AssessmentStatus.UNVERIFIABLE
         )
     st.assert_balanced()
@@ -1533,16 +1541,13 @@ def test_selector_upgrades_challenges_only_statement_to_full() -> None:
     by_ref: dict[Ref, Artifact] = {a.ref: a for a in (b, c, p_b, r_b, r_c)}
     witnesses = {Ref("B"): (Ref("pB"), Ref("rB")), Ref("C"): (Ref("rC"),)}
     sel = _SequentialSelector(by_ref, witnesses)
-    bud = Budget(_STD_LIMITS)
     sel.expand_statement(Ref("B"), challenges_only=True)
     sel.expand_statement(Ref("C"), challenges_only=True)
-    assert sel.next_candidate(budget=bud) == Ref("rB")
-    sel.mark_observed(Ref("rB"), rejected=True, checked=False, premises=(), budget=bud)
-    assert sel.next_candidate(budget=bud) == Ref("rC")
-    sel.on_witness_outcome(
-        Ref("rC"), rejected=False, checked=True, premises=(Ref("B"),), budget=bud
-    )
-    assert sel.next_candidate(budget=bud) == Ref("pB")
+    assert sel.next_global() == Ref("rB")
+    sel.record_outcome(Ref("rB"), TargetStatus.REJECTED, (), expand_premises=False)
+    assert sel.next_global() == Ref("rC")
+    sel.record_outcome(Ref("rC"), TargetStatus.CHECKED, (Ref("B"),), expand_premises=True)
+    assert sel.next_global() == Ref("pB")
 
 
 def test_verify_derivation_phase_ab_expands_already_observed_premises() -> None:
@@ -1595,11 +1600,9 @@ def test_selector_depth_zero_target_revisited_in_deep_queue_allows_refutation() 
     bud = Budget(_STD_LIMITS)
     sel.expand_statement(Ref("A"), challenges_only=False)
     sel.expand_statement(Ref("B"), challenges_only=False)
-    sel.on_witness_outcome(
-        Ref("pA"), rejected=False, checked=True, premises=(Ref("B"),), budget=bud
-    )
+    sel.record_outcome(Ref("pA"), TargetStatus.CHECKED, (Ref("B"),), expand_premises=True)
     # B is at depth 0 (proofs only) AND reachable as premise of pA (depth 1: refutations allowed).
-    assert sel.next_candidate(budget=bud, positive_targets=(Ref("A"), Ref("B"))) == Ref("rB")
+    assert sel.next_for_targets((Ref("A"), Ref("B")), budget=bud) == Ref("rB")
 
 
 def test_validate_request_invalid_ref_beats_duplicate_regardless_of_order() -> None:
@@ -1640,16 +1643,14 @@ def test_selector_scan_bucket_and_cycle_metering() -> None:
     sel = _SequentialSelector(by_ref, witnesses)
     bud = Budget(_STD_LIMITS)
     sel.expand_statement(Ref("C"), challenges_only=False)
-    assert sel.next_candidate(budget=bud, positive_targets=(Ref("C"),)) == Ref("p_ok")
+    assert sel.next_for_targets((Ref("C"),), budget=bud) == Ref("p_ok")
 
     cyc1 = _proof("cyc1", target="C", deps=("cyc2",))
     cyc2 = _proof("cyc2", target="C", deps=("cyc1",))
-    sel_cyc = _SequentialSelector({c.ref: c, cyc1.ref: cyc1, cyc2.ref: cyc2}, {})
+    resolver = _PremiseResolver({c.ref: c, cyc1.ref: cyc1, cyc2.ref: cyc2})
     with pytest.raises(BudgetExceeded):
-        sel_cyc.on_witness_outcome(
+        resolver.resolve(
             cyc1.ref,
-            rejected=False,
-            checked=False,
-            premises=(),
+            known=(),
             budget=Budget(Limits(work=1, transient_bytes=10_000, seconds=5.0)),
         )
