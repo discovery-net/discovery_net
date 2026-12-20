@@ -6,6 +6,7 @@ import inspect
 import struct
 import subprocess
 import sys
+import tracemalloc
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from discovery_net.verification_v2 import checking
 from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
 from discovery_net.verification_v2.checking import CheckPolicy, CheckSession, open_session
+from discovery_net.verification_v2.checking._inputs import collect_ancestors
 from discovery_net.verification_v2.checking._keys import compute_check_key
 from discovery_net.verification_v2.checking.backends import (
     Binding,
@@ -353,7 +355,7 @@ def _check_ast_file(py_file: Path, allowed_rel: set[str]) -> None:
 
 
 def test_checking_package_has_no_cancel_symbols_or_disallowed_imports() -> None:
-    allowed_rel = {"..budget", "..models", ".backends", "._keys", "._session"}
+    allowed_rel = {"..budget", "..models", ".backends", "._inputs", "._keys", "._session"}
     for py_file in sorted(_CHECKING_DIR.glob("*.py")):
         _check_ast_file(py_file, allowed_rel)
 
@@ -1533,3 +1535,358 @@ def test_large_str_work_metering_and_equal_copy_re_resolve_metering() -> None:
         with pytest.raises(BudgetExceeded) as exc_eq:
             session.resolve(art2, art2.sources, budget=_budget(work=2))
         assert exc_eq.value.cause == "work"
+
+
+# --- Group 9: Lazy transitive ancestor collection ---
+
+
+def _expected_bundle(name: str) -> CheckedBundle:
+    tag = f"{name}.lean".encode()
+    return CheckedBundle(Checked(b"inst:" + tag, b"type:" + tag), Bundle(b"bundle:" + tag))
+
+
+def test_ancestors_chain_topological_order_and_check_request_defaults() -> None:
+    d0 = _defn("d0")
+    d1 = _defn("d1", deps=("d0",))
+    d2 = _defn("d2", deps=("d1",))
+    d3 = _defn("d3", deps=("d2",))
+    assert "ancestors" in get_type_hints(CheckRequest)
+    assert CheckRequest(d0, d0.sources, ()).ancestors == ()
+
+    checker = FakeChecker()
+    store = FakeCheckStore()
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        for art in (d0, d1, d2, d3):
+            assert isinstance(session.resolve(art, art.sources, budget=_budget()), Checked)
+
+    by_ref = {req.artifact.ref: req for req in checker.compile_calls}
+    assert by_ref[Ref("d0")].ancestors == ()
+    assert by_ref[Ref("d1")].ancestors == ()
+    assert by_ref[Ref("d2")].ancestors == (_expected_bundle("d0"),)
+    req_d3 = by_ref[Ref("d3")]
+    assert [binding.ref for binding in req_d3.inputs] == [Ref("d2")]
+    assert req_d3.ancestors == (_expected_bundle("d0"), _expected_bundle("d1"))
+
+
+def test_ancestors_diamond_and_instance_deduplication() -> None:
+    d0 = _defn("d0")
+    d0_alias = Definition(
+        ref=Ref("d0_alias"), toolchain=_TC, entrypoint=d0.entrypoint, sources=d0.sources
+    )
+    d1 = _defn("d1", deps=("d0",))
+    d2 = _defn("d2", deps=("d0",))
+    d3 = _defn("d3", deps=("d1", "d2"))
+    d4 = _defn("d4", deps=("d3",))
+    d_direct_alias = _defn("d_direct_alias", deps=("d1", "d0_alias"))
+
+    checker = FakeChecker()
+    store = FakeCheckStore()
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        for art in (d0, d0_alias, d1, d2, d3, d4, d_direct_alias):
+            assert isinstance(session.resolve(art, art.sources, budget=_budget()), Checked)
+
+    by_ref = {req.artifact.ref: req for req in checker.compile_calls}
+    assert by_ref[Ref("d3")].ancestors == (_expected_bundle("d0"),)
+    # In d4, d0 precedes both d1 and d2 and appears exactly once.
+    d4_anc = by_ref[Ref("d4")].ancestors
+    assert d4_anc == (_expected_bundle("d0"), _expected_bundle("d1"), _expected_bundle("d2"))
+    # Direct alias in inputs already supplies d0's Checked.instance, so ancestors omits d0.
+    assert by_ref[Ref("d_direct_alias")].ancestors == ()
+
+
+def test_ancestors_proof_target_and_dependency_proof_target_boundary() -> None:
+    d_c = _defn("dc")
+    d_p_base = _defn("dp_base")
+    d_p = _defn("dp", deps=("dp_base",))
+    d_p1 = _defn("dp1")
+    a_p1 = _axiom("ap1")
+    d_c1 = _defn("dc1")
+    c_target = _claim("ct", deps=("dc",))
+    c_unrelated = _claim("c1", deps=("dc1",))
+    p1 = _proof("p1", deps=("dp1",), assumps=("ap1",), target="c1")
+    proof = _proof("p", deps=("dp", "p1"), target="ct")
+    refut = _refutation("r", target="ct", deps=("dp",))
+
+    checker = FakeChecker()
+    store = FakeCheckStore()
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        for art in (d_c, d_p_base, d_p, d_p1, a_p1, d_c1, c_target, c_unrelated, p1, proof, refut):
+            assert isinstance(session.resolve(art, art.sources, budget=_budget()), Checked)
+
+    by_ref = {req.artifact.ref: req for req in checker.compile_calls}
+    p_anc = by_ref[Ref("p")].ancestors
+    assert p_anc == (
+        _expected_bundle("dp_base"),
+        _expected_bundle("dp1"),
+        _expected_bundle("ap1"),
+        _expected_bundle("dc"),
+    )
+    assert _expected_bundle("c1") not in p_anc
+    assert _expected_bundle("dc1") not in p_anc
+    assert by_ref[Ref("r")].ancestors == (_expected_bundle("dp_base"), _expected_bundle("dc"))
+
+
+def _seed_chain(depth: int) -> tuple[list[Definition], dict[CheckKey, Record | Dispute]]:
+    nodes: list[Definition] = []
+    seed: dict[CheckKey, Record | Dispute] = {}
+    prev_binding: tuple[Binding, ...] = ()
+    for idx in range(depth):
+        deps = (f"n{idx - 1}",) if idx > 0 else ()
+        art = _defn(f"n{idx}", deps=deps)
+        rec = _expected_bundle(f"n{idx}")
+        seed[_seed_key(art, prev_binding)] = rec
+        nodes.append(art)
+        prev_binding = (Binding(art.ref, "dependency", rec.checked, rec.bundle),)
+    return nodes, seed
+
+
+def test_reuse_warm_hit_never_collects_ancestors(monkeypatch: pytest.MonkeyPatch) -> None:
+    nodes, seed = _seed_chain(64)
+    store = FakeCheckStore(seed)
+    checker = FakeChecker(forbid_compile=True)
+
+    def _forbid_walk(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("collect_ancestors must not run on warm reuse hits")
+
+    monkeypatch.setattr(
+        "discovery_net.verification_v2.checking._session.collect_ancestors", _forbid_walk
+    )
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        for art in nodes[:-1]:
+            assert isinstance(
+                session.resolve(art, art.sources, policy="reuse", budget=_budget()), Checked
+            )
+        # Tight work budget proves O(1) warm hit without walking 63 ancestors.
+        outcome = session.resolve(
+            nodes[-1], nodes[-1].sources, policy="reuse", budget=_budget(work=8)
+        )
+        assert outcome == _expected_bundle("n63").checked
+    assert checker.compile_calls == [] and checker.replay_calls == []
+
+
+def test_replay_receives_populated_ancestors() -> None:
+    nodes, seed = _seed_chain(4)
+    store = FakeCheckStore(seed)
+    checker = FakeChecker(forbid_compile=True)
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        for art in nodes[:3]:
+            assert isinstance(
+                session.resolve(art, art.sources, policy="reuse", budget=_budget()), Checked
+            )
+        outcome = session.resolve(nodes[3], nodes[3].sources, policy="replay", budget=_budget())
+        assert outcome == _expected_bundle("n3").checked
+    assert len(checker.replay_calls) == 1
+    req, bundle = checker.replay_calls[0]
+    assert bundle == _expected_bundle("n3").bundle
+    assert [binding.ref for binding in req.inputs] == [Ref("n2")]
+    assert req.ancestors == (_expected_bundle("n0"), _expected_bundle("n1"))
+
+
+def test_mid_session_dispute_on_transitive_ancestor_blocks_compile_and_replay() -> None:
+    nodes, seed = _seed_chain(4)
+    d0, d1, d2, d3 = nodes
+    d0_alias = Definition(
+        ref=Ref("n0_alias"), toolchain=_TC, entrypoint=d0.entrypoint, sources=d0.sources
+    )
+    d3_cold = _defn("n3_cold", deps=("n2",))
+
+    store = FakeCheckStore(seed)
+    checker = FakeChecker(replay_fn=lambda _r, _bnd, _b: Rejected("contradiction"))
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        for art in (d0, d1, d2):
+            assert isinstance(
+                session.resolve(art, art.sources, policy="reuse", budget=_budget()), Checked
+            )
+        # Promote n0's CheckKey to Dispute via its Ref alias.
+        assert session.resolve(
+            d0_alias, d0_alias.sources, policy="replay", budget=_budget()
+        ) == Incomplete("disputed")
+        replays_before = len(checker.replay_calls)
+        # Cold compile on n3_cold must block on disputed transitive ancestor n0 (0 calls).
+        assert session.resolve(
+            d3_cold, d3_cold.sources, policy="reuse", budget=_budget()
+        ) == Blocked("incomplete_prerequisite", Ref("n0"))
+        # Replay on cached n3 must also block on disputed transitive ancestor n0 (0 calls).
+        assert session.resolve(d3, d3.sources, policy="replay", budget=_budget()) == Blocked(
+            "incomplete_prerequisite", Ref("n0")
+        )
+        assert checker.compile_calls == []
+        assert len(checker.replay_calls) == replays_before
+    assert store.open_pin_count == 0
+
+
+def test_deep_chain_iterative_ancestors_and_budget_metering() -> None:
+    depth = 1_100
+    nodes, seed = _seed_chain(depth)
+    tail = _defn("tail_cold", deps=(f"n{depth - 1}",))
+    store = FakeCheckStore(seed)
+    checker = FakeChecker()
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        for art in nodes:
+            assert isinstance(
+                session.resolve(art, art.sources, policy="reuse", budget=_budget()), Checked
+            )
+        # Tight work budget aborts during ancestor walk without calling checker or leaking bytes.
+        work_budget = _budget(work=100, mem=16_000_000)
+        with pytest.raises(BudgetExceeded) as exc_work:
+            session.resolve(tail, tail.sources, policy="reuse", budget=work_budget)
+        assert exc_work.value.cause == "work"
+        assert checker.compile_calls == []
+        with work_budget.reserve(16_000_000):
+            pass
+        # Tight transient_bytes budget aborts cleanly and releases every prior chunk reservation.
+        mem_budget = _budget(work=100_000, mem=4_096)
+        with pytest.raises(BudgetExceeded) as exc_mem:
+            session.resolve(tail, tail.sources, policy="reuse", budget=mem_budget)
+        assert exc_mem.value.cause == "transient_bytes"
+        assert checker.compile_calls == []
+        with mem_budget.reserve(4_096):
+            pass
+        # Full budget succeeds iteratively (> default recursion limit) in topological order.
+        assert isinstance(
+            session.resolve(tail, tail.sources, policy="reuse", budget=_budget()), Checked
+        )
+    assert len(checker.compile_calls) == 1
+    anc = checker.compile_calls[0].ancestors
+    assert len(anc) == depth - 1
+    assert anc[0] == _expected_bundle("n0")
+    assert anc[-1] == _expected_bundle(f"n{depth - 2}")
+    assert store.open_pin_count == 0
+
+
+def test_check_key_unchanged_regardless_of_ancestors() -> None:
+    d0 = _defn("d0")
+    d1 = _defn("d1", deps=("d0",))
+    d2_chain = _defn("d2_chain", deps=("d1",))
+    d1_leaf = _defn("d1_leaf")
+    d2_flat = Definition(
+        ref=Ref("d2_flat"),
+        toolchain=_TC,
+        entrypoint=d2_chain.entrypoint,
+        sources=d2_chain.sources,
+        dependencies=(Ref("d1_leaf"),),
+    )
+    shared_d1_verdict = Checked(b"inst:shared_d1", b"type:shared_d1")
+
+    def compile_fn(req: CheckRequest, budget: Budget) -> CompileResult:
+        budget.charge(1)
+        if req.artifact.ref in {Ref("d1"), Ref("d1_leaf")}:
+            return CheckedBundle(shared_d1_verdict, Bundle(b"bundle:d1"))
+        tag = req.artifact.entrypoint.encode("utf-8")
+        return CheckedBundle(Checked(b"inst:" + tag, b"type:" + tag), Bundle(b"bundle:" + tag))
+
+    store = FakeCheckStore()
+    checker = FakeChecker(compile_fn=compile_fn)
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        session.resolve(d0, d0.sources, budget=_budget())
+        session.resolve(d1, d1.sources, budget=_budget())
+        out_chain = session.resolve(d2_chain, d2_chain.sources, budget=_budget())
+        compiles_after_chain = len(checker.compile_calls)
+        # Resolving d2_flat with identical direct Checked input hits d2_chain's CheckKey!
+        session.resolve(d1_leaf, d1_leaf.sources, budget=_budget())
+        out_flat = session.resolve(d2_flat, d2_flat.sources, policy="reuse", budget=_budget())
+        assert out_flat == out_chain
+        # Only d1_leaf compiled; d2_flat reused d2_chain's CheckKey despite having 0 ancestors.
+        assert len(checker.compile_calls) == compiles_after_chain + 1
+    assert checker.compile_calls[2].artifact.ref == Ref("d2_chain")
+    assert checker.compile_calls[2].ancestors == (_expected_bundle("d0"),)
+
+
+def _measure_work_abort_peak(session: CheckSession, art: Artifact, budget: Budget) -> int:
+    tracemalloc.start()
+    try:
+        with pytest.raises(BudgetExceeded) as exc:
+            session.resolve(art, art.sources, policy="reuse", budget=budget)
+        assert exc.value.cause == "work"
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return peak_bytes
+
+
+def test_ancestors_proof_with_large_deps_and_assumps_has_zero_tuple_concat_allocation() -> None:
+    base_d = _defn("base_d")
+    base_a = _claim("base_a")
+    p_wide = _proof("p_wide", deps=("base_d",) * 10_000, assumps=("base_a",) * 10_000)
+    down = _defn("down", deps=("p_wide",))
+
+    store = FakeCheckStore()
+    checker = FakeChecker()
+    with open_session(checker=checker, store=store, budget=_budget()) as session:
+        for art in (base_d, base_a, p_wide):
+            assert isinstance(
+                session.resolve(art, art.sources, policy="reuse", budget=_budget(work=200_000)),
+                Checked,
+            )
+        tight = _budget(work=25, mem=4_096)
+        assert _measure_work_abort_peak(session, down, tight) < 32_768
+        with tight.reserve(4_096):
+            pass
+
+    # Wide fan-in startup work metering fails fast before scanning inputs 3x.
+    wide_inputs = tuple(
+        Binding(Ref(f"w{i}"), "dependency", Checked(f"i{i}".encode(), b"t"), Bundle(b"b"))
+        for i in range(10_000)
+    )
+    startup_budget = _budget(work=1, mem=10_000_000)
+    with pytest.raises(BudgetExceeded) as exc_start:
+        collect_ancestors(wide_inputs, {}, {}, startup_budget)
+    assert exc_start.value.cause == "work"
+    with startup_budget.reserve(10_000_000):
+        pass
+
+
+def test_ancestors_shared_instance_distinct_children_and_mid_session_dispute() -> None:
+    child_a, child_b = _defn("child_a"), _defn("child_b")
+    shared_src = (Source("SharedNode.lean", b"def shared := 1\n"),)
+    a_ref = _defn("a_ref", deps=("child_a",), sources=shared_src)
+    b_ref = _defn("b_ref", deps=("child_b",), sources=shared_src)
+    b_alias = _defn("b_alias", deps=("child_b",), sources=shared_src)
+    mid_a, mid_b = _defn("mid_a", deps=("a_ref",)), _defn("mid_b", deps=("b_ref",))
+    top, top_after = (
+        _defn("top", deps=("mid_a", "mid_b")),
+        _defn("top_after", deps=("mid_a", "mid_b")),
+    )
+    shared_bundle = CheckedBundle(Checked(b"inst:shared", b"type:shared"), Bundle(b"bundle:shared"))
+
+    def compile_fn(req: CheckRequest, budget: Budget) -> CompileResult:
+        budget.charge(1)
+        if req.artifact.ref in {Ref("a_ref"), Ref("b_ref")}:
+            return shared_bundle
+        tag = req.artifact.entrypoint.encode("utf-8")
+        return CheckedBundle(Checked(b"inst:" + tag, b"type:" + tag), Bundle(b"bundle:" + tag))
+
+    checker = FakeChecker(
+        compile_fn=compile_fn, replay_fn=lambda _r, _bnd, _b: Rejected("dispute_b")
+    )
+    with open_session(checker=checker, store=FakeCheckStore(), budget=_budget()) as session:
+        for art in (child_a, child_b, a_ref, b_ref, mid_a, mid_b, top):
+            assert isinstance(session.resolve(art, art.sources, budget=_budget()), Checked)
+        assert checker.compile_calls[-1].ancestors == (
+            _expected_bundle("child_a"),
+            shared_bundle,
+            _expected_bundle("child_b"),
+        )
+        assert session.resolve(
+            b_alias, b_alias.sources, policy="replay", budget=_budget()
+        ) == Incomplete("disputed")
+        compiles_before = len(checker.compile_calls)
+        assert session.resolve(
+            top_after, top_after.sources, policy="reuse", budget=_budget()
+        ) == Blocked("incomplete_prerequisite", Ref("b_ref"))
+        assert len(checker.compile_calls) == compiles_before
+
+
+def test_ancestors_claim_assumption_dependencies_on_proof_and_refutation() -> None:
+    d_assump = _defn("d_assump")
+    c_assump = _claim("c_assump", deps=("d_assump",))
+    c_tgt = _claim("c_tgt")
+    p_assump = _proof("p_assump", assumps=("c_assump",), target="c_tgt")
+    r_assump = _refutation("r_assump", target="c_tgt", assumps=("c_assump",))
+    checker = FakeChecker()
+    with open_session(checker=checker, store=FakeCheckStore(), budget=_budget()) as session:
+        for art in (d_assump, c_assump, c_tgt, p_assump, r_assump):
+            assert isinstance(session.resolve(art, art.sources, budget=_budget()), Checked)
+    by_ref = {req.artifact.ref: req for req in checker.compile_calls}
+    assert by_ref[Ref("p_assump")].ancestors == (_expected_bundle("d_assump"),)
+    assert by_ref[Ref("r_assump")].ancestors == (_expected_bundle("d_assump"),)
