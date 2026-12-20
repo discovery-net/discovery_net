@@ -20,10 +20,14 @@ from .evaluation import AssessmentStatus as AssessmentStatus
 from .evaluation import DerivationResult as DerivationResult
 from .evaluation import DerivationStatus as DerivationStatus
 from .models import Artifact as Artifact
+from .models import Axiom as Axiom
+from .models import Claim as Claim
+from .models import Definition as Definition
 from .models import Derivation as Derivation
 from .models import Discharge as Discharge
-from .models import Kind as Kind
+from .models import Proof as Proof
 from .models import Ref as Ref
+from .models import Refutation as Refutation
 from .models import Source as Source
 from .models import VerificationContext as VerificationContext
 from .models import VerificationRequest as VerificationRequest
