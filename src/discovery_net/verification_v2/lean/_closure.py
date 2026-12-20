@@ -10,10 +10,10 @@ postorder (reusing shared ``ro_deps`` paths for target dependencies).
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, assert_never
+from typing import Final, Literal, assert_never
 
 from ..budget import Budget
-from ..checking.backends import Bundle, CheckRequest
+from ..checking.backends import Bundle, CheckRequest, InputRole
 from ..models import (
     Artifact,
     Axiom,
@@ -26,28 +26,26 @@ from ..models import (
     Refutation,
     Rejected,
 )
-from ._bundle import (
+from ._bundle import DecodedBundle, decode_bundle
+from ._paths import (
+    SEALED_SIDECAR_SPECS,
+    SELF_SIDECAR_SPECS,
     ArtifactRole,
     BundleError,
     BundleFileKind,
-    DecodedBundle,
     compute_instance_digest,
-    decode_bundle,
     folded_module_name,
     module_to_rel_path,
 )
-from ._workspace import (
-    _StagedClosure,
-    _TargetClosure,
-    _Workspace,
-    set_tree_readonly,
-    write_new_file,
-)
+from ._workspace import _WorkspaceDirs, set_tree_readonly, write_new_file
 
-_SIDECAR_SPECS: Final[tuple[tuple[BundleFileKind, str], ...]] = (
-    ("self_server", ".olean.server"),
-    ("self_private", ".olean.private"),
-)
+type _DepRole = Literal["def_only", "def_or_proof", "assumption"]
+
+_ALLOWED_ROLES: Final[dict[_DepRole, frozenset[ArtifactRole]]] = {
+    "def_only": frozenset({"definition"}),
+    "def_or_proof": frozenset({"definition", "proof"}),
+    "assumption": frozenset({"claim", "axiom"}),
+}
 
 
 class _Visit(StrEnum):
@@ -56,13 +54,33 @@ class _Visit(StrEnum):
 
 
 class _ClosureError(Exception):
-    """Internal carrier for definitive or incomplete closure staging outcomes."""
+    """Raised when closure validation or staging yields a definitive or incomplete outcome."""
 
     __slots__ = ("outcome",)
 
     def __init__(self, outcome: Rejected | Incomplete) -> None:
         self.outcome = outcome
         super().__init__(outcome.cause)
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetClosure:
+    """Staged dependency and self ``.olean`` entries for a proof/refutation target."""
+
+    dep_oleans: tuple[tuple[str, Path], ...]
+    self_oleans: tuple[tuple[str, Path], ...]
+    declaration: str
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedClosure:
+    """Validated and staged upstream closure for one artifact check."""
+
+    dep_oleans: tuple[tuple[str, Path], ...]
+    allowed_assumptions: tuple[str, ...]
+    dep_instances: tuple[str, ...]
+    assumption_instances: tuple[str, ...]
+    target: _TargetClosure | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,15 +93,26 @@ class _ClosurePolicy:
     max_olean_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class _DepFrame:
+    """Iterative postorder DFS frame for staging dependencies and assumptions."""
+
+    inst_hex: str
+    role: _DepRole
+    expanded: bool = False
+
+
 @dataclass(slots=True)
 class _DepAccumulator:
+    dest_dir: Path
+    reuse_from: dict[str, tuple[str, str, Path]] | None = None
     staged: dict[str, tuple[str, str, Path]] = field(default_factory=dict)
     oleans: list[tuple[str, Path]] = field(default_factory=list)
     assumptions: set[str] = field(default_factory=set)
 
 
-def _declared_edges(artifact: Artifact) -> list[tuple[str, Ref]]:
-    edges: list[tuple[str, Ref]] = [("dependency", ref) for ref in artifact.dependencies]
+def _declared_edges(artifact: Artifact) -> list[tuple[InputRole, Ref]]:
+    edges: list[tuple[InputRole, Ref]] = [("dependency", ref) for ref in artifact.dependencies]
     match artifact:
         case Definition() | Claim() | Axiom():
             return edges
@@ -100,7 +129,9 @@ def _declared_edges(artifact: Artifact) -> list[tuple[str, Ref]]:
             assert_never(artifact)
 
 
-def _direct_role_allowed(artifact: Artifact, binding_role: str, bundle_role: ArtifactRole) -> bool:
+def _direct_role_allowed(
+    artifact: Artifact, binding_role: InputRole, bundle_role: ArtifactRole
+) -> bool:
     is_witness = isinstance(artifact, Proof | Refutation)
     if binding_role == "dependency":
         return bundle_role in ({"definition", "proof"} if is_witness else {"definition"})
@@ -114,19 +145,15 @@ def _direct_role_allowed(artifact: Artifact, binding_role: str, bundle_role: Art
 def stage_bundle_module(
     decoded: DecodedBundle, module: str, dest_dir: Path, *, use_sealed: bool
 ) -> Path:
-    """Writes one module's ``.olean`` (and paired sidecars, if unsealed) into ``dest_dir``."""
+    """Writes one module's ``.olean`` (and paired sidecars, if present) into ``dest_dir``."""
     olean_path = dest_dir / module_to_rel_path(module, ".olean")
-    if use_sealed:
-        sealed = decoded.sealed_entry()
-        if sealed is None:
-            raise _ClosureError(Rejected("input_binding_mismatch"))
-        write_new_file(olean_path, decoded.payload_view(sealed))
-        return olean_path
-    main = decoded.entry_for("self_olean", module)
+    main_kind: BundleFileKind = "sealed_olean" if use_sealed else "self_olean"
+    sidecar_specs = SEALED_SIDECAR_SPECS if use_sealed else SELF_SIDECAR_SPECS
+    main = decoded.entry_for(main_kind, module)
     if main is None:
         raise _ClosureError(Rejected("input_binding_mismatch"))
     write_new_file(olean_path, decoded.payload_view(main))
-    for kind, suffix in _SIDECAR_SPECS:
+    for kind, suffix in sidecar_specs:
         sidecar = decoded.entry_for(kind, module)
         if sidecar is not None:
             write_new_file(
@@ -135,12 +162,36 @@ def stage_bundle_module(
     return olean_path
 
 
+def _stage_modules(
+    decoded: DecodedBundle, inst_hex: str, acc: _DepAccumulator, *, is_assumption: bool = False
+) -> None:
+    meta = decoded.manifest.meta
+    for mod in meta.self_order:
+        folded = folded_module_name(mod)
+        prev = acc.staged.get(folded)
+        if prev is not None and (prev[0] != inst_hex or prev[1] != mod):
+            raise _ClosureError(Rejected("module_collision"))
+        if prev is not None:
+            continue
+        shared = acc.reuse_from.get(folded) if acc.reuse_from is not None else None
+        if shared is not None and shared[0] == inst_hex and shared[1] == mod:
+            acc.staged[folded] = shared
+            acc.oleans.append((mod, shared[2]))
+            continue
+        use_sealed = is_assumption and mod == meta.entrypoint_module
+        path = stage_bundle_module(decoded, mod, acc.dest_dir, use_sealed=use_sealed)
+        acc.staged[folded] = (inst_hex, mod, path)
+        acc.oleans.append((mod, path))
+    if is_assumption and meta.declaration is not None:
+        acc.assumptions.add(meta.declaration)
+
+
 class _ClosureBuilder:
-    """Validates direct/ancestor bindings and stages upstream closures into ``_Workspace``."""
+    """Validates direct/ancestor bindings and stages upstream closures into ``_WorkspaceDirs``."""
 
     __slots__ = ("_budget", "_bundles", "_decoded", "_policy", "_policy_fp_hex", "_ws")
 
-    def __init__(self, policy: _ClosurePolicy, ws: _Workspace, budget: Budget) -> None:
+    def __init__(self, policy: _ClosurePolicy, ws: _WorkspaceDirs, budget: Budget) -> None:
         self._policy = policy
         self._policy_fp_hex = policy.policy_fingerprint.hex()
         self._ws = ws
@@ -152,8 +203,13 @@ class _ClosureBuilder:
         """Validates bindings/ancestors and materializes read-only dependency/target trees."""
         self._index_bundles(request)
         dep_hexes, assump_hexes, target_hex = self._validate_direct_inputs(request)
-        acc = _DepAccumulator()
-        seeds = [(h, False, True) for h in dep_hexes] + [(h, True, False) for h in assump_hexes]
+        acc = _DepAccumulator(dest_dir=self._ws.ro_deps)
+        dep_role: _DepRole = (
+            "def_or_proof" if isinstance(request.artifact, Proof | Refutation) else "def_only"
+        )
+        seeds = [_DepFrame(h, dep_role) for h in dep_hexes] + [
+            _DepFrame(h, "assumption") for h in assump_hexes
+        ]
         self._walk_deps(seeds, acc)
         for mod in self_order:
             if folded_module_name(mod) in acc.staged:
@@ -209,12 +265,10 @@ class _ClosureBuilder:
         digest = compute_instance_digest(
             self._policy.policy_fingerprint, bundle, budget=self._budget
         )
-        if (
-            decoded.manifest.policy_fingerprint_hex != self._policy_fp_hex
-            or digest != checked.instance
-        ):
+        meta = decoded.manifest.meta
+        if meta.policy_fingerprint_hex != self._policy_fp_hex or digest != checked.instance:
             raise _ClosureError(Rejected("input_binding_mismatch"))
-        if decoded.manifest.toolchain != self._policy.expected_toolchain:
+        if meta.toolchain != self._policy.expected_toolchain:
             raise _ClosureError(Rejected("toolchain_mismatch"))
         self._decoded[inst_hex] = decoded
         return decoded
@@ -232,7 +286,7 @@ class _ClosureBuilder:
         for binding in request.inputs:
             inst_hex = binding.checked.instance.hex()
             decoded = self._load_verified(inst_hex)
-            if not _direct_role_allowed(request.artifact, binding.role, decoded.manifest.role):
+            if not _direct_role_allowed(request.artifact, binding.role, decoded.manifest.meta.role):
                 raise _ClosureError(Rejected("input_binding_mismatch"))
             if binding.role == "dependency":
                 deps.append(inst_hex)
@@ -242,126 +296,71 @@ class _ClosureBuilder:
                 target_hex = inst_hex
         return tuple(sorted(set(deps))), tuple(sorted(set(assumps))), target_hex
 
-    def _emit_dep_node(self, inst_hex: str, *, is_assumption: bool, acc: _DepAccumulator) -> None:
-        decoded = self._decoded[inst_hex]
-        manifest = decoded.manifest
-        for mod in manifest.self_order:
-            folded = folded_module_name(mod)
-            prev = acc.staged.get(folded)
-            if prev is not None and (prev[0] != inst_hex or prev[1] != mod):
-                raise _ClosureError(Rejected("module_collision"))
-            if prev is not None:
-                continue
-            use_sealed = is_assumption and mod == manifest.entrypoint_module
-            path = stage_bundle_module(decoded, mod, self._ws.ro_deps, use_sealed=use_sealed)
-            acc.staged[folded] = (inst_hex, mod, path)
-            acc.oleans.append((mod, path))
-        if is_assumption and manifest.declaration is not None:
-            acc.assumptions.add(manifest.declaration)
-
     def _expand_dep(
-        self,
-        frame: tuple[str, bool, bool],
-        visit_state: dict[str, _Visit],
-        stack: list[tuple[str, bool, bool, bool]],
+        self, frame: _DepFrame, visit_state: dict[str, _Visit], stack: list[_DepFrame]
     ) -> None:
-        inst_hex, is_assump, allow_proof = frame
-        expected = (
-            {"claim", "axiom"}
-            if is_assump
-            else ({"definition", "proof"} if allow_proof else {"definition"})
-        )
-        state = visit_state.get(inst_hex)
+        expected = _ALLOWED_ROLES[frame.role]
+        state = visit_state.get(frame.inst_hex)
         if state is _Visit.DONE:
-            if self._decoded[inst_hex].manifest.role not in expected:
+            if self._decoded[frame.inst_hex].manifest.meta.role not in expected:
                 raise _ClosureError(Rejected("input_binding_mismatch"))
             return
         if state is _Visit.VISITING:
             raise _ClosureError(Rejected("input_binding_mismatch"))
-        visit_state[inst_hex] = _Visit.VISITING
-        decoded = self._load_verified(inst_hex)
-        role = decoded.manifest.role
-        if role not in expected:
+        visit_state[frame.inst_hex] = _Visit.VISITING
+        meta = self._load_verified(frame.inst_hex).manifest.meta
+        if meta.role not in expected:
             raise _ClosureError(Rejected("input_binding_mismatch"))
-        stack.append((inst_hex, is_assump, allow_proof, True))
-        child_allow = role == "proof"
-        for a_hex in reversed(decoded.manifest.assumption_instances):
-            stack.append((a_hex, True, False, False))
-        for d_hex in reversed(decoded.manifest.dep_instances):
-            stack.append((d_hex, False, child_allow, False))
+        stack.append(_DepFrame(frame.inst_hex, frame.role, expanded=True))
+        child_role: _DepRole = "def_or_proof" if meta.role == "proof" else "def_only"
+        for a_hex in reversed(meta.assumption_instances):
+            stack.append(_DepFrame(a_hex, "assumption"))
+        for d_hex in reversed(meta.dep_instances):
+            stack.append(_DepFrame(d_hex, child_role))
 
-    def _walk_deps(self, seeds: list[tuple[str, bool, bool]], acc: _DepAccumulator) -> None:
+    def _walk_deps(self, seeds: list[_DepFrame], acc: _DepAccumulator) -> None:
         visit_state: dict[str, _Visit] = {}
-        stack: list[tuple[str, bool, bool, bool]] = [
-            (h, is_a, allow_p, False) for h, is_a, allow_p in reversed(seeds)
-        ]
+        stack: list[_DepFrame] = list(reversed(seeds))
         while stack:
-            inst_hex, is_assump, allow_proof, expanded = stack.pop()
-            if expanded:
-                visit_state[inst_hex] = _Visit.DONE
-                self._emit_dep_node(inst_hex, is_assumption=is_assump, acc=acc)
+            frame = stack.pop()
+            if frame.expanded:
+                visit_state[frame.inst_hex] = _Visit.DONE
+                _stage_modules(
+                    self._decoded[frame.inst_hex],
+                    frame.inst_hex,
+                    acc,
+                    is_assumption=(frame.role == "assumption"),
+                )
             else:
-                self._expand_dep((inst_hex, is_assump, allow_proof), visit_state, stack)
-
-    def _emit_target_dep(
-        self,
-        inst_hex: str,
-        ro_deps_staged: dict[str, tuple[str, str, Path]],
-        acc: _DepAccumulator,
-    ) -> None:
-        decoded = self._decoded[inst_hex]
-        for mod in decoded.manifest.self_order:
-            folded = folded_module_name(mod)
-            prev = acc.staged.get(folded)
-            if prev is not None and (prev[0] != inst_hex or prev[1] != mod):
-                raise _ClosureError(Rejected("module_collision"))
-            if prev is not None:
-                continue
-            shared = ro_deps_staged.get(folded)
-            if shared is not None and shared[0] == inst_hex and shared[1] == mod:
-                acc.staged[folded] = shared
-                acc.oleans.append((mod, shared[2]))
-                continue
-            path = stage_bundle_module(decoded, mod, self._ws.target_deps, use_sealed=False)
-            acc.staged[folded] = (inst_hex, mod, path)
-            acc.oleans.append((mod, path))
+                self._expand_dep(frame, visit_state, stack)
 
     def _walk_target_deps(
         self,
         dep_instances: tuple[str, ...],
         ro_deps_staged: dict[str, tuple[str, str, Path]],
     ) -> _DepAccumulator:
-        acc = _DepAccumulator()
+        acc = _DepAccumulator(dest_dir=self._ws.target_deps, reuse_from=ro_deps_staged)
         visit_state: dict[str, _Visit] = {}
-        stack: list[tuple[str, bool]] = [(h, False) for h in reversed(dep_instances)]
+        stack: list[_DepFrame] = [_DepFrame(h, "def_only") for h in reversed(dep_instances)]
         while stack:
-            inst_hex, expanded = stack.pop()
-            if expanded:
-                visit_state[inst_hex] = _Visit.DONE
-                self._emit_target_dep(inst_hex, ro_deps_staged, acc)
-                continue
-            state = visit_state.get(inst_hex)
-            if state is _Visit.DONE:
-                continue
-            if state is _Visit.VISITING:
-                raise _ClosureError(Rejected("input_binding_mismatch"))
-            visit_state[inst_hex] = _Visit.VISITING
-            decoded = self._load_verified(inst_hex)
-            if decoded.manifest.role != "definition":
-                raise _ClosureError(Rejected("input_binding_mismatch"))
-            stack.append((inst_hex, True))
-            stack.extend((d_hex, False) for d_hex in reversed(decoded.manifest.dep_instances))
+            frame = stack.pop()
+            if frame.expanded:
+                visit_state[frame.inst_hex] = _Visit.DONE
+                _stage_modules(self._decoded[frame.inst_hex], frame.inst_hex, acc)
+            else:
+                self._expand_dep(frame, visit_state, stack)
         return acc
 
     def _stage_target(
         self, target_hex: str, ro_deps_staged: dict[str, tuple[str, str, Path]]
     ) -> _TargetClosure:
         target_decoded = self._load_verified(target_hex)
-        if target_decoded.manifest.declaration is None:
+        meta = target_decoded.manifest.meta
+        if meta.declaration is None:
             raise _ClosureError(Rejected("input_binding_mismatch"))
-        acc = self._walk_target_deps(target_decoded.manifest.dep_instances, ro_deps_staged)
+        acc = self._walk_target_deps(meta.dep_instances, ro_deps_staged)
         target_self: list[tuple[str, Path]] = []
-        for mod in target_decoded.manifest.self_order:
+        for mod in meta.self_order:
             if folded_module_name(mod) in acc.staged:
                 raise _ClosureError(Rejected("module_collision"))
             path = stage_bundle_module(target_decoded, mod, self._ws.target_self, use_sealed=False)
@@ -369,5 +368,5 @@ class _ClosureBuilder:
         return _TargetClosure(
             dep_oleans=tuple(acc.oleans),
             self_oleans=tuple(target_self),
-            declaration=target_decoded.manifest.declaration,
+            declaration=meta.declaration,
         )

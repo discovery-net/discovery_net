@@ -49,6 +49,60 @@ private def isAllowedPartialHelper (safeDefnNames : Std.HashSet Name) (c : Const
     | _ => false
   | _ => false
 
+private def isTypeValuedInductive (indVal : InductiveVal) : Bool :=
+  let rec go : Nat → Expr → Bool
+    | 0, .sort lvl => !lvl.isZero
+    | n + 1, .forallE _ _ body _ => go n body
+    | _, _ => false
+  go (indVal.numParams + indVal.numIndices) indVal.type
+
+private def isExpectedCtorIdxImplBody
+    (indBase : Name)
+    (indVal : InductiveVal)
+    (value : Expr) : Bool :=
+  let k := indVal.numParams + indVal.numIndices
+  let indHead := Expr.const indBase (indVal.levelParams.map Level.param)
+  let expectedXDomain :=
+    mkAppN indHead (Array.ofFn (n := k) (fun i => Expr.bvar (k - 1 - i.val)))
+  let expectedTargetApp :=
+    mkAppN indHead (Array.ofFn (n := k) (fun i => Expr.bvar (k - i.val)))
+  let rec peelParams : Nat → Expr → Option Expr
+    | 0, e => some e
+    | n + 1, .lam _ _ body _ => peelParams n body
+    | _, _ => none
+  match peelParams k value with
+  | some (.lam _ xDomain body _) =>
+    if xDomain != expectedXDomain then
+      false
+    else
+      match body with
+      | .app (.app (.const ``getObjTagNat [_]) targetApp) (.bvar 0) =>
+        targetApp == expectedTargetApp
+      | _ => false
+  | _ => false
+
+private def isAllowedCtorIdxImpl (localMap : Std.HashMap Name ConstantInfo) (name : Name) : Bool :=
+  match name with
+  | .str (.str indBase "ctorIdx") "_impl" =>
+    match localMap[indBase]?, localMap[Name.str indBase "ctorIdx"]?, localMap[name]? with
+    | some (.inductInfo indVal), some (.defnInfo ctorIdxVal), some (.defnInfo implVal) =>
+      !indVal.isUnsafe && indVal.ctors.length > 1 && isTypeValuedInductive indVal &&
+        ctorIdxVal.safety == .safe && ctorIdxVal.levelParams == indVal.levelParams &&
+        implVal.safety == .unsafe && implVal.hints == .opaque &&
+        implVal.levelParams == ctorIdxVal.levelParams && implVal.type == ctorIdxVal.type &&
+        isExpectedCtorIdxImplBody indBase indVal implVal.value
+    | _, _, _ => false
+  | _ => false
+
+private unsafe def decodeImplementedByEntriesImpl
+    (entries : Array EnvExtensionEntry) : Array (Name × Name) :=
+  entries.map (fun e => unsafeCast e)
+
+@[implemented_by decodeImplementedByEntriesImpl]
+private def decodeImplementedByEntries
+    (_entries : Array EnvExtensionEntry) : Array (Name × Name) :=
+  #[]
+
 private structure OleanEntry where
   moduleName : Name
   path : String
@@ -544,11 +598,27 @@ private def writeTypeRepr (typeReprPath? : Option String) (content : String) :
     catch e =>
       return .error (mkErr "kernel_check_failed" s!"failed to write type_repr: {e.toString}")
 
-private def checkForbiddenExtensions (md : ModuleData) (modName : Name) : Except VerifyErr Unit := do
+private def checkForbiddenExtensions
+    (md : ModuleData)
+    (localMap : Std.HashMap Name ConstantInfo)
+    (modName : Name) : Except VerifyErr (Std.HashSet Name) := do
+  let mut pairedImpls : Std.HashSet Name := {}
   for (extName, entries) in md.entries do
     if forbiddenExtensions.contains extName && !entries.isEmpty then
-      throw (mkErr "forbidden_extension"
-        s!"module '{modName}' uses forbidden attribute/extension '{extName}'")
+      if extName == `Lean.Compiler.implementedByAttr then
+        let pairs := decodeImplementedByEntries entries
+        if pairs.size != entries.size then
+          throw (mkErr "forbidden_extension"
+            s!"module '{modName}' has malformed '{extName}' entries")
+        for (declName, implName) in pairs do
+          unless implName == Name.mkStr declName "_impl" && isAllowedCtorIdxImpl localMap implName do
+            throw (mkErr "forbidden_extension"
+              s!"module '{modName}' uses forbidden attribute/extension '{extName}' on '{declName}'")
+          pairedImpls := pairedImpls.insert implName
+      else
+        throw (mkErr "forbidden_extension"
+          s!"module '{modName}' uses forbidden attribute/extension '{extName}'")
+  return pairedImpls
 
 private def readFullModuleData (path : String) :
     IO (Except VerifyErr (ModuleData × Array ModuleData)) := do
@@ -613,20 +683,26 @@ private def replayOleanIntoEnv
     match ← readFullModuleData entry.path with
     | .error err => return .error err
     | .ok res => pure res
-  for partMd in allMds do
-    if let .error err := checkForbiddenExtensions partMd entry.moduleName then
-      return .error err
-    for imp in partMd.imports do
-      unless allowedImports.contains imp.module do
-        return .error (mkErr "disallowed_import"
-          s!"module '{entry.moduleName}' imports disallowed module '{imp.module}'")
+  let mut localMap : Std.HashMap Name ConstantInfo := {}
   let mut safeDefnNames : Std.HashSet Name := {}
   for c in md.constants do
+    localMap := localMap.insert c.name c
     match c with
     | .defnInfo v =>
       if v.safety == .safe then
         safeDefnNames := safeDefnNames.insert v.name
     | _ => pure ()
+  let mut pairedCtorImpls : Std.HashSet Name := {}
+  for partMd in allMds do
+    match checkForbiddenExtensions partMd localMap entry.moduleName with
+    | .error err => return .error err
+    | .ok impls =>
+      for implName in impls do
+        pairedCtorImpls := pairedCtorImpls.insert implName
+    for imp in partMd.imports do
+      unless allowedImports.contains imp.module do
+        return .error (mkErr "disallowed_import"
+          s!"module '{entry.moduleName}' imports disallowed module '{imp.module}'")
   let mut newConsts : Std.HashMap Name ConstantInfo := {}
   let mut added : Array ConstantInfo := #[]
   let mut skipped? : Option ConstantInfo := none
@@ -634,8 +710,18 @@ private def replayOleanIntoEnv
     if skipDecl? == some c.name then
       skipped? := some c
     else if c.isUnsafe then
-      return .error (mkErr "unsafe_constant"
-        s!"constant '{c.name}' in '{entry.moduleName}' is unsafe")
+      let allowedCtorImpl :=
+        match c with
+        | .defnInfo _ => pairedCtorImpls.contains c.name && isAllowedCtorIdxImpl localMap c.name
+        | _ => false
+      if allowedCtorImpl then
+        -- Lean 4.36 auto-generates an unsafe `T.ctorIdx._impl` compiler helper for
+        -- multi-constructor Type-valued inductives; skip it only when paired via
+        -- `implementedByAttr` and its body is literally `getObjTagNat T x`.
+        pure ()
+      else
+        return .error (mkErr "unsafe_constant"
+          s!"constant '{c.name}' in '{entry.moduleName}' is unsafe")
     else if c.isPartial then
       if isAllowedPartialHelper safeDefnNames c then
         -- Terminating recursive definitions emit a compiler-only `._unsafe_rec` auxiliary
@@ -1120,17 +1206,264 @@ private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit :
       let sortedAx := usedAx.toArray.qsort (fun a b => a.toString < b.toString)
       okJson resp? [("axioms", Json.arr (sortedAx.map (fun n => Json.str n.toString)))]
 
+private def parseStatementSelfOleans (req : Json) :
+    Except VerifyErr (Array OleanEntry × OleanEntry × Array OleanEntry) := do
+  match req.getObjVal? "self_oleans" with
+  | .ok _ =>
+    let selfOleans ←
+      match parseOleanEntries req "self_oleans" with
+      | .ok xs => pure xs
+      | .error _ => throw (mkErr "invalid_request" "invalid self_oleans")
+    let entryModStr ←
+      match req.getObjValAs? String "entrypoint_module" with
+      | .ok s => pure s
+      | .error _ => throw (mkErr "invalid_request" "missing entrypoint_module")
+    let entryMod := parseName entryModStr
+    let mut seen : Std.HashSet Name := {}
+    let mut entryIdx? : Option Nat := none
+    for i in [0:selfOleans.size] do
+      let modName := selfOleans[i]!.moduleName
+      if seen.contains modName then
+        throw (mkErr "conflicting_module" s!"duplicate module '{modName}' in self_oleans")
+      seen := seen.insert modName
+      if modName == entryMod then
+        entryIdx? := some i
+    let some idx := entryIdx?
+      | throw (mkErr "declaration_not_found"
+          s!"entrypoint module '{entryModStr}' not found in self_oleans")
+    return (selfOleans.extract 0 idx, selfOleans[idx]!, selfOleans.extract (idx + 1) selfOleans.size)
+  | .error _ =>
+    let helperOleans ←
+      match parseOleanEntries req "helper_oleans" with
+      | .ok xs => pure xs
+      | .error _ => throw (mkErr "invalid_request" "invalid helper_oleans")
+    let entryJson ←
+      match req.getObjVal? "entrypoint_olean" with
+      | .ok j => pure j
+      | .error _ => throw (mkErr "invalid_request" "missing entrypoint_olean")
+    let entrypointOlean ←
+      match parseOleanEntry entryJson with
+      | .ok e => pure e
+      | .error _ => throw (mkErr "invalid_request" "invalid entrypoint_olean")
+    if helperOleans.any (fun h => h.moduleName == entrypointOlean.moduleName) then
+      throw (mkErr "conflicting_module"
+        s!"duplicate module '{entrypointOlean.moduleName}' in statement helpers and entrypoint")
+    return (helperOleans, entrypointOlean, #[])
+
+private def buildVerifiedPublicPart
+    (origMd : ModuleData)
+    (cleanPriv : ModuleData)
+    (privMap : Std.HashMap Name ConstantInfo)
+    (localOrigMap : Std.HashMap Name ConstantInfo)
+    (safeOrigDefns : Std.HashSet Name)
+    (targetName : Name)
+    (axInfo : ConstantInfo) : Except VerifyErr ModuleData := do
+  let mut origPubMap : Std.HashMap Name ConstantInfo := {}
+  for origC in origMd.constants do
+    if origC.name == targetName then
+      origPubMap := origPubMap.insert origC.name origC
+    else if origC.isUnsafe then
+      let okCtor := match origC with
+        | .defnInfo _ => isAllowedCtorIdxImpl localOrigMap origC.name
+        | _ => false
+      unless okCtor do
+        throw (mkErr "unsafe_constant" s!"public part contains unsafe constant '{origC.name}'")
+    else if origC.isPartial then
+      unless isAllowedPartialHelper safeOrigDefns origC do
+        throw (mkErr "partial_constant" s!"public part contains partial constant '{origC.name}'")
+    else
+      match privMap[origC.name]? with
+      | none =>
+        throw (mkErr "invalid_module"
+          s!"public part references constant '{origC.name}' missing from verified module")
+      | some verifiedC =>
+        if origC == verifiedC then
+          origPubMap := origPubMap.insert origC.name verifiedC
+        else
+          match origC with
+          | .axiomInfo origAx =>
+            unless !origAx.isUnsafe && origAx.levelParams == verifiedC.levelParams &&
+                origAx.type == verifiedC.type do
+              throw (mkErr "invalid_module"
+                s!"public part axiom stub '{origC.name}' does not match verified signature")
+            let stub := ConstantInfo.axiomInfo {
+              name := verifiedC.name
+              levelParams := verifiedC.levelParams
+              type := verifiedC.type
+              isUnsafe := false
+            }
+            origPubMap := origPubMap.insert origC.name stub
+          | _ =>
+            throw (mkErr "invalid_module"
+              s!"public part constant '{origC.name}' does not match verified definition")
+  let cs := cleanPriv.constants.filterMap (fun c =>
+    if c.name == targetName then
+      if origPubMap.contains targetName then some axInfo else none
+    else
+      origPubMap[c.name]?)
+    |>.qsort (lt := fun c₁ c₂ => c₁.name.quickCmp c₂.name == .lt)
+  return {
+    cleanPriv with
+    imports := origMd.imports
+    constNames := cs.map (·.name)
+    constants := cs
+    entries := #[]
+    extraConstNames := #[]
+  }
+
+private def writeSealedStatementModule
+    (sysroot : String)
+    (oleanDirs : Array String)
+    (entrypointOlean : OleanEntry)
+    (entryHelpers : Array ConstantInfo)
+    (targetInfo : ConstantInfo)
+    (maxHeartbeats : Nat)
+    (maxRecDepth : Nat)
+    (sealedOutPath : String) : IO (Except VerifyErr Unit) := do
+  let extraPaths := oleanDirs.toList.map System.FilePath.mk
+  initSearchPath (System.FilePath.mk sysroot) extraPaths
+  let (entryMain, entryAllMds) ←
+    match ← readFullModuleData entrypointOlean.path with
+    | .error err => return .error err
+    | .ok res => pure res
+  let axDecl := Declaration.axiomDecl {
+    name := targetInfo.name
+    levelParams := targetInfo.levelParams
+    type := targetInfo.type
+    isUnsafe := false
+  }
+  let mut helperMap : Std.HashMap Name ConstantInfo := {}
+  for c in entryHelpers do
+    helperMap := helperMap.insert c.name c
+  if !entryMain.isModule then
+    let mut seenSealImp : Std.HashSet Name := {}
+    let mut sealImports : Array Import := #[]
+    for partMd in entryAllMds do
+      for imp in partMd.imports do
+        if !seenSealImp.contains imp.module then
+          seenSealImp := seenSealImp.insert imp.module
+          sealImports := sealImports.push { module := imp.module }
+    let mut sealEnv ←
+      try
+        importModules sealImports {} 0 (loadExts := false)
+      catch e =>
+        return .error (mkErr "kernel_replay_failed"
+          s!"sealing import failed for '{entrypointOlean.moduleName}': {e.toString}")
+    sealEnv := sealEnv.setMainModule entrypointOlean.moduleName
+    sealEnv ←
+      try
+        sealEnv.replay helperMap
+      catch e =>
+        return .error (mkErr "kernel_replay_failed"
+          s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}")
+    match sealEnv.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize axDecl none with
+    | .error _ =>
+      return .error (mkErr "kernel_replay_failed" s!"failed to add sealed axiom '{targetInfo.name}'")
+    | .ok sealedEnv =>
+      try
+        writeModule sealedEnv sealedOutPath
+        return .ok ()
+      catch e =>
+        return .error (mkErr "kernel_replay_failed"
+          s!"failed to write sealed module '{targetInfo.name}': {e.toString}")
+  else
+    if entryAllMds.size < 3 then
+      return .error (mkErr "invalid_module"
+        s!"module '{entrypointOlean.moduleName}' missing exported/server/private parts")
+    let pubMd := entryAllMds[0]!
+    let srvMd := entryAllMds[1]!
+    let privMd := entryAllMds[2]!
+    let mut seenSealImp : Std.HashSet (Name × Bool × Bool × Bool) := {}
+    let mut sealImports : Array Import := #[]
+    for imp in pubMd.imports do
+      let key := (imp.module, true, imp.importAll, imp.isMeta)
+      if !seenSealImp.contains key then
+        seenSealImp := seenSealImp.insert key
+        sealImports := sealImports.push { imp with isExported := true }
+    for imp in privMd.imports do
+      let key := (imp.module, imp.isExported, imp.importAll, imp.isMeta)
+      if !seenSealImp.contains key then
+        seenSealImp := seenSealImp.insert key
+        sealImports := sealImports.push imp
+    let mut sealEnv ←
+      try
+        importModules sealImports {} 0 (loadExts := false) (level := .exported)
+      catch e =>
+        return .error (mkErr "kernel_replay_failed"
+          s!"sealing module import failed for '{entrypointOlean.moduleName}': {e.toString}")
+    sealEnv := sealEnv.setMainModule entrypointOlean.moduleName
+    sealEnv := sealEnv.setExporting false
+    sealEnv ←
+      try
+        sealEnv.replay helperMap
+      catch e =>
+        return .error (mkErr "kernel_replay_failed"
+          s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}")
+    let sealedEnv ←
+      match sealEnv.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize axDecl none with
+      | .error _ =>
+        return .error (mkErr "kernel_replay_failed" s!"failed to add sealed axiom '{targetInfo.name}'")
+      | .ok s => pure s
+    let privRaw ←
+      try
+        mkModuleData sealedEnv .private
+      catch e =>
+        return .error (mkErr "kernel_replay_failed" s!"failed to build sealed private module: {e.toString}")
+    let sortedPrivConsts := privRaw.constants.qsort (lt := fun c₁ c₂ => c₁.name.quickCmp c₂.name == .lt)
+    let cleanPriv : ModuleData := {
+      privRaw with
+      constNames := sortedPrivConsts.map (·.name)
+      constants := sortedPrivConsts
+      entries := #[]
+      extraConstNames := #[]
+    }
+    let mut privMap : Std.HashMap Name ConstantInfo := {}
+    for c in sortedPrivConsts do
+      privMap := privMap.insert c.name c
+    let mut localOrigMap : Std.HashMap Name ConstantInfo := {}
+    let mut safeOrigDefns : Std.HashSet Name := {}
+    for c in privMd.constants do
+      localOrigMap := localOrigMap.insert c.name c
+      match c with
+      | .defnInfo v => if v.safety == .safe then safeOrigDefns := safeOrigDefns.insert v.name
+      | _ => pure ()
+    let axInfo := ConstantInfo.axiomInfo {
+      name := targetInfo.name
+      levelParams := targetInfo.levelParams
+      type := targetInfo.type
+      isUnsafe := false
+    }
+    let expOut ←
+      match buildVerifiedPublicPart pubMd cleanPriv privMap localOrigMap safeOrigDefns targetInfo.name axInfo with
+      | .error err => return .error err
+      | .ok m => pure m
+    let srvOut ←
+      match buildVerifiedPublicPart srvMd cleanPriv privMap localOrigMap safeOrigDefns targetInfo.name axInfo with
+      | .error err => return .error err
+      | .ok m => pure m
+    let outFile := System.FilePath.mk sealedOutPath
+    try
+      saveModuleDataParts entrypointOlean.moduleName #[
+        (OLeanLevel.exported.adjustFileName outFile, expOut),
+        (OLeanLevel.server.adjustFileName outFile, srvOut),
+        (OLeanLevel.private.adjustFileName outFile, cleanPriv)
+      ]
+      return .ok ()
+    catch e =>
+      return .error (mkErr "kernel_replay_failed"
+        s!"failed to write sealed module parts '{targetInfo.name}': {e.toString}")
+
 private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : IO Unit := do
   let .ok sysroot := req.getObjValAs? String "sysroot"
     | failJson resp? "missing sysroot" "invalid_request"
   let .ok depOleans := parseOleanEntries req "dep_oleans"
     | failJson resp? "invalid dep_oleans" "invalid_request"
-  let .ok helperOleans := parseOleanEntries req "helper_oleans"
-    | failJson resp? "invalid helper_oleans" "invalid_request"
-  let .ok entryJson := req.getObjVal? "entrypoint_olean"
-    | failJson resp? "missing entrypoint_olean" "invalid_request"
-  let .ok entrypointOlean := parseOleanEntry entryJson
-    | failJson resp? "invalid entrypoint_olean" "invalid_request"
+  let (preHelpers, entrypointOlean, postHelpers) ←
+    match parseStatementSelfOleans req with
+    | .error err =>
+      failErr resp? err
+      return
+    | .ok parts => pure parts
   let .ok declStr := req.getObjValAs? String "declaration"
     | failJson resp? "missing declaration" "invalid_request"
   let .ok sealedOutPath := req.getObjValAs? String "sealed_out_path"
@@ -1153,13 +1486,8 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
   let maxHeartbeats := parseMaxHeartbeats req
   let maxRecDepth := parseMaxRecDepth req
 
-  if helperOleans.any (fun h => h.moduleName == entrypointOlean.moduleName) then
-    failJson resp? s!"duplicate module '{entrypointOlean.moduleName}' in statement helpers and entrypoint"
-      "conflicting_module"
-    return
-
   initSearchPath (System.FilePath.mk sysroot)
-  let allOle := depOleans ++ helperOleans ++ #[entrypointOlean]
+  let allOle := depOleans ++ preHelpers ++ #[entrypointOlean] ++ postHelpers
   let (baseEnv, trusted) ←
     match ← loadTrustedImports req allOle with
     | .error err =>
@@ -1169,7 +1497,7 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
   match ← replaySequence baseEnv depOleans trusted false with
   | .error err => failErr resp? err
   | .ok (depEnv, allowedAfterDeps, _) =>
-    match ← replaySequence depEnv helperOleans allowedAfterDeps true with
+    match ← replaySequence depEnv preHelpers allowedAfterDeps true with
     | .error err => failErr resp? err
     | .ok (helperEnv, allowedAfterHelpers, helperAdded) =>
       let mut allowedPureAx := standardAxioms
@@ -1282,67 +1610,62 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
             failErr resp? err
             return
 
-          let .ok oleanDirs := req.getObjValAs? (Array String) "verified_olean_dirs"
-            | failJson resp? "missing verified_olean_dirs" "invalid_request"
-          let extraPaths := oleanDirs.toList.map System.FilePath.mk
-          initSearchPath (System.FilePath.mk sysroot) extraPaths
-          let (_, entryAllMds) ←
-            match ← readFullModuleData entrypointOlean.path with
+          if !postHelpers.isEmpty then
+            let postAxDecl := Declaration.axiomDecl {
+              name := targetInfo.name
+              levelParams := targetInfo.levelParams
+              type := targetInfo.type
+              isUnsafe := false
+            }
+            let envPostBase ←
+              match envNoTarget.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize postAxDecl none with
+              | .error _ =>
+                failJson resp? s!"failed to prepare post-entrypoint env for '{declName}'"
+                  "kernel_replay_failed"
+                return
+              | .ok e => pure e
+            let allowedAfterEntry := allowedAfterHelpers.insert entrypointOlean.moduleName
+            match ← replaySequence envPostBase postHelpers allowedAfterEntry true with
             | .error err =>
               failErr resp? err
               return
-            | .ok res => pure res
-          let mut seenSealImp : Std.HashSet Name := {}
-          let mut sealImports : Array Import := #[]
-          for partMd in entryAllMds do
-            for imp in partMd.imports do
-              if !seenSealImp.contains imp.module then
-                seenSealImp := seenSealImp.insert imp.module
-                sealImports := sealImports.push { module := imp.module }
-          let mut sealEnv ←
-            try
-              importModules sealImports {} 0 (loadExts := false)
-            catch e =>
-              failJson resp? s!"sealing import failed for '{entrypointOlean.moduleName}': {e.toString}"
-                "kernel_replay_failed"
-              return
-          sealEnv := sealEnv.setMainModule entrypointOlean.moduleName
-          let mut helperMap : Std.HashMap Name ConstantInfo := {}
-          for c in entryHelpers do
-            helperMap := helperMap.insert c.name c
-          sealEnv ←
-            try
-              sealEnv.replay helperMap
-            catch e =>
-              failJson resp? s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}"
-                "kernel_replay_failed"
-              return
-          let axDecl := Declaration.axiomDecl {
-            name := targetInfo.name
-            levelParams := targetInfo.levelParams
-            type := targetInfo.type
-            isUnsafe := false
-          }
-          match sealEnv.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize axDecl none with
-          | .error _ =>
-            failJson resp? s!"failed to add sealed axiom '{declName}'" "kernel_replay_failed"
-            return
-          | .ok sealedEnv =>
-            if typeReprPath?.isSome then
-              match formatCanonExpr targetInfo.levelParams targetInfo.type with
-              | .error err =>
-                failErr resp? err
-                return
-              | .ok (repr, _, _) =>
-                if let .error err := ← writeTypeRepr typeReprPath? repr then
+            | .ok (postEnv, _, postAdded) =>
+              let allowedPostAx := allowedPureAx.insert declName
+              let mut postVisited : Std.HashSet Name := {}
+              let mut postAxioms : Std.HashSet Name := {}
+              for c in postAdded do
+                match c with
+                | .axiomInfo _ =>
+                  failJson resp? s!"statement helper module must not declare axiom '{c.name}'"
+                    "unexpected_axiom_declaration"
+                  return
+                | _ => pure ()
+                match collectKernelAxiomsShared postEnv [c.name] postVisited postAxioms with
+                | .error err =>
                   failErr resp? err
                   return
-            try
-              writeModule sealedEnv sealedOutPath
-            catch e =>
-              failJson resp? s!"failed to write sealed module '{declName}': {e.toString}"
-                "kernel_replay_failed"
+                | .ok (v', a') =>
+                  if let .error err := checkAxiomSetAllowed a' allowedPostAx s!"statement helper '{c.name}'" then
+                    failErr resp? err
+                    return
+                  postVisited := v'
+                  postAxioms := a'
+
+          let .ok oleanDirs := req.getObjValAs? (Array String) "verified_olean_dirs"
+            | failJson resp? "missing verified_olean_dirs" "invalid_request"
+          if typeReprPath?.isSome then
+            match formatCanonExpr targetInfo.levelParams targetInfo.type with
+            | .error err =>
+              failErr resp? err
               return
+            | .ok (repr, _, _) =>
+              if let .error err := ← writeTypeRepr typeReprPath? repr then
+                failErr resp? err
+                return
+          match ← writeSealedStatementModule sysroot oleanDirs entrypointOlean entryHelpers
+              targetInfo maxHeartbeats maxRecDepth sealedOutPath with
+          | .error err => failErr resp? err
+          | .ok () =>
             okJson resp? [
               ("declaration", Json.str declName.toString),
               ("axioms", Json.arr (stmtAxs.map (fun n => Json.str n.toString)))
@@ -1432,6 +1755,10 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
       match declName with
       | .str _ "_unsafe_rec" =>
         failJson resp? s!"proof declaration '{declName}' must not target compiler helper '_unsafe_rec'"
+          "invalid_declaration_kind"
+        return
+      | .str (.str _ "ctorIdx") "_impl" =>
+        failJson resp? s!"proof declaration '{declName}' must not target compiler helper 'ctorIdx._impl'"
           "invalid_declaration_kind"
         return
       | _ => pure ()

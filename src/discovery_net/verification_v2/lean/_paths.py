@@ -1,4 +1,4 @@
-"""Pure Lean module path, folding, and digest helpers shared by bundle and checker code."""
+"""Pure leaf constants, path/module hygiene, JSON integer guards, and SHA-256 helpers."""
 
 import hashlib
 import re
@@ -10,10 +10,32 @@ from unicodedata import normalize
 from ..budget import Budget
 
 type ArtifactRole = Literal["definition", "claim", "axiom", "proof", "refutation"]
-type BundleFileKind = Literal["self_olean", "self_server", "self_private", "sealed_olean"]
+type BundleFileKind = Literal[
+    "self_olean",
+    "self_server",
+    "self_private",
+    "sealed_olean",
+    "sealed_server",
+    "sealed_private",
+]
 type ProofMode = Literal["standalone", "proves", "refutes"]
 
+BUNDLE_MAGIC: Final[bytes] = b"DNLEAN\x01\x00"
+OLEAN_MAGIC: Final[bytes] = b"olean"
+MIN_OLEAN_BYTES: Final[int] = 16
+MAX_MANIFEST_BYTES: Final[int] = 4 * 1024 * 1024
 HASH_CHUNK_BYTES: Final[int] = 64 * 1024
+MAX_JSON_INT_DIGITS: Final[int] = 20
+
+SELF_SIDECAR_SPECS: Final[tuple[tuple[BundleFileKind, str], ...]] = (
+    ("self_server", ".olean.server"),
+    ("self_private", ".olean.private"),
+)
+SEALED_SIDECAR_SPECS: Final[tuple[tuple[BundleFileKind, str], ...]] = (
+    ("sealed_server", ".olean.server"),
+    ("sealed_private", ".olean.private"),
+)
+
 _RESERVED_ROOTS: Final[frozenset[str]] = frozenset({"init", "std", "lean", "lake", "mathlib"})
 _SEGMENT_RE: Final = re.compile(r"[^\W\d][\w']*\Z")
 _KIND_SUFFIX: Final[dict[BundleFileKind, str]] = {
@@ -21,6 +43,8 @@ _KIND_SUFFIX: Final[dict[BundleFileKind, str]] = {
     "self_server": ".olean.server",
     "self_private": ".olean.private",
     "sealed_olean": ".olean",
+    "sealed_server": ".olean.server",
+    "sealed_private": ".olean.private",
 }
 
 
@@ -48,6 +72,23 @@ def is_valid_utf8(text: str) -> bool:
     except UnicodeEncodeError:
         return False
     return True
+
+
+def is_clean_text(text: str) -> bool:
+    """Returns whether ``text`` is non-blank, NUL-free, and valid UTF-8."""
+    return bool(text.strip()) and "\x00" not in text and is_valid_utf8(text)
+
+
+def is_valid_olean_header(raw: bytes | bytearray | memoryview) -> bool:
+    """Returns whether ``raw`` meets the minimum size and ``b'olean'`` magic header."""
+    return len(raw) >= MIN_OLEAN_BYTES and raw[:5] == OLEAN_MAGIC
+
+
+def parse_bounded_json_int(token: str) -> int:
+    """Parses a JSON integer token while rejecting >20-digit integer bombs."""
+    if len(token) > MAX_JSON_INT_DIGITS:
+        raise ValueError("JSON integer exceeds maximum digit length")
+    return int(token)
 
 
 def is_valid_module_name(module: str) -> bool:

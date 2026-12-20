@@ -29,27 +29,33 @@ from discovery_net.verification_v2.checking.backends import (
 )
 from discovery_net.verification_v2.lean import LeanArtifactChecker, LeanCheckerConfig
 from discovery_net.verification_v2.lean._bundle import (
-    BUNDLE_MAGIC,
-    OLEAN_MAGIC,
-    ArtifactRole,
-    BundleEncodeRequest,
-    BundleError,
     BundleFileInput,
-    compute_instance_digest,
+    BundleMetadata,
     decode_bundle,
     encode_bundle,
-    folded_module_name,
-    is_valid_module_name,
-    module_to_rel_path,
-    path_to_module,
-    type_digest_prefix,
 )
 from discovery_net.verification_v2.lean._closure import (
     _ClosureBuilder,
     _ClosureError,
     _ClosurePolicy,
 )
-from discovery_net.verification_v2.lean._pipeline import map_process_outcome
+from discovery_net.verification_v2.lean._paths import (
+    BUNDLE_MAGIC,
+    OLEAN_MAGIC,
+    ArtifactRole,
+    BundleError,
+    compute_instance_digest,
+    folded_module_name,
+    is_valid_module_name,
+    module_to_rel_path,
+    path_to_module,
+    type_digest_prefix,
+)
+from discovery_net.verification_v2.lean._protocol import (
+    _REJECTED_CODES,
+    _CheckerAccepted,
+    parse_checker_response,
+)
 from discovery_net.verification_v2.lean._runner import (
     _UNAVAILABLE_RUNNER,
     _BoundedSubprocessRunner,
@@ -62,17 +68,18 @@ from discovery_net.verification_v2.lean._runner import (
     _ProcessSpec,
     _ProcessTimedOut,
     build_clean_env,
+    map_process_outcome,
 )
 from discovery_net.verification_v2.lean._toolchain import (
+    _DiscoveredLean,
+    _ToolchainError,
     _ToolchainInfo,
+    _ToolchainManager,
     normalize_toolchain_version,
 )
 from discovery_net.verification_v2.lean._workspace import (
-    _REJECTED_CODES,
-    _CheckerAccepted,
     _UntrustedFileError,
     _Workspace,
-    parse_checker_response,
     read_untrusted_file_nofollow,
     set_tree_readonly,
     stream_type_repr_digest,
@@ -165,7 +172,7 @@ def _make_bundle(opts: _BundleOpts = _BundleOpts()) -> Bundle:
         if opts.declaration is not None
         else (None if opts.role == "definition" else "thm")
     )
-    req = BundleEncodeRequest(
+    meta = BundleMetadata(
         policy_fingerprint_hex=opts.fp_hex,
         role=opts.role,
         declaration=decl,
@@ -175,11 +182,14 @@ def _make_bundle(opts: _BundleOpts = _BundleOpts()) -> Bundle:
         self_order=opts.self_order if opts.self_order is not None else (opts.module,),
         dep_instances=opts.dep_instances,
         assumption_instances=opts.assumption_instances,
-        files=tuple(files),
+    )
+    return encode_bundle(
+        meta,
+        tuple(files),
         max_bundle_bytes=16 * 1024 * 1024,
         max_olean_bytes=8 * 1024 * 1024,
+        budget=_budget(),
     )
-    return encode_bundle(req, budget=_budget())
 
 
 def _raw_frame(manifest_obj: object, body: bytes, *, magic: bytes = BUNDLE_MAGIC) -> bytes:
@@ -275,14 +285,48 @@ def test_bundle_roundtrip_all_roles_and_sidecars(role: ArtifactRole, has_target:
     decoded = decode_bundle(
         raw, max_bundle_bytes=1024 * 1024, max_olean_bytes=512 * 1024, budget=_budget()
     )
-    assert decoded.manifest.role == role
-    assert decoded.manifest.has_target is has_target
-    assert decoded.manifest.self_order == ("Helper", "Main")
-    assert decoded.manifest.dep_instances == ("00" * 32, "11" * 32)
-    assert decoded.manifest.assumption_instances == assumps
-    assert (decoded.sealed_entry() is not None) == (role in {"claim", "axiom"})
+    meta = decoded.manifest.meta
+    assert meta.role == role
+    assert meta.has_target is has_target
+    assert meta.self_order == ("Helper", "Main")
+    assert meta.dep_instances == ("00" * 32, "11" * 32)
+    assert meta.assumption_instances == assumps
+    assert (decoded.entry_for("sealed_olean", "Main") is not None) == (role in {"claim", "axiom"})
     srv = decoded.entry_for("self_server", "Main")
     assert srv is not None and bytes(decoded.payload_view(srv)) == b"srv-bytes"
+
+
+def test_bundle_sealed_sidecars_validation() -> None:
+    ok_bundle = _make_bundle(
+        _BundleOpts(
+            role="claim",
+            extra_files=(
+                BundleFileInput("sealed_server", "Main", b"s-srv"),
+                BundleFileInput("sealed_private", "Main", b"s-prv"),
+            ),
+        )
+    )
+    dec = decode_bundle(
+        ok_bundle, max_bundle_bytes=1024 * 1024, max_olean_bytes=512 * 1024, budget=_budget()
+    )
+    srv = dec.entry_for("sealed_server", "Main")
+    prv = dec.entry_for("sealed_private", "Main")
+    assert srv is not None and bytes(dec.payload_view(srv)) == b"s-srv"
+    assert prv is not None and bytes(dec.payload_view(prv)) == b"s-prv"
+    with pytest.raises(BundleError, match="corrupt_bundle"):
+        _make_bundle(
+            _BundleOpts(role="claim", extra_files=(BundleFileInput("sealed_server", "Main", b"x"),))
+        )
+    with pytest.raises(BundleError, match="corrupt_bundle"):
+        _make_bundle(
+            _BundleOpts(
+                role="definition",
+                extra_files=(
+                    BundleFileInput("sealed_server", "Main", b"a"),
+                    BundleFileInput("sealed_private", "Main", b"b"),
+                ),
+            )
+        )
 
 
 def test_bundle_path_helpers_and_digests() -> None:
@@ -770,6 +814,9 @@ class _MockRunner:
     def policy_tag(self) -> bytes:
         return b"mock-v1"
 
+    def is_available(self) -> bool:
+        return True
+
     def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         budget.charge(1)
         self.calls.append(spec.args)
@@ -816,7 +863,75 @@ def _mock_toolchain(tmp_path: Path) -> _ToolchainInfo:
     cdir.mkdir(exist_ok=True)
     exe = cdir / "checker"
     exe.write_bytes(b"")
-    return _ToolchainInfo("4.36.0", tmp_path, tmp_path, "/mock/lean", cdir, cdir / "Run.lean", exe)
+    lean = _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/mock/lean")
+    return _ToolchainInfo(lean, cdir, cdir / "Run.lean", exe)
+
+
+def test_toolchain_negative_discovery_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    class _FailProbeRunner:
+        def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
+            budget.charge(1)
+            calls.append(spec.args)
+            return _ProcessSpawnError("not found")
+
+    mgr = _ToolchainManager(
+        LeanCheckerConfig(lean_binary="/nonexistent/lean", allow_unsandboxed=True),
+        checker_source=b"",
+        workspace_base=tmp_path,
+    )
+    monkeypatch.setattr(mgr, "_runner", _FailProbeRunner())
+    for _ in range(5):
+        with pytest.raises(_ToolchainError, match="toolchain_unavailable"):
+            mgr.ensure(_budget())
+    assert len(calls) == 1
+
+
+def test_toolchain_native_timeout_skips_interpreted_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native_calls: list[tuple[str, ...]] = []
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "leanc").write_bytes(b"")
+
+    class _TimeoutRunner:
+        def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
+            budget.charge(1)
+            native_calls.append(spec.args)
+            return _ProcessTimedOut(60.0)
+
+    mgr = _ToolchainManager(
+        LeanCheckerConfig(lean_binary="/fake/lean", allow_unsandboxed=True),
+        checker_source=b"",
+        workspace_base=tmp_path,
+    )
+    monkeypatch.setattr(mgr, "_runner", _TimeoutRunner())
+    mgr._discovered = _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/fake/lean")
+    with pytest.raises(_ToolchainError, match="timeout"):
+        mgr.ensure(_budget())
+    assert len(native_calls) == 1
+
+
+def test_warm_up_fail_closed_closed_and_config_utf8_guard(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="lean_binary"):
+        LeanCheckerConfig(lean_binary="\ud800")
+    fail_closed = LeanArtifactChecker(LeanCheckerConfig())
+    assert fail_closed.warm_up(budget=_budget()) == Incomplete("sandbox_unavailable")
+    ready = LeanArtifactChecker(
+        LeanCheckerConfig(),
+        _runner=_MockRunner(calls=[]),
+        _workspace_base=tmp_path,
+        _toolchain_info=_mock_toolchain(tmp_path),
+    )
+    assert ready.warm_up(budget=_budget()) is None
+    assert ready.warm_up(budget=_budget()) is None
+    ready.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        ready.warm_up(budget=_budget())
 
 
 def test_mock_compile_replay_zero_compile_and_heartbeat_scaling(tmp_path: Path) -> None:
@@ -1540,20 +1655,20 @@ def test_live_forged_sealed_replay_rejected(live_checker: LeanArtifactChecker) -
         BundleFileInput("sealed_olean", "Forge", _FAKE_SEALED),
     )
     forged = encode_bundle(
-        BundleEncodeRequest(
-            live_checker.policy_fingerprint.hex(),
-            "claim",
-            "fg",
-            False,
-            _TOOLCHAIN,
-            "Forge",
-            ("Forge",),
-            (),
-            (),
-            files,
-            1024 * 1024,
-            1024 * 1024,
+        BundleMetadata(
+            policy_fingerprint_hex=live_checker.policy_fingerprint.hex(),
+            role="claim",
+            declaration="fg",
+            has_target=False,
+            toolchain=_TOOLCHAIN,
+            entrypoint_module="Forge",
+            self_order=("Forge",),
+            dep_instances=(),
+            assumption_instances=(),
         ),
+        files,
+        max_bundle_bytes=1024 * 1024,
+        max_olean_bytes=1024 * 1024,
         budget=_budget(),
     )
     assert live_checker.replay(req, forged, budget=_budget()) == Rejected("sealed_mismatch")
@@ -1620,7 +1735,7 @@ def test_live_duplicate_self_module_rejected(
         json.dumps(
             {
                 "command": "verify_context",
-                "sysroot": str(tc.sysroot),
+                "sysroot": str(tc.lean.sysroot),
                 "dep_oleans": [],
                 "self_oleans": [{"module": "Red.Dup", "path": str(ol)}] * 2,
                 "allowed_assumptions": [],
@@ -1659,3 +1774,275 @@ def test_live_dos_timeout_and_olean_cap(live_checker: LeanArtifactChecker) -> No
         assert cap_chk.compile_and_check(
             _live_proof_req("Cap", "theorem bad : True := trivial\n"), budget=_budget()
         ) == Incomplete("olean_size_limit")
+
+
+@requires_lean_436
+def test_live_warm_up_idempotent() -> None:
+    assert _LEAN_436_BIN is not None
+    cfg = LeanCheckerConfig(lean_binary=_LEAN_436_BIN, allow_unsandboxed=True, timeout_seconds=30.0)
+    with LeanArtifactChecker(cfg) as checker:
+        assert checker.warm_up(budget=_budget()) is None
+        info1 = checker._toolchain.ensure(_budget())
+        assert checker.warm_up(budget=_budget()) is None
+        info2 = checker._toolchain.ensure(_budget())
+        assert info1 is info2
+
+
+@requires_lean_436
+def test_live_multi_ctor_inductives_deriving_and_mutual(
+    live_checker: LeanArtifactChecker,
+) -> None:
+    ind_src = Source(
+        "Inds.lean",
+        (
+            "universe u\n"
+            "inductive Color | red | green | blue deriving BEq, DecidableEq\n"
+            "inductive MyNat | zero | succ (n : MyNat) deriving DecidableEq\n"
+            "inductive Vec (A : Type u) : Nat → Type u\n"
+            "  | nil : Vec A 0\n"
+            "  | cons {n : Nat} : A → Vec A n → Vec A (n + 1)\n"
+            "def MyNat.add : MyNat -> MyNat -> MyNat\n"
+            "  | a, .zero => a\n"
+            "  | a, .succ b => .succ (MyNat.add a b)\n"
+            "mutual\n"
+            "  inductive Even : Type | zero : Even | succ : Odd -> Even\n"
+            "  inductive Odd : Type | succ : Even -> Odd\n"
+            "end\n"
+            "theorem indOk : Color.red != Color.blue ∧ Vec.nil (A := Nat) = .nil\n"
+            "    ∧ MyNat.add .zero .zero = .zero := ⟨rfl, rfl, rfl⟩\n"
+        ).encode(),
+    )
+    art = Proof(
+        ref=Ref("ind"),
+        toolchain=_TOOLCHAIN,
+        entrypoint="Inds.lean",
+        sources=(ind_src,),
+        declaration="indOk",
+    )
+    req = CheckRequest(art, (ind_src,), ())
+    res = live_checker.compile_and_check(req, budget=_budget())
+    assert isinstance(res, CheckedBundle)
+    assert live_checker.replay(req, res.bundle, budget=_budget()) == res.checked
+
+
+@requires_lean_436
+def test_live_ctor_idx_impl_red_team_still_rejected(live_checker: LeanArtifactChecker) -> None:
+    user_impl = (
+        "unsafe def fImpl : Nat -> Nat := fun x => x\n"
+        "@[implemented_by fImpl] def f : Nat -> Nat := fun x => x + 1\n"
+        "theorem bad : True := trivial\n"
+    )
+    assert live_checker.compile_and_check(
+        _live_proof_req("BadImpl", user_impl), budget=_budget()
+    ) == Rejected("forbidden_extension")
+    bogus_ctor = (
+        "namespace Fake\nunsafe def ctorIdx._impl : Nat -> Nat := fun x => x\nend Fake\n"
+        "theorem bad : True := trivial\n"
+    )
+    assert live_checker.compile_and_check(
+        _live_proof_req("BogusCtor", bogus_ctor), budget=_budget()
+    ) == Rejected("unsafe_constant")
+    direct_target = "inductive Color | red | green | blue\ntheorem ok : True := trivial\n"
+    assert live_checker.compile_and_check(
+        _live_proof_req("DirectCtor", direct_target, decl="Color.ctorIdx._impl"), budget=_budget()
+    ) == Rejected("invalid_declaration_kind")
+
+
+@requires_lean_436
+@pytest.mark.parametrize(
+    ("name", "src", "expected"),
+    [
+        (
+            "SpoofConst",
+            "set_option genCtorIdx false in inductive Foo | a | b\n"
+            "unsafe def Foo.ctorIdx._impl : Foo → Nat := fun _ => 42\n"
+            "@[implemented_by Foo.ctorIdx._impl] def Foo.ctorIdx : Foo → Nat := fun _ => 0\n"
+            "theorem bad : True := trivial\n",
+            "forbidden_extension",
+        ),
+        (
+            "SpoofSorry",
+            "set_option genCtorIdx false in inductive Foo | a | b\n"
+            "unsafe def Foo.ctorIdx._impl : Foo → Nat := fun _ => @sorryAx Nat false\n"
+            "@[implemented_by Foo.ctorIdx._impl] def Foo.ctorIdx : Foo → Nat := fun _ => 0\n"
+            "theorem bad : True := trivial\n",
+            "forbidden_extension",
+        ),
+        (
+            "SpoofUnsafeIO",
+            "set_option genCtorIdx false in inductive Foo | a | b\n"
+            "unsafe def Foo.ctorIdx._impl : Foo → Nat := fun _ =>\n"
+            "  let _ := unsafeIO (pure ()); 0\n"
+            "@[implemented_by Foo.ctorIdx._impl] def Foo.ctorIdx : Foo → Nat := fun _ => 0\n"
+            "theorem bad : True := trivial\n",
+            "forbidden_extension",
+        ),
+        (
+            "SpoofNoAttr",
+            "set_option genCtorIdx false in inductive Foo | a | b\n"
+            "def Foo.ctorIdx : Foo → Nat := fun _ => 0\n"
+            "unsafe def Foo.ctorIdx._impl : Foo → Nat := fun x => @getObjTagNat Foo x\n"
+            "theorem bad : True := trivial\n",
+            "unsafe_constant",
+        ),
+        (
+            "SpoofProp",
+            "inductive SpoofP : Prop | a | b\n"
+            "unsafe def SpoofP.ctorIdx._impl : SpoofP → Nat := fun x => @getObjTagNat SpoofP x\n"
+            "@[implemented_by SpoofP.ctorIdx._impl] def SpoofP.ctorIdx : SpoofP → Nat :=\n"
+            "  fun _ => 0\n"
+            "theorem bad : True := trivial\n",
+            "forbidden_extension",
+        ),
+    ],
+)
+def test_live_ctor_idx_impl_body_and_prop_spoofs_rejected(
+    live_checker: LeanArtifactChecker, name: str, src: str, expected: str
+) -> None:
+    assert live_checker.compile_and_check(_live_proof_req(name, src), budget=_budget()) == Rejected(
+        expected
+    )
+
+
+@requires_lean_436
+def test_live_module_claim_assumed_by_module_proof(live_checker: LeanArtifactChecker) -> None:
+    mc_body = (
+        "module\nprivate def secret : Nat := 2\npublic def pubOpaque : Nat := secret\n"
+        "@[expose] public def pubExp : Nat := 2\n"
+        "public theorem mc : pubOpaque = pubOpaque ∧ 1 + 1 = pubExp := by sorry\n"
+    ).encode()
+    mc_src = Source("ModC.lean", mc_body)
+    mc_req = CheckRequest(
+        Claim(
+            ref=Ref("mc"),
+            toolchain=_TOOLCHAIN,
+            entrypoint="ModC.lean",
+            sources=(mc_src,),
+            declaration="mc",
+        ),
+        (mc_src,),
+        (),
+    )
+    mc_res = live_checker.compile_and_check(mc_req, budget=_budget())
+    assert isinstance(mc_res, CheckedBundle)
+    assert live_checker.replay(mc_req, mc_res.bundle, budget=_budget()) == mc_res.checked
+    mp_body = (
+        "module\npublic import ModC\n"
+        "public theorem mp : pubOpaque = pubOpaque ∧ 1 + 1 = pubExp := mc\n"
+    ).encode()
+    mp_src = Source("ModPC.lean", mp_body)
+    mp_art = Proof(
+        ref=Ref("mpc"),
+        toolchain=_TOOLCHAIN,
+        entrypoint="ModPC.lean",
+        sources=(mp_src,),
+        declaration="mp",
+        assumptions=(Ref("mc"),),
+    )
+    mp_req = CheckRequest(
+        mp_art, (mp_src,), (Binding(Ref("mc"), "assumption", mc_res.checked, mc_res.bundle),)
+    )
+    mp_res = live_checker.compile_and_check(mp_req, budget=_budget())
+    assert isinstance(mp_res, CheckedBundle)
+    assert live_checker.replay(mp_req, mp_res.bundle, budget=_budget()) == mp_res.checked
+
+
+@requires_lean_436
+def test_live_module_axiom_assumed_by_module_proof(live_checker: LeanArtifactChecker) -> None:
+    ma_src = Source("ModA.lean", b"module\npublic axiom ma : 2 + 2 = 4\n")
+    ma_art = Axiom(
+        ref=Ref("ma"),
+        toolchain=_TOOLCHAIN,
+        entrypoint="ModA.lean",
+        sources=(ma_src,),
+        declaration="ma",
+    )
+    ma_req = CheckRequest(ma_art, (ma_src,), ())
+    ma_res = live_checker.compile_and_check(ma_req, budget=_budget())
+    assert isinstance(ma_res, CheckedBundle)
+    assert live_checker.replay(ma_req, ma_res.bundle, budget=_budget()) == ma_res.checked
+    mp_src = Source(
+        "ModPA.lean", b"module\npublic import ModA\npublic theorem mpa : 2 + 2 = 4 := ma\n"
+    )
+    mp_art = Proof(
+        ref=Ref("mpa"),
+        toolchain=_TOOLCHAIN,
+        entrypoint="ModPA.lean",
+        sources=(mp_src,),
+        declaration="mpa",
+        assumptions=(Ref("ma"),),
+    )
+    mp_req = CheckRequest(
+        mp_art, (mp_src,), (Binding(Ref("ma"), "assumption", ma_res.checked, ma_res.bundle),)
+    )
+    mp_res = live_checker.compile_and_check(mp_req, budget=_budget())
+    assert isinstance(mp_res, CheckedBundle)
+    assert live_checker.replay(mp_req, mp_res.bundle, budget=_budget()) == mp_res.checked
+
+
+@requires_lean_436
+def test_live_module_claim_forged_sealed_sidecar_rejected(
+    live_checker: LeanArtifactChecker,
+) -> None:
+    mc_src = Source("ModForge.lean", b"module\npublic theorem mf : 1 + 1 = 2 := by sorry\n")
+    mc_req = CheckRequest(
+        Claim(
+            ref=Ref("mf"),
+            toolchain=_TOOLCHAIN,
+            entrypoint="ModForge.lean",
+            sources=(mc_src,),
+            declaration="mf",
+        ),
+        (mc_src,),
+        (),
+    )
+    mc_res = live_checker.compile_and_check(mc_req, budget=_budget())
+    assert isinstance(mc_res, CheckedBundle)
+    dec = decode_bundle(
+        mc_res.bundle, max_bundle_bytes=1024 * 1024, max_olean_bytes=1024 * 1024, budget=_budget()
+    )
+    tampered_files = tuple(
+        BundleFileInput(
+            e.kind,
+            e.module,
+            (bytes(dec.payload_view(e)) + b"X")
+            if e.kind == "sealed_server"
+            else bytes(dec.payload_view(e)),
+        )
+        for e in dec.manifest.files
+    )
+    forged = encode_bundle(
+        dec.manifest.meta,
+        tampered_files,
+        max_bundle_bytes=1024 * 1024,
+        max_olean_bytes=1024 * 1024,
+        budget=_budget(),
+    )
+    assert live_checker.replay(mc_req, forged, budget=_budget()) == Rejected("sealed_mismatch")
+
+
+@requires_lean_436
+def test_live_multifile_claim_post_entrypoint_helper(live_checker: LeanArtifactChecker) -> None:
+    a_src = Source("A.lean", b"theorem claimA : 1 + 1 = 2 := by sorry\n")
+
+    def _mk_req(ref_id: str, z_body: bytes) -> CheckRequest:
+        z_src = Source("Z.lean", z_body)
+        art = Claim(
+            ref=Ref(ref_id),
+            toolchain=_TOOLCHAIN,
+            entrypoint="A.lean",
+            sources=(a_src, z_src),
+            declaration="claimA",
+        )
+        return CheckRequest(art, (a_src, z_src), ())
+
+    req_ok = _mk_req("ca", b"import A\ntheorem zFollow : 1 + 1 = 2 := claimA\n")
+    res_ok = live_checker.compile_and_check(req_ok, budget=_budget())
+    assert isinstance(res_ok, CheckedBundle)
+    assert live_checker.replay(req_ok, res_ok.bundle, budget=_budget()) == res_ok.checked
+    assert live_checker.compile_and_check(
+        _mk_req("cs", b"import A\ntheorem zBad : False := by sorry\n"), budget=_budget()
+    ) == Rejected("sorry_detected")
+    assert live_checker.compile_and_check(
+        _mk_req("cx", b"import A\naxiom zEvil : False\n"), budget=_budget()
+    ) == Rejected("unexpected_axiom_declaration")
