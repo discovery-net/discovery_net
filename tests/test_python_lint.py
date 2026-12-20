@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from tools.dead_code import check_unused
-from tools.lint import lint, python_files
+from tools.lint import _selected_files, lint, python_files
 from tools.python_policy import check_source, diagnostics
 
 
@@ -395,3 +395,225 @@ def test_numeric_state_blocks_lint_even_when_ruff_passes(capfd: pytest.CaptureFi
     output = capfd.readouterr().out
     assert "All checks passed!" in output
     assert "traversal.py:5: DN009" in output
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "if type(budget) is not Budget:\n    raise TypeError('bad')\n",
+        "if type(outcome) is Checked:\n    pass\n",
+        "if type(raw) not in _ARTIFACTS:\n    raise TypeError('bad')\n",
+        "if type(raw) == str:\n    pass\n",
+        "if str != type(raw):\n    pass\n",
+    ],
+)
+def test_exact_type_comparison_flagged_by_dn010(source: str) -> None:
+    [(line, message)] = diagnostics(source)
+    assert line == 1
+    assert message.startswith("DN010")
+    assert "mypy --strict" in message
+    assert "match" in message
+    assert "isinstance(n, bool)" in message
+
+
+def test_dn010_emits_full_guidance_once_per_file() -> None:
+    source = """\
+def f(a: Budget, b: Budget) -> None:
+    if type(a) is not Budget:
+        raise TypeError("a")
+    if type(b) is not Budget:
+        raise TypeError("b")
+"""
+    findings = list(diagnostics(source))
+    assert [line for line, _ in findings] == [2, 4]
+    assert "\n" in findings[0][1]
+    assert "\n" not in findings[1][1]
+    assert findings[1][1].startswith("DN010 ")
+
+
+def test_redundant_isinstance_checks_flagged_by_dn011() -> None:
+    source = """\
+class Limits:
+    work: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.work, int):
+            raise TypeError("work")
+
+
+def run(
+    budget: Budget,
+    observations: Mapping[Ref, Observation],
+    items: tuple[Source, ...],
+) -> None:
+    if not isinstance(budget, Budget):
+        raise TypeError("budget")
+    if not isinstance(observations, Mapping):
+        raise TypeError("observations")
+    for src in items:
+        if not isinstance(src, Source):
+            raise TypeError("src")
+    for ref, obs in observations.items():
+        if not isinstance(obs, Observation):
+            raise TypeError("obs")
+"""
+    findings = list(diagnostics(source))
+    assert [line for line, _ in findings] == [5, 14, 16, 19, 22]
+    assert all(msg.startswith("DN011") for _, msg in findings)
+
+
+def test_legitimate_isinstance_narrowing_and_bool_guard_allowed() -> None:
+    source = """\
+def handle(
+    artifact: Artifact,
+    value: int | str,
+    maybe: Source | None,
+    count: int,
+) -> None:
+    if isinstance(artifact, Proof | Refutation):
+        pass
+    if isinstance(value, int):
+        pass
+    if isinstance(maybe, Source):
+        pass
+    if isinstance(count, bool) or count <= 0:
+        raise ValueError("count")
+    x = something_untyped()
+    if isinstance(x, str):
+        pass
+"""
+    assert not list(diagnostics(source))
+
+
+def test_bare_object_and_any_parameter_erasure_flagged_by_dn012() -> None:
+    source = """\
+def parse(
+    request: object,
+    extra: Any,
+) -> None:
+    pass
+"""
+    findings = list(diagnostics(source))
+    assert [line for line, _ in findings] == [2, 3]
+    assert findings[0][1].startswith("DN012 (parameter 'request')")
+    assert "lint-reason:" in findings[0][1]
+    assert findings[1][1].startswith("DN012 (parameter 'extra')")
+
+
+def test_dn012_allows_dunders_variadic_args_and_lint_reason() -> None:
+    source = """\
+class Box:
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    def __exit__(self, *_exc: object) -> None:
+        pass
+
+
+def forward(*args: object, **kwargs: object) -> None:
+    pass
+
+
+# lint-reason: decodes untrusted JSON payload at wire boundary
+def decode_payload(raw: object) -> dict[str, str]:
+    return {}
+"""
+    assert not list(diagnostics(source))
+
+
+def test_isinstance_dispatch_chains_flagged_by_dn013() -> None:
+    source = """\
+def handle_elif(x: Outcome) -> int:
+    if isinstance(x, Checked):
+        return 1
+    elif isinstance(x, Rejected):
+        return 2
+    elif isinstance(x, Blocked):
+        return 3
+    elif isinstance(x, Incomplete):
+        return 4
+    return 0
+
+
+def handle_consecutive(a: Node, b: Node) -> int:
+    if isinstance(a, Leaf) and isinstance(b, Leaf):
+        return 1
+    if isinstance(a, Leaf):
+        return 2
+    if isinstance(b, Leaf):
+        return 3
+    return 4
+"""
+    findings = list(diagnostics(source))
+    assert [line for line, _ in findings] == [2, 14]
+    assert all(msg.startswith("DN013") for _, msg in findings)
+    assert "match" in findings[0][1]
+
+
+def test_slot_probing_flagged_by_dn014_while_three_arg_getattr_allowed() -> None:
+    source = """\
+def read_slot(req: Request, name: str) -> str:
+    return getattr(req, name)
+
+
+def probe(src: Source) -> bytes:
+    try:
+        return src.content
+    except AttributeError as err:
+        raise ValueError("malformed") from err
+
+
+def platform_flag() -> int:
+    return getattr(os, "O_NOFOLLOW", 0)
+"""
+    findings = list(diagnostics(source))
+    assert [line for line, _ in findings] == [2, 8]
+    assert all(msg.startswith("DN014") for _, msg in findings)
+    assert "object.__new__" in findings[0][1]
+
+
+def test_typing_policy_respects_lint_reason_and_skips_tests() -> None:
+    source = """\
+def f(raw: object, budget: Budget) -> None:  # lint-reason: untrusted boundary
+    if type(budget) is not Budget:  # lint-reason: explicit check
+        raise TypeError("budget")
+    if not isinstance(budget, Budget):  # lint-reason: explicit check
+        raise TypeError("budget")
+    getattr(raw, "field")  # lint-reason: dynamic reflection
+"""
+    assert not list(diagnostics(source))
+
+    uncommented = """\
+def test_helper(raw: object, budget: Budget) -> None:
+    assert type(budget) is Budget
+    getattr(raw, "field")
+"""
+    assert not list(diagnostics(uncommented, path=Path("tests/test_sample.py")))
+
+
+@pytest.mark.usefixtures("checkout")
+def test_typing_policy_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
+    path = Path("src/sample.py")
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '"""Sample."""\n\n\ndef check(budget: int) -> None:\n'
+        '    if type(budget) is not int:\n        raise TypeError("budget")\n'
+    )
+    assert lint([path]) == 1
+    output = capfd.readouterr().out
+    assert "src/sample.py:5: DN010" in output
+
+
+@pytest.mark.usefixtures("checkout")
+def test_selected_files_expands_directories_and_skips_generated() -> None:
+    pkg = Path("src/pkg")
+    pkg.mkdir(parents=True)
+    (pkg / "a.py").write_text('"""A."""\n')
+    (pkg / "b.pyi").write_text('"""B."""\n')
+    (pkg / "notes.txt").write_text("ignored\n")
+    gen = Path("src/discovery_net/_cometbft")
+    gen.mkdir(parents=True)
+    (gen / "gen.py").write_text("# generated\n")
+    assert _selected_files(["src"]) == [Path("src/pkg/a.py"), Path("src/pkg/b.pyi")]
+    with pytest.raises(SystemExit, match="Path not found"):
+        _selected_files(["does/not/exist"])
