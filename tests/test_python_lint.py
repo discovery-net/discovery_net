@@ -617,3 +617,48 @@ def test_selected_files_expands_directories_and_skips_generated() -> None:
     assert _selected_files(["src"]) == [Path("src/pkg/a.py"), Path("src/pkg/b.pyi")]
     with pytest.raises(SystemExit, match="Path not found"):
         _selected_files(["does/not/exist"])
+
+
+def test_nested_match_flagged_by_dn015() -> None:
+    nested = """\
+def merge(a: Node, b: Node) -> int:
+    match a:
+        case Leaf():
+            match b:
+                case Leaf():
+                    return 1
+                case Branch():
+                    return 2
+        case Branch():
+            return 3
+"""
+    [(line, message)] = diagnostics(nested)
+    assert line == 4
+    assert message.startswith("DN015")
+    assert "match a, b:" in message
+
+
+def test_flat_tuple_and_inner_helper_match_allowed() -> None:
+    allowed = """\
+def merge_flat(a: Node, b: Node) -> int:
+    match a, b:
+        case Leaf(), Leaf():
+            return 1
+        case _:
+            return 2
+
+
+def merge_with_inner_helper(a: Node, b: Node) -> int:
+    match a:
+        case Leaf():
+            def inner(x: Node) -> int:
+                match x:
+                    case Leaf():
+                        return 1
+                    case _:
+                        return 2
+            return inner(b)
+        case _:
+            return 3
+"""
+    assert not list(diagnostics(allowed))

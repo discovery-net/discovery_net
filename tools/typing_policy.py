@@ -6,6 +6,7 @@ Detects five anti-patterns in non-test Python source:
 - DN012: Bare ``: object`` / ``: Any`` parameter erasure (outside dunders and ``*args``).
 - DN013: Multi-branch ``isinstance()`` dispatch chains better expressed with ``match``.
 - DN014: Two-argument ``getattr(obj, attr)`` or ``except AttributeError`` slot-probing.
+- DN015: Nested ``match`` statements in the same function scope.
 
 Each rule emits detailed guidance with examples on its first occurrence in a file and a
 concise line-level message on subsequent occurrences. Genuine untrusted I/O deserialization
@@ -77,6 +78,18 @@ _GUIDANCE: Final[dict[str, str]] = {
         "    `match`. Do not guard internal functions against `object.__new__`.\n"
         "  - For legitimate dynamic attribute reflection, add `# lint-reason: ...`."
     ),
+    "DN015": (
+        "Avoid nested `match` statements — flatten into a tuple `match` or extract a helper:\n"
+        "  - Matching two values together:\n"
+        "      match a, b:\n"
+        "          case Leaf(), Leaf(): ...\n"
+        "          case Leaf(), Branch(): ...\n"
+        "          case Branch(), Leaf(): ...\n"
+        "          case Branch(), Branch(): ...\n"
+        "          case _: raise AssertionError('unreachable')  # mypy skips tuple exhaustiveness\n"
+        "  - If static `assert_never` on both axes is needed or the inner match is independent,\n"
+        "    extract a small helper function instead of nesting `match`."
+    ),
 }
 
 _SHORT: Final[dict[str, str]] = {
@@ -94,6 +107,7 @@ _SHORT: Final[dict[str, str]] = {
         "Access attributes directly instead of `getattr()` / `except AttributeError`"
         " (or `# lint-reason:`)"
     ),
+    "DN015": "Flatten nested `match` into a tuple `match a, b:` or extract a helper function",
 }
 
 
@@ -274,6 +288,7 @@ class _Checker:
     _scopes: list[_ScopeTypes] = field(default_factory=list)
     _class_fields: list[_ScopeTypes] = field(default_factory=list)
     _seen_elif_ifs: set[int] = field(default_factory=set)
+    _match_depth: int = 0
 
     def _add(self, line: int, code: str, detail: str = "") -> None:
         if not _has_reason(line, self.reasons):
@@ -380,10 +395,13 @@ class _Checker:
             ):
                 self._add(arg.lineno, "DN012", f"parameter '{arg.arg}'")
             scope.bind(arg.arg, arg.annotation)
+        prev_match_depth = self._match_depth
+        self._match_depth = 0
         self._scopes.append(scope)
         self._check_block_dispatch(node.body)
         self._walk_children(node)
         self._scopes.pop()
+        self._match_depth = prev_match_depth
 
     def _check_compare(self, node: ast.Compare) -> None:
         operands = [node.left, *node.comparators]
@@ -451,15 +469,30 @@ class _Checker:
                     if isinstance(target, ast.Name):
                         scope.discard(target.id)
 
+    def _walk_match(self, node: ast.Match) -> None:
+        if self._match_depth > 0:
+            self._add(node.lineno, "DN015")
+        self._match_depth += 1
+        for case in node.cases:
+            self._check_block_dispatch(case.body)
+        self._walk_children(node)
+        self._match_depth -= 1
+
     def walk(self, node: ast.AST) -> None:
         match node:
             case ast.ClassDef():
+                prev_match_depth = self._match_depth
+                self._match_depth = 0
                 self._class_fields.append(self._collect_class_fields(node))
                 self._walk_children(node)
                 self._class_fields.pop()
+                self._match_depth = prev_match_depth
                 return
             case ast.FunctionDef() | ast.AsyncFunctionDef():
                 self._walk_function(node)
+                return
+            case ast.Match():
+                self._walk_match(node)
                 return
             case ast.Compare():
                 self._check_compare(node)
