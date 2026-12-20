@@ -9,6 +9,7 @@ from pathlib import Path
 
 from tools.import_policy import forbidden_imports
 from tools.state_policy import numeric_states
+from tools.typing_policy import typing_policy
 
 MAX_FUNCTION_LINES = 40
 _BROAD = {"Exception", "BaseException"}
@@ -99,6 +100,7 @@ def diagnostics(source: str, *, path: Path | None = None) -> Iterator[tuple[int,
             continue
         if node.lineno not in reasons and node.lineno - 1 not in reasons:
             yield node.lineno, "DN003 Narrow the exception or explain it with # lint-reason:"
+    yield from typing_policy(tree, reasons=reasons, path=path)
 
 
 def check_source(path: Path) -> int:
