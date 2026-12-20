@@ -21,9 +21,11 @@ _RADIX_MASK: Final[int] = (1 << _RADIX_BITS) - 1
 _MIN_ROOT_SHIFT: Final[int] = 12
 _MIN_SHIFT_CAPACITY: Final[int] = 1 << (_MIN_ROOT_SHIFT + _RADIX_BITS)
 _LONG_PATH_CHARGE_DIVISOR: Final[int] = 1024
-_DEFAULT_LIBRARY_ROOTS: Final[frozenset[str]] = frozenset({"Init", "Std"})
+_DEFAULT_LIBRARY_ROOTS: Final[frozenset[str]] = frozenset({"Init", "Std", "Mathlib"})
 _TOOLCHAIN_LIBRARY_ROOTS: Final[dict[str, frozenset[str]]] = {}
-_RESERVED_ROOTS: Final[frozenset[str]] = frozenset({"init", "std", "lean", "lake", "mathlib"})
+_RESERVED_ROOTS: Final[frozenset[str]] = frozenset(
+    {"init", "std", "lean", "lake", "mathlib", "discoveryverify"}
+)
 _SEGMENT_RE: Final = re.compile(r"[^\W\d][\w']*\Z")
 
 

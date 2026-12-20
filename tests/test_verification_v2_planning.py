@@ -621,6 +621,8 @@ def test_invalid_artifact_fields_and_duplicate_ref_in_init() -> None:
         "Lake/DSL.lean",
         "Mathlib/Algebra.lean",
         "mathlib/Algebra.lean",
+        "DiscoveryVerify.lean",
+        "discoveryverify/Checker.lean",
         "\ud800.lean",
         "Foo\n.lean",
     ],
@@ -633,8 +635,29 @@ def test_path_to_module_rejects_invalid_and_reserved_paths(bad_path: str) -> Non
 
 def test_library_reserved_and_radix_trie_primitives() -> None:
     assert is_library_module("Init", _TC) and is_library_module("Std.Data.HashMap", _TC)
-    assert not is_library_module("init.Data.Nat", _TC) and not is_library_module("Mathlib", _TC)
-    for root in ("Init", "init", "STD", "Lean", "Lake", "Mathlib", "MATHLIB"):
+    assert is_library_module("Mathlib", _TC)
+    assert is_library_module("Mathlib.Tactic.NormNum.Prime", _TC)
+    for bad_lib in (
+        "init.Data.Nat",
+        "mathlib.Foo",
+        "Lean.Meta",
+        "Lake.DSL",
+        "Aesop",
+        "Batteries.Data.List",
+        "DiscoveryVerify.Checker",
+    ):
+        assert not is_library_module(bad_lib, _TC)
+    for root in (
+        "Init",
+        "init",
+        "STD",
+        "Lean",
+        "Lake",
+        "Mathlib",
+        "MATHLIB",
+        "DiscoveryVerify",
+        "discoveryverify",
+    ):
         assert is_reserved_root(root)
     assert not is_reserved_root("MyLib")
     fids = {f"m{i}": i for i in range(40)}
@@ -751,9 +774,7 @@ def test_compilation_order_is_permutation_invariant() -> None:
 
 def test_open_imports_reserved_vs_non_reserved_and_missing_target() -> None:
     d_open = _defn("d_open", deps=("m_dep",), sources=(Source("DO.lean", b"import Unknown.Mod\n"),))
-    d_res = _defn(
-        "d_res", deps=("m_dep",), sources=(Source("DR.lean", b"import Mathlib.Tactic\n"),)
-    )
+    d_res = _defn("d_res", deps=("m_dep",), sources=(Source("DR.lean", b"import Lake.DSL\n"),))
     d_col = _defn("d_col", sources=(Source("Same.lean", b""),))
     w_col_miss = _proof("w_cm", deps=("d_col", "m_dep"), sources=(Source("same.lean", b""),))
     w_tok = _proof("w_tok", deps=("d_open",), sources=(Source("WT1.lean", b"import More.Mod\n"),))
@@ -786,6 +807,27 @@ def test_open_imports_reserved_vs_non_reserved_and_missing_target() -> None:
     )
     assert plan.extend(w_mt_ok.ref, {}, budget=_budget()) == PlanningFailure(
         Ref("m_tgt"), "missing", "missing_input", ()
+    )
+
+
+def test_pinned_library_allowed_and_discovery_verify_reserved_in_planning() -> None:
+    d_base = _defn("d_base", sources=(Source("Base.lean", b""),))
+    d_m_open = _defn(
+        "d_m_open", deps=("m_dep",), sources=(Source("DMO.lean", b"import Mathlib.Tactic\n"),)
+    )
+    d_m_ok = _defn(
+        "d_m_ok", deps=("d_base",), sources=(Source("DMOK.lean", b"import Mathlib.Tactic\n"),)
+    )
+    d_dv = _defn(
+        "d_dv", deps=("m_dep",), sources=(Source("DDV.lean", b"import DiscoveryVerify.Checker\n"),)
+    )
+    plan = Plan(VerificationContext((d_base, d_m_open, d_m_ok, d_dv)), budget=_budget())
+    assert plan.extend(d_m_open.ref, {}, budget=_budget()) == PlanningFailure(
+        Ref("m_dep"), "missing", "missing_input", ()
+    )
+    assert isinstance(plan.extend(d_m_ok.ref, {}, budget=_budget()), tuple)
+    assert plan.extend(d_dv.ref, {}, budget=_budget()) == PlanningFailure(
+        d_dv.ref, "invalid", "unsupported_import", ()
     )
 
 

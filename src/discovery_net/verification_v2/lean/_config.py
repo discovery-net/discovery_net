@@ -111,9 +111,14 @@ class LeanCheckerConfig:
             raise ValueError("lean_binary must be a non-blank valid UTF-8 path without NUL bytes")
         if self.mathlib_root is not None:
             raw_mathlib = str(self.mathlib_root)
-            if not is_clean_text(raw_mathlib) or os.pathsep in raw_mathlib:
+            if (
+                not is_clean_text(raw_mathlib)
+                or os.pathsep in raw_mathlib
+                or "\n" in raw_mathlib
+                or "\r" in raw_mathlib
+            ):
                 raise ValueError(
-                    "mathlib_root must be a non-blank UTF-8 path without NUL or pathsep characters"
+                    "mathlib_root must be a non-blank single-line UTF-8 path without NUL or pathsep"
                 )
         if (
             isinstance(self.timeout_seconds, bool)

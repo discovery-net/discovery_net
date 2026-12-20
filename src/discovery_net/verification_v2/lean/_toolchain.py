@@ -15,6 +15,7 @@ import struct
 import tempfile
 import threading
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
@@ -23,6 +24,7 @@ from ..budget import Budget
 from ..models import Incomplete
 from ._config import LeanCheckerConfig
 from ._exec import execute_bounded_process
+from ._mathlib import MATHLIB_REVISIONS, MathlibInstallation, _MathlibError, load_mathlib
 from ._paths import BUNDLE_MAGIC
 from ._runner import (
     _HostCommandSpec,
@@ -98,6 +100,11 @@ class _ToolchainInfo:
     checker_dir: Path
     checker_runner: Path
     checker_executable: Path | None
+    mathlib: MathlibInstallation | None = None
+
+    @property
+    def library_paths(self) -> tuple[Path, ...]:
+        return () if self.mathlib is None else self.mathlib.libraries
 
 
 def load_checker_source() -> bytes:
@@ -122,21 +129,30 @@ def _hash_strings(hasher: _Hasher, items: tuple[str, ...]) -> None:
 
 
 def compute_policy_fingerprint(
+    config: LeanCheckerConfig,
     *,
-    max_heartbeats: int,
-    max_rec_depth: int,
     checker_source: bytes,
     runner_policy_tag: bytes,
+    mathlib_revisions: Mapping[str, str] = MATHLIB_REVISIONS,
 ) -> bytes:
     """Computes the static 32-byte digest of semantic checker policy (zero subprocesses)."""
     hasher = hashlib.sha256(b"dn-lean-policy-v1\x00")
     _hash_bytes(hasher, BUNDLE_MAGIC)
     _hash_bytes(hasher, checker_source)
     _hash_strings(hasher, _SEMANTIC_FLAGS)
-    hasher.update(struct.pack("!QQ", max_heartbeats, max_rec_depth))
+    hasher.update(struct.pack("!QQ", config.max_heartbeats, config.max_rec_depth))
     _hash_strings(hasher, _STANDARD_AXIOMS)
     _hash_strings(hasher, _FORBIDDEN_EXTENSIONS)
     _hash_bytes(hasher, runner_policy_tag)
+    if config.mathlib_root is None:
+        hasher.update(b"\x00")
+    else:
+        hasher.update(b"\x01")
+        pairs = sorted(mathlib_revisions.items())
+        hasher.update(struct.pack("!I", len(pairs)))
+        for version, revision in pairs:
+            _hash_bytes(hasher, version.encode("utf-8"))
+            _hash_bytes(hasher, revision.encode("utf-8"))
     return hasher.digest()
 
 
@@ -184,6 +200,7 @@ class _ToolchainManager:
         "_finalizer",
         "_info",
         "_lock",
+        "_mathlib_unavailable",
         "_runner",
         "_workspace_base",
     )
@@ -205,6 +222,7 @@ class _ToolchainManager:
             preconfigured.lean if preconfigured is not None else None
         )
         self._discovery_unavailable = False
+        self._mathlib_unavailable = False
         self._info: _ToolchainInfo | None = preconfigured
         self._finalizer: weakref.finalize[[Path], _ToolchainManager] | None = None
         self._closed = False
@@ -217,15 +235,30 @@ class _ToolchainManager:
             if self._info is not None:
                 return self._info
             lean = self._ensure_discovered(budget)
+            mathlib = self._ensure_mathlib(lean.version, budget)
             checker_dir, checker_runner, exe = self._build_checker_dir(lean, budget)
             info = _ToolchainInfo(
                 lean=lean,
                 checker_dir=checker_dir,
                 checker_runner=checker_runner,
                 checker_executable=exe,
+                mathlib=mathlib,
             )
             self._info = info
             return info
+
+    def _ensure_mathlib(self, lean_version: str, budget: Budget) -> MathlibInstallation | None:
+        mathlib_root = self._config.mathlib_root
+        if mathlib_root is None:
+            return None
+        if self._mathlib_unavailable:
+            raise _ToolchainError("mathlib_unavailable")
+        try:
+            return load_mathlib(mathlib_root, lean_version, budget=budget, runner=self._runner)
+        except _MathlibError as err:
+            if err.cause == "mathlib_unavailable" and err.cacheable:
+                self._mathlib_unavailable = True
+            raise _ToolchainError(err.cause) from err
 
     def close(self) -> None:
         """Idempotently removes any owned checker build directory and marks manager closed."""

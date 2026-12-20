@@ -185,15 +185,29 @@ def _compile_one_source(
     out_olean = ctx.ws.out / module_to_rel_path(mod, ".olean")
     make_private_dir(out_olean.parent)
     lean = ctx.toolchain.lean
+    lib_paths = ctx.toolchain.library_paths
     args = _compile_args(lean.lean_exe, ctx.ws.ro_src, src.path, out_olean, ctx.config)
+    lean_entries = (
+        str(lean.libdir),
+        *(str(p) for p in lib_paths),
+        str(ctx.ws.ro_deps),
+        str(ctx.ws.ro_self),
+    )
     env = build_clean_env(
-        lean_path=os.pathsep.join((str(lean.libdir), str(ctx.ws.ro_deps), str(ctx.ws.ro_self))),
+        lean_path=os.pathsep.join(lean_entries),
         home_dir=ctx.ws.home,
         tmp_dir=ctx.ws.tmp,
     )
     mounts = _SandboxMountSpec(
         exec_path=Path(lean.lean_exe),
-        ro_paths=(lean.sysroot, lean.libdir, ctx.ws.ro_src, ctx.ws.ro_deps, ctx.ws.ro_self),
+        ro_paths=(
+            lean.sysroot,
+            lean.libdir,
+            *lib_paths,
+            ctx.ws.ro_src,
+            ctx.ws.ro_deps,
+            ctx.ws.ro_self,
+        ),
         rw_paths=(ctx.ws.out,),
         tmpfs_paths=(ctx.ws.home, ctx.ws.tmp),
     )
@@ -258,6 +272,7 @@ def _build_command(
         type_repr_path=ctx.ws.checker_work / "type_repr.txt",
         max_heartbeats=ctx.config.max_heartbeats,
         max_rec_depth=ctx.config.max_rec_depth,
+        mathlib=ctx.toolchain.mathlib is not None,
     )
     val = ctx.validated
     if val.role == "definition":
@@ -292,8 +307,9 @@ def _checker_spec(
         if tc.checker_executable is not None
         else (tc.lean.lean_exe, "--threads=1", "--run", str(tc.checker_runner), str(req_path))
     )
+    lean_entries = (str(tc.lean.libdir), str(tc.checker_dir), *(str(p) for p in tc.library_paths))
     env = build_clean_env(
-        lean_path=os.pathsep.join((str(tc.lean.libdir), str(tc.checker_dir))),
+        lean_path=os.pathsep.join(lean_entries),
         home_dir=ctx.ws.home,
         tmp_dir=ctx.ws.tmp,
         shared_lib_dir=tc.lean.libdir,
@@ -310,6 +326,7 @@ def _checker_spec(
             tc.lean.sysroot,
             tc.lean.libdir,
             tc.checker_dir,
+            *tc.library_paths,
             ctx.ws.ro_deps,
             ctx.ws.ro_self,
             ctx.ws.target_deps,
@@ -342,7 +359,10 @@ def run_kernel_checker(
     if failed is not None:
         return failed
     parsed = parse_checker_response(
-        command.io.response_path, root_dir=ctx.ws.checker_work, budget=budget
+        command.io.response_path,
+        root_dir=ctx.ws.checker_work,
+        budget=budget,
+        mathlib=ctx.toolchain.mathlib,
     )
     return parsed if isinstance(parsed, Rejected | Incomplete) else (command, parsed)
 

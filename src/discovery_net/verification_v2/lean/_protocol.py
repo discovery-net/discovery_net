@@ -13,6 +13,7 @@ from typing import Final, Literal, assert_never
 
 from ..budget import Budget
 from ..models import Incomplete, Rejected
+from ._mathlib import MathlibInstallation, missing_cached_mathlib_in_reason
 from ._paths import ProofMode, parse_bounded_json_int
 from ._workspace import _UntrustedFileError, read_untrusted_file_nofollow
 
@@ -58,6 +59,7 @@ class _CheckerIO:
     type_repr_path: Path
     max_heartbeats: int
     max_rec_depth: int
+    mathlib: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +132,7 @@ def _base_payload(
         "type_repr_out_path": str(io.type_repr_path),
         "max_heartbeats": io.max_heartbeats,
         "max_rec_depth": io.max_rec_depth,
-        "mathlib": False,
+        "mathlib": io.mathlib,
     }
 
 
@@ -176,7 +178,11 @@ def build_checker_request(command: _CheckerCommand) -> dict[str, object]:
 
 
 def parse_checker_response(
-    response_path: Path, *, root_dir: Path, budget: Budget
+    response_path: Path,
+    *,
+    root_dir: Path,
+    budget: Budget,
+    mathlib: MathlibInstallation | None = None,
 ) -> _CheckerAccepted | Rejected | Incomplete:
     """Reads and strictly validates the Lean kernel checker response JSON file."""
     try:
@@ -196,6 +202,13 @@ def parse_checker_response(
     code = parsed.get("code")
     if code == "invalid_request":
         return Incomplete("checker_protocol_error")
+    reason = parsed.get("reason")
+    if (
+        code == "invalid_module"
+        and isinstance(reason, str)
+        and missing_cached_mathlib_in_reason(reason, mathlib)
+    ):
+        return Incomplete("mathlib_unavailable")
     if isinstance(code, str) and code in _REJECTED_CODES:
         return Rejected(code)
     return Incomplete("malformed_checker_response")
