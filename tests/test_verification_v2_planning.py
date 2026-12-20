@@ -1132,3 +1132,84 @@ def test_invalid_ref_values_and_folded_name() -> None:
         with pytest.raises(ValueError, match="invalid root ref"):
             plan.extend(bad_root, {}, budget=_budget())
     assert modules_mod.folded_name("Foo") == "foo"
+
+
+# --- Group 10: Phase 1 / Phase 2 decoupling & observation overlay edge cases ---
+
+
+def _patch_structural_counters(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    counts = {"self_trie": 0, "merge": 0, "imports": 0}
+    orig_self = modules_mod.build_self_trie
+    orig_merge = modules_mod.merge_tries
+    orig_imp = imports_mod.extract_imports
+
+    def count_self(*args: object, **kwargs: object) -> object:
+        counts["self_trie"] += 1
+        return orig_self(*args, **kwargs)  # type: ignore[arg-type]
+
+    def count_merge(*args: object, **kwargs: object) -> object:
+        counts["merge"] += 1
+        return orig_merge(*args, **kwargs)  # type: ignore[arg-type]
+
+    def count_imp(*args: object, **kwargs: object) -> object:
+        counts["imports"] += 1
+        return orig_imp(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(modules_mod, "build_self_trie", count_self)
+    monkeypatch.setattr(modules_mod, "merge_tries", count_merge)
+    monkeypatch.setattr(imports_mod, "extract_imports", count_imp)
+    return counts
+
+
+def test_unrelated_rejected_on_memoized_missing_chain_skips_structural_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chain = [_defn("c0", deps=("m0",))] + [_defn(f"c{i}", deps=(f"c{i - 1}",)) for i in range(1, 5)]
+    w1, w2, unrel = _defn("w1", deps=("c4",)), _defn("w2", deps=("c4",)), _defn("unrel")
+    plan = Plan(VerificationContext((*chain, w1, w2, unrel)), budget=_budget())
+    assert plan.extend(w1.ref, {}, budget=_budget()) == PlanningFailure(
+        Ref("m0"), "missing", "missing_input", ()
+    )
+    counts = _patch_structural_counters(monkeypatch)
+    obs = {unrel.ref: _rejected(unrel.ref)}
+    assert plan.extend(w2.ref, obs, budget=_budget()) == PlanningFailure(
+        Ref("m0"), "missing", "missing_input", ()
+    )
+    assert counts["self_trie"] == 1 and counts["imports"] == 1
+    first_merges = counts["merge"]
+    assert plan.extend(w2.ref, obs, budget=_budget()) == PlanningFailure(
+        Ref("m0"), "missing", "missing_input", ()
+    )
+    assert counts["self_trie"] == 1 and counts["imports"] == 1 and counts["merge"] == first_merges
+
+
+def test_phase0_rejected_root_with_missing_branch_checks_descendants_and_single_lookup() -> None:
+    d0 = _defn("d0")
+    d1 = _defn("d1", deps=("d0", "m0"))
+    plan = Plan(VerificationContext((d0, d1)), budget=_budget())
+    bad_d0 = Observation(Ref("wrong_ref"), Checked(b"i", b"t"), ())
+    with pytest.raises(ValueError, match="mismatch"):
+        plan.extend(d1.ref, {d1.ref: _rejected(d1.ref), d0.ref: bad_d0}, budget=_budget())
+    assert plan.extend(
+        d1.ref, {d1.ref: _rejected(d1.ref), d0.ref: _rejected(d0.ref)}, budget=_budget()
+    ) == PlanningFailure(d0.ref, "invalid", "rejected_input", ())
+    counting = _CountingMapping({d1.ref: _checked(d1.ref)})
+    assert plan.extend(d1.ref, counting, budget=_budget()) == PlanningFailure(
+        Ref("m0"), "missing", "missing_input", ()
+    )
+    assert counting.lookups.get(d1.ref, 0) == 1
+
+
+def test_missing_branch_with_complete_rejected_sibling_preserves_atomicity() -> None:
+    d0, d1 = _defn("d0"), _defn("d1", deps=("d0",))
+    root = _defn("root", deps=("d1", "m_missing"))
+    plan = Plan(VerificationContext((d0, d1, root)), budget=_budget())
+    assert plan.extend(root.ref, {d0.ref: _rejected(d0.ref)}, budget=_budget()) == PlanningFailure(
+        d0.ref, "invalid", "rejected_input", ()
+    )
+    assert not plan._committed and root.ref not in plan._dag_memo
+    assert isinstance(plan.extend(d1.ref, {}, budget=_budget()), tuple)
+    assert plan.extend(root.ref, {d0.ref: _rejected(d0.ref)}, budget=_budget()) == PlanningFailure(
+        d0.ref, "invalid", "rejected_input", ()
+    )
+    assert root.ref not in plan._dag_memo
