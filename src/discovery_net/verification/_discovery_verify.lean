@@ -127,6 +127,13 @@ private def parseOptionalString (req : Json) (field : String) : Except VerifyErr
   | .ok (.str s) => return some s
   | .ok _ => throw (mkErr "invalid_request" s!"field '{field}' must be a string")
 
+private def parseOptionalBool (req : Json) (field : String) (default : Bool) :
+    Except VerifyErr Bool := do
+  match req.getObjVal? field with
+  | .error _ => return default
+  | .ok (.bool b) => return b
+  | .ok _ => throw (mkErr "invalid_request" s!"field '{field}' must be a boolean")
+
 private def parseStatementKind (req : Json) : Except VerifyErr String := do
   match req.getObjVal? "statement_kind" with
   | .error _ => return "claim"
@@ -649,7 +656,10 @@ private def readFullModuleData (path : String) :
 
 private def loadTrustedImports (req : Json) (oleans : Array OleanEntry) :
     IO (Except VerifyErr (Environment × Std.HashSet Name)) := do
-  let mathlib := (req.getObjValAs? Bool "mathlib").toOption.getD false
+  let mathlib ←
+    match parseOptionalBool req "mathlib" false with
+    | .error err => return .error err
+    | .ok b => pure b
   let mut seen : Std.HashSet Name := Std.HashSet.ofList [`Init]
   let mut imports : Array Import := #[{ module := `Init }]
   for entry in oleans do

@@ -35,6 +35,7 @@ from ._paths import (
     BundleFileKind,
     compute_instance_digest,
     folded_module_name,
+    has_reserved_root,
     module_to_rel_path,
 )
 from ._workspace import _WorkspaceDirs, set_tree_readonly, write_new_file
@@ -91,6 +92,7 @@ class _ClosurePolicy:
     expected_toolchain: str
     max_bundle_bytes: int
     max_olean_bytes: int
+    reserved_roots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,10 +165,17 @@ def stage_bundle_module(
 
 
 def _stage_modules(
-    decoded: DecodedBundle, inst_hex: str, acc: _DepAccumulator, *, is_assumption: bool = False
+    decoded: DecodedBundle,
+    inst_hex: str,
+    acc: _DepAccumulator,
+    *,
+    reserved_roots: frozenset[str] = frozenset(),
+    is_assumption: bool = False,
 ) -> None:
     meta = decoded.manifest.meta
     for mod in meta.self_order:
+        if has_reserved_root(mod, reserved_roots):
+            raise _ClosureError(Rejected("reserved_module_shadow"))
         folded = folded_module_name(mod)
         prev = acc.staged.get(folded)
         if prev is not None and (prev[0] != inst_hex or prev[1] != mod):
@@ -329,6 +338,7 @@ class _ClosureBuilder:
                     self._decoded[frame.inst_hex],
                     frame.inst_hex,
                     acc,
+                    reserved_roots=self._policy.reserved_roots,
                     is_assumption=(frame.role == "assumption"),
                 )
             else:
@@ -346,7 +356,12 @@ class _ClosureBuilder:
             frame = stack.pop()
             if frame.expanded:
                 visit_state[frame.inst_hex] = _Visit.DONE
-                _stage_modules(self._decoded[frame.inst_hex], frame.inst_hex, acc)
+                _stage_modules(
+                    self._decoded[frame.inst_hex],
+                    frame.inst_hex,
+                    acc,
+                    reserved_roots=self._policy.reserved_roots,
+                )
             else:
                 self._expand_dep(frame, visit_state, stack)
         return acc
@@ -361,6 +376,8 @@ class _ClosureBuilder:
         acc = self._walk_target_deps(meta.dep_instances, ro_deps_staged)
         target_self: list[tuple[str, Path]] = []
         for mod in meta.self_order:
+            if has_reserved_root(mod, self._policy.reserved_roots):
+                raise _ClosureError(Rejected("reserved_module_shadow"))
             if folded_module_name(mod) in acc.staged:
                 raise _ClosureError(Rejected("module_collision"))
             path = stage_bundle_module(target_decoded, mod, self._ws.target_self, use_sealed=False)

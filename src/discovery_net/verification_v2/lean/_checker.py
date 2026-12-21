@@ -1,7 +1,7 @@
 """Public Lean 4 ``ArtifactChecker`` adapter.
 
 Composes ``_config``, ``_bundle``, ``_runner``, ``_toolchain``, ``_workspace``,
-``_protocol``, ``_closure``, and ``_pipeline`` behind the
+``_protocol``, ``_closure``, ``_pipeline``, and ``_kernel`` behind the
 ``checking.backends.ArtifactChecker`` contract.
 """
 
@@ -15,13 +15,14 @@ from ..models import Incomplete, Rejected
 from ._bundle import DecodedBundle, decode_bundle
 from ._closure import _ClosureBuilder, _ClosureError, _ClosurePolicy, _StagedClosure
 from ._config import _DEFAULT_CONFIG, LeanCheckerConfig
-from ._paths import BundleError
+from ._kernel import probe_dep_mathlib_availability, run_kernel_checker
+from ._mathlib import check_mathlib_availability
+from ._paths import BundleError, has_reserved_root
 from ._pipeline import (
     _ExecutionContext,
     compile_sources,
     finalize_compile,
     finalize_replay,
-    run_kernel_checker,
     stage_decoded_self,
 )
 from ._request import _ValidatedRequest, validate_request, verify_bundle_metadata
@@ -36,6 +37,17 @@ from ._toolchain import (
     normalize_toolchain_version,
 )
 from ._workspace import _Workspace
+
+
+def _check_mathlib_preflight(
+    validated: _ValidatedRequest,
+    toolchain: _ToolchainInfo,
+    request: CheckRequest,
+    budget: Budget,
+) -> Rejected | Incomplete | None:
+    if any(has_reserved_root(mod, toolchain.reserved_roots) for mod in validated.self_order):
+        return Rejected("reserved_module_shadow")
+    return check_mathlib_availability(request.compilation_order, toolchain.mathlib, budget=budget)
 
 
 class LeanArtifactChecker:
@@ -74,8 +86,7 @@ class LeanArtifactChecker:
         )
         checker_source = load_checker_source()
         self._policy_fingerprint = compute_policy_fingerprint(
-            max_heartbeats=config.max_heartbeats,
-            max_rec_depth=config.max_rec_depth,
+            config,
             checker_source=checker_source,
             runner_policy_tag=self._runner.policy_tag,
         )
@@ -173,6 +184,7 @@ class LeanArtifactChecker:
             expected_toolchain=ctx.request.artifact.toolchain,
             max_bundle_bytes=self._config.max_bundle_bytes,
             max_olean_bytes=self._config.max_olean_bytes,
+            reserved_roots=ctx.toolchain.reserved_roots,
         )
         try:
             return _ClosureBuilder(policy, ctx.ws, budget).build(
@@ -189,6 +201,9 @@ class LeanArtifactChecker:
         toolchain = self._ensure_toolchain(request.artifact.toolchain, budget)
         if isinstance(toolchain, Incomplete):
             return toolchain
+        preflight = _check_mathlib_preflight(validated, toolchain, request, budget)
+        if preflight is not None:
+            return preflight
         with _Workspace(self._workspace_base) as ws:
             ctx = _ExecutionContext(
                 request, validated, toolchain, ws, self._config, self._policy_fingerprint
@@ -197,6 +212,14 @@ class LeanArtifactChecker:
             if isinstance(closure, Rejected | Incomplete):
                 return closure
             compiled = compile_sources(ctx, self._runner, budget)
+            if (
+                compiled == Rejected("compile_failed")
+                and closure.dep_oleans
+                and toolchain.mathlib is not None
+            ):
+                return (
+                    probe_dep_mathlib_availability(ctx, closure, self._runner, budget) or compiled
+                )
             if isinstance(compiled, Rejected | Incomplete):
                 return compiled
             checked = run_kernel_checker(ctx, closure, compiled.self_oleans, self._runner, budget)
@@ -240,6 +263,9 @@ class LeanArtifactChecker:
         toolchain = self._ensure_toolchain(request.artifact.toolchain, budget)
         if isinstance(toolchain, Incomplete):
             return toolchain
+        preflight = _check_mathlib_preflight(validated, toolchain, request, budget)
+        if preflight is not None:
+            return preflight
         with _Workspace(self._workspace_base) as ws:
             ctx = _ExecutionContext(
                 request, validated, toolchain, ws, self._config, self._policy_fingerprint

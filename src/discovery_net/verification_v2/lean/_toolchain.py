@@ -15,6 +15,7 @@ import struct
 import tempfile
 import threading
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
@@ -22,9 +23,23 @@ from typing import Final, Protocol
 from ..budget import Budget
 from ..models import Incomplete
 from ._config import LeanCheckerConfig
-from ._exec import execute_bounded_process
-from ._paths import BUNDLE_MAGIC
+from ._exec import _DEFAULT_HOST_RUNNER
+from ._mathlib import (
+    MATHLIB_SPECS,
+    MathlibInstallation,
+    PinnedMathlibSpec,
+    _MathlibError,
+    load_mathlib,
+    resolve_mathlib_spec,
+)
+from ._paths import (
+    BUNDLE_MAGIC,
+)
+from ._paths import (
+    normalize_toolchain_version as normalize_toolchain_version,
+)
 from ._runner import (
+    _HostCommandRunner,
     _HostCommandSpec,
     _ProcessExited,
     _ProcessOutcome,
@@ -98,6 +113,15 @@ class _ToolchainInfo:
     checker_dir: Path
     checker_runner: Path
     checker_executable: Path | None
+    mathlib: MathlibInstallation | None = None
+
+    @property
+    def library_paths(self) -> tuple[Path, ...]:
+        return () if self.mathlib is None else self.mathlib.libraries
+
+    @property
+    def reserved_roots(self) -> frozenset[str]:
+        return frozenset() if self.mathlib is None else self.mathlib.reserved_roots
 
 
 def load_checker_source() -> bytes:
@@ -122,32 +146,30 @@ def _hash_strings(hasher: _Hasher, items: tuple[str, ...]) -> None:
 
 
 def compute_policy_fingerprint(
+    config: LeanCheckerConfig,
     *,
-    max_heartbeats: int,
-    max_rec_depth: int,
     checker_source: bytes,
     runner_policy_tag: bytes,
+    mathlib_specs: Mapping[str, PinnedMathlibSpec] = MATHLIB_SPECS,
 ) -> bytes:
     """Computes the static 32-byte digest of semantic checker policy (zero subprocesses)."""
     hasher = hashlib.sha256(b"dn-lean-policy-v1\x00")
     _hash_bytes(hasher, BUNDLE_MAGIC)
     _hash_bytes(hasher, checker_source)
     _hash_strings(hasher, _SEMANTIC_FLAGS)
-    hasher.update(struct.pack("!QQ", max_heartbeats, max_rec_depth))
+    hasher.update(struct.pack("!QQ", config.max_heartbeats, config.max_rec_depth))
     _hash_strings(hasher, _STANDARD_AXIOMS)
     _hash_strings(hasher, _FORBIDDEN_EXTENSIONS)
     _hash_bytes(hasher, runner_policy_tag)
+    if config.mathlib_root is None:
+        hasher.update(b"\x00")
+    else:
+        norm_ver, spec = resolve_mathlib_spec(config.mathlib_version, mathlib_specs)
+        hasher.update(b"\x01")
+        _hash_bytes(hasher, norm_ver.encode("utf-8"))
+        _hash_bytes(hasher, spec.revision.encode("utf-8"))
+        _hash_strings(hasher, tuple(sorted(spec.reserved_roots)))
     return hasher.digest()
-
-
-def normalize_toolchain_version(toolchain: str) -> str:
-    """Normalizes toolchain pins like ``leanprover/lean4:v4.36.0`` to ``4.36.0``."""
-    value = toolchain.strip()
-    if ":" in value:
-        _, _, value = value.rpartition(":")
-    if value.startswith("v"):
-        value = value[1:]
-    return value
 
 
 def _outcome_stdout(outcome: _ProcessOutcome, *, fail_cause: str) -> bytes:
@@ -160,15 +182,6 @@ def _outcome_stdout(outcome: _ProcessOutcome, *, fail_cause: str) -> bytes:
         raise _ToolchainError(failed.cause)
     assert isinstance(outcome, _ProcessExited)
     return outcome.stdout
-
-
-class _HostProcessRunner:
-    """Trusted host runner for local Lean toolchain queries and checker builds."""
-
-    __slots__ = ()
-
-    def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
-        return execute_bounded_process(spec, budget=budget)
 
 
 class _ToolchainManager:
@@ -184,6 +197,7 @@ class _ToolchainManager:
         "_finalizer",
         "_info",
         "_lock",
+        "_mathlib_unavailable",
         "_runner",
         "_workspace_base",
     )
@@ -199,12 +213,13 @@ class _ToolchainManager:
         self._config = config
         self._checker_source = checker_source
         self._workspace_base = workspace_base
-        self._runner = _HostProcessRunner()
+        self._runner: _HostCommandRunner = _DEFAULT_HOST_RUNNER
         self._lock = threading.Lock()
         self._discovered: _DiscoveredLean | None = (
             preconfigured.lean if preconfigured is not None else None
         )
         self._discovery_unavailable = False
+        self._mathlib_unavailable = False
         self._info: _ToolchainInfo | None = preconfigured
         self._finalizer: weakref.finalize[[Path], _ToolchainManager] | None = None
         self._closed = False
@@ -217,15 +232,34 @@ class _ToolchainManager:
             if self._info is not None:
                 return self._info
             lean = self._ensure_discovered(budget)
+            mathlib = self._ensure_mathlib(lean.version, budget)
             checker_dir, checker_runner, exe = self._build_checker_dir(lean, budget)
             info = _ToolchainInfo(
                 lean=lean,
                 checker_dir=checker_dir,
                 checker_runner=checker_runner,
                 checker_executable=exe,
+                mathlib=mathlib,
             )
             self._info = info
             return info
+
+    def _ensure_mathlib(self, lean_version: str, budget: Budget) -> MathlibInstallation | None:
+        mathlib_root = self._config.mathlib_root
+        if mathlib_root is None:
+            return None
+        if normalize_toolchain_version(lean_version) != normalize_toolchain_version(
+            self._config.mathlib_version
+        ):
+            raise _ToolchainError("mathlib_unavailable")
+        if self._mathlib_unavailable:
+            raise _ToolchainError("mathlib_unavailable")
+        try:
+            return load_mathlib(mathlib_root, lean_version, budget=budget, runner=self._runner)
+        except _MathlibError as err:
+            if err.cause == "mathlib_unavailable" and err.cacheable:
+                self._mathlib_unavailable = True
+            raise _ToolchainError(err.cause) from err
 
     def close(self) -> None:
         """Idempotently removes any owned checker build directory and marks manager closed."""

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Final, Literal, assert_never
 
 from ..budget import Budget
-from ..models import Incomplete, Rejected
+from ..models import Incomplete
 from ._paths import ProofMode, parse_bounded_json_int
 from ._workspace import _UntrustedFileError, read_untrusted_file_nofollow
 
@@ -50,6 +50,14 @@ class _CheckerAccepted:
 
 
 @dataclass(frozen=True, slots=True)
+class _CheckerRejected:
+    """Structured rejection returned by the trusted Lean kernel checker."""
+
+    code: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class _CheckerIO:
     """Common sysroot, output paths, and kernel limits for one checker invocation."""
 
@@ -58,6 +66,7 @@ class _CheckerIO:
     type_repr_path: Path
     max_heartbeats: int
     max_rec_depth: int
+    mathlib: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +139,7 @@ def _base_payload(
         "type_repr_out_path": str(io.type_repr_path),
         "max_heartbeats": io.max_heartbeats,
         "max_rec_depth": io.max_rec_depth,
-        "mathlib": False,
+        "mathlib": io.mathlib,
     }
 
 
@@ -177,7 +186,7 @@ def build_checker_request(command: _CheckerCommand) -> dict[str, object]:
 
 def parse_checker_response(
     response_path: Path, *, root_dir: Path, budget: Budget
-) -> _CheckerAccepted | Rejected | Incomplete:
+) -> _CheckerAccepted | _CheckerRejected | Incomplete:
     """Reads and strictly validates the Lean kernel checker response JSON file."""
     try:
         raw_bytes = read_untrusted_file_nofollow(
@@ -197,5 +206,6 @@ def parse_checker_response(
     if code == "invalid_request":
         return Incomplete("checker_protocol_error")
     if isinstance(code, str) and code in _REJECTED_CODES:
-        return Rejected(code)
+        reason = parsed.get("reason")
+        return _CheckerRejected(code=code, reason=reason if isinstance(reason, str) else "")
     return Incomplete("malformed_checker_response")

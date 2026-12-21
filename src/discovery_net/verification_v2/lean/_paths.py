@@ -36,7 +36,9 @@ SEALED_SIDECAR_SPECS: Final[tuple[tuple[BundleFileKind, str], ...]] = (
     ("sealed_private", ".olean.private"),
 )
 
-_RESERVED_ROOTS: Final[frozenset[str]] = frozenset({"init", "std", "lean", "lake", "mathlib"})
+_RESERVED_ROOTS: Final[frozenset[str]] = frozenset(
+    {"init", "std", "lean", "lake", "mathlib", "discoveryverify"}
+)
 _SEGMENT_RE: Final = re.compile(r"[^\W\d][\w']*\Z")
 _KIND_SUFFIX: Final[dict[BundleFileKind, str]] = {
     "self_olean": ".olean",
@@ -91,8 +93,8 @@ def parse_bounded_json_int(token: str) -> int:
     return int(token)
 
 
-def is_valid_module_name(module: str) -> bool:
-    """Returns whether ``module`` is a valid, non-reserved Lean module name."""
+def has_valid_module_segments(module: str) -> bool:
+    """Returns whether ``module`` consists of valid dot-separated Lean segments."""
     if (
         not module
         or "\x00" in module
@@ -102,10 +104,28 @@ def is_valid_module_name(module: str) -> bool:
     ):
         return False
     segments = module.split(".")
-    for seg in segments:
-        if not seg or seg == "_" or _SEGMENT_RE.match(seg) is None:
-            return False
-    return segments[0].casefold() not in _RESERVED_ROOTS
+    return all(seg and seg != "_" and _SEGMENT_RE.match(seg) is not None for seg in segments)
+
+
+def has_reserved_root(module: str, extra_reserved: frozenset[str] = frozenset()) -> bool:
+    """Returns whether ``module``'s top-level segment falls in a reserved root namespace."""
+    root = folded_module_name(module.partition(".")[0])
+    return root in _RESERVED_ROOTS or root in extra_reserved
+
+
+def is_valid_module_name(module: str) -> bool:
+    """Returns whether ``module`` is a valid, non-reserved Lean module name."""
+    return has_valid_module_segments(module) and not has_reserved_root(module)
+
+
+def normalize_toolchain_version(toolchain: str) -> str:
+    """Normalizes toolchain pins like ``leanprover/lean4:v4.36.0`` to ``4.36.0``."""
+    value = toolchain.strip()
+    if ":" in value:
+        _, _, value = value.rpartition(":")
+    if value.startswith("v"):
+        value = value[1:]
+    return value
 
 
 def path_to_module(path: str) -> str:

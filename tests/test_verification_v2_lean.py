@@ -59,6 +59,7 @@ from discovery_net.verification_v2.lean._paths import (
 from discovery_net.verification_v2.lean._protocol import (
     _REJECTED_CODES,
     _CheckerAccepted,
+    _CheckerRejected,
     parse_checker_response,
 )
 from discovery_net.verification_v2.lean._runner import (
@@ -697,7 +698,9 @@ def test_parse_checker_response_contract(tmp_path: Path) -> None:
     for code in sorted(_REJECTED_CODES):
         p = tmp_path / f"{code}.json"
         p.write_text(json.dumps({"ok": False, "code": code, "reason": "x"}), encoding="utf-8")
-        assert parse_checker_response(p, root_dir=tmp_path, budget=_budget()) == Rejected(code)
+        assert parse_checker_response(p, root_dir=tmp_path, budget=_budget()) == _CheckerRejected(
+            code=code, reason="x"
+        )
     proto = tmp_path / "proto.json"
     proto.write_text('{"ok": false, "code": "invalid_request", "reason": "bad"}', encoding="utf-8")
     assert parse_checker_response(proto, root_dir=tmp_path, budget=_budget()) == Incomplete(
@@ -1794,9 +1797,8 @@ def test_live_duplicate_self_module_rejected(
         encoding="utf-8",
     )
     assert subprocess.run([str(tc.checker_executable), str(req_file)], check=False).returncode == 0
-    assert parse_checker_response(resp, root_dir=tmp_path, budget=_budget()) == Rejected(
-        "conflicting_module"
-    )
+    parsed_dup = parse_checker_response(resp, root_dir=tmp_path, budget=_budget())
+    assert isinstance(parsed_dup, _CheckerRejected) and parsed_dup.code == "conflicting_module"
 
 
 @requires_lean_436

@@ -894,7 +894,7 @@ def test_invalid_optional_witness_planning_failure_isolated() -> None:
     p_imp = _proof(
         "p_imp",
         target="C1",
-        sources=(_src("Imp", content=b"import Mathlib.Foo\ndef x := 1\n"),),
+        sources=(_src("Imp", content=b"import Lean.Meta\ndef x := 1\n"),),
     )
     res, chk, st = _verify_once(_req((d_shared, c1, p_good, p_col, p_cyc1, p_cyc2, p_imp), "C1"))
     assert res == AssessmentResult(AssessmentStatus.VERIFIED, (), ())
@@ -927,7 +927,7 @@ def test_case_folded_collision_preserves_checked_dependencies() -> None:
 
 def test_invalid_optional_refutation_keeps_claim_well_formed() -> None:
     c = _claim("C")
-    r_bad = _refut("r_bad", "C", sources=(_src("rb", content=b"import Mathlib.Bar\n"),))
+    r_bad = _refut("r_bad", "C", sources=(_src("rb", content=b"import Lake.DSL\n"),))
     res, chk, st = _verify_once(_req((c, r_bad), "C"))
     assert res == AssessmentResult(AssessmentStatus.WELL_FORMED, (), ())
     assert chk.compile_calls == [Ref("C")]

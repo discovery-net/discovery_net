@@ -244,7 +244,8 @@ jobs:
           DISCOVERY_NET_CI_LEAN_JOB=1 \
           DISCOVERY_NET_CGROUP_ROOT=/sys/fs/cgroup/discovery-net-ci/jobs \
           DISCOVERY_NET_LEAN_436="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" \
-          pytest -n 2 -rs tests/test_verification_v2_lean.py tests/test_verification_v2_lean_sandbox.py
+          DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" \
+          pytest -n 2 -rs tests/test_verification_v2_lean.py tests/test_verification_v2_lean_sandbox.py tests/test_verification_v2_lean_pinned_lib.py
       - name: Run CLI Lean & Mathlib verification tests
         run: DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" pytest tests/test_cli.py -k "test_cli_verify or test_mathlib"
 
