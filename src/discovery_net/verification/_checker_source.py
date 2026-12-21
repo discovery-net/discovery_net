@@ -16,7 +16,7 @@ def main (args : List String) : IO Unit :=
 def load_checker_lean_source() -> str:
     """Return the bundled Lean 4 source for the trusted kernel checker."""
     return (
-        resources.files("discovery_net.verification")
+        resources.files("discovery_net.verification_v2.lean")
         .joinpath("_discovery_verify.lean")
         .read_text(encoding="utf-8")
     )

@@ -17,6 +17,7 @@ import threading
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Final, Protocol
 
@@ -125,9 +126,12 @@ class _ToolchainInfo:
 
 
 def load_checker_source() -> bytes:
-    """Reads the bundled ``_discovery_verify.lean`` source bytes from the package tree."""
-    path = Path(__file__).resolve().parents[2] / "verification" / "_discovery_verify.lean"
-    return path.read_bytes()
+    """Reads the bundled ``_discovery_verify.lean`` source bytes via package resources."""
+    return (
+        resources.files(__package__ or "discovery_net.verification_v2.lean")
+        .joinpath("_discovery_verify.lean")
+        .read_bytes()
+    )
 
 
 class _Hasher(Protocol):
