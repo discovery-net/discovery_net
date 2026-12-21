@@ -19,15 +19,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
 
+from .._lean_syntax import HeaderError, extract_imports
 from ..budget import Budget
 from ..models import Incomplete, Source
 from ._exec import _DEFAULT_HOST_RUNNER
-from ._lean_headers import (
-    extract_all_imports as extract_all_imports,
-)
-from ._lean_headers import (
-    extract_mathlib_imports as extract_mathlib_imports,
-)
 from ._paths import (
     MAX_MANIFEST_BYTES,
     folded_module_name,
@@ -444,6 +439,28 @@ def _has_missing_transitive_olean(
         if deps is not None:
             queue.extend(dep for dep in deps if dep not in visited)
     return False
+
+
+def extract_all_imports(source: Source, *, budget: Budget) -> tuple[str, ...]:
+    """Extracts unique ordered module names imported in one Lean 4.36 source header."""
+    try:
+        return extract_imports(source, budget=budget)
+    except HeaderError:
+        return ()
+
+
+def extract_mathlib_imports(sources: tuple[Source, ...], *, budget: Budget) -> tuple[str, ...]:
+    """Extracts unique ordered ``Mathlib`` / ``Mathlib.*`` imports from Lean 4.36 headers."""
+    found: dict[str, None] = {}
+    for src in sources:
+        found.update(
+            dict.fromkeys(
+                mod
+                for mod in extract_all_imports(src, budget=budget)
+                if mod == "Mathlib" or mod.startswith("Mathlib.")
+            )
+        )
+    return tuple(found)
 
 
 def check_mathlib_availability(

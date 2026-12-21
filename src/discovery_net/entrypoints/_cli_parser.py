@@ -1,0 +1,340 @@
+"""Argument parser construction for the ``discovery-net`` CLI."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Final
+
+from discovery_net.knowledge_graph import ArtifactRef, ContributionKind, LeanRole, RelationKind
+from discovery_net.wire import parse_artifact_ref
+
+DEFAULT_COMETBFT_RPC_URL: Final[str] = "http://127.0.0.1:26657"
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    """Builds the top-level ``discovery-net`` CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="discovery-net",
+        description="Interact with a local Discovery Net node.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    _add_submit_command(commands)
+    _add_query_command(commands)
+    _add_graphql_command(commands)
+    _add_verify_command(commands)
+    return parser
+
+
+def _add_submit_command(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    submit = commands.add_parser(
+        "submit",
+        help="submit knowledge",
+        description="Submit an atomic artifact transaction through a local node.",
+    )
+    submissions = submit.add_subparsers(dest="submission", required=True)
+    _add_contribution_parser(submissions)
+    _add_relation_parser(submissions)
+
+
+def _add_contribution_parser(
+    submissions: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    contribution = submissions.add_parser(
+        "contribution", help="submit a contribution and its initial relations"
+    )
+    _add_submission_arguments(contribution)
+    contribution.add_argument(
+        "--kind",
+        required=True,
+        type=ContributionKind,
+        choices=tuple(ContributionKind),
+        help="mathematical or organizational role of the contribution",
+    )
+    contribution.add_argument("--title", required=True, help="short contribution title")
+    contribution.add_argument(
+        "--body",
+        default="",
+        help="contribution prose body (defaults to empty string when attaching source files)",
+    )
+    contribution.add_argument(
+        "--file",
+        dest="files",
+        action="append",
+        default=[],
+        type=_file_argument,
+        metavar="TARGET_PATH=LOCAL_FILE",
+        help="embed a UTF-8 source file at canonical relative POSIX path TARGET_PATH; repeatable",
+    )
+    _add_lean_submission_arguments(contribution)
+    _add_relation_attachment_arguments(contribution)
+
+
+def _add_relation_attachment_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--outgoing",
+        action="append",
+        default=[],
+        type=_relation_argument,
+        metavar="KIND:CONTRIBUTION_REF",
+        help="initial relation from this contribution; may be repeated",
+    )
+    parser.add_argument(
+        "--incoming",
+        action="append",
+        default=[],
+        type=_relation_argument,
+        metavar="KIND:CONTRIBUTION_REF",
+        help="initial relation to this contribution; may be repeated",
+    )
+
+
+def _add_lean_submission_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--lean-toolchain",
+        help="pinned Lean 4 toolchain identifier (e.g. leanprover/lean4:v4.36.0)",
+    )
+    parser.add_argument(
+        "--lean-role", type=LeanRole, choices=tuple(LeanRole), help="Lean 4 verification role"
+    )
+    parser.add_argument("--lean-entrypoint", help="canonical `.lean` file path inside --file")
+    parser.add_argument(
+        "--lean-declaration", help="target Lean declaration name inside the entrypoint module"
+    )
+    parser.add_argument(
+        "--lean-target",
+        type=_artifact_reference,
+        help="statement contribution CID proved or refuted by this artifact",
+    )
+    parser.add_argument(
+        "--lean-dependency",
+        dest="lean_dependencies",
+        action="append",
+        default=[],
+        type=_artifact_reference,
+        metavar="CONTRIBUTION_REF",
+        help="upstream Lean context/proof CID imported by this artifact; may be repeated",
+    )
+    parser.add_argument(
+        "--lean-assumption",
+        dest="lean_assumptions",
+        action="append",
+        default=[],
+        type=_artifact_reference,
+        metavar="CONTRIBUTION_REF",
+        help="upstream Lean statement CID assumed without proof; may be repeated",
+    )
+
+
+def _add_relation_parser(
+    submissions: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    relation = submissions.add_parser(
+        "relation",
+        help="submit a relation between existing contributions",
+    )
+    _add_submission_arguments(relation)
+    relation.add_argument(
+        "--kind",
+        required=True,
+        type=RelationKind,
+        choices=tuple(RelationKind),
+        help="claimed relationship between the contributions",
+    )
+    relation.add_argument(
+        "--from",
+        dest="from_contribution",
+        required=True,
+        type=_artifact_reference,
+        help="source contribution reference",
+    )
+    relation.add_argument(
+        "--to",
+        dest="to_contribution",
+        required=True,
+        type=_artifact_reference,
+        help="destination contribution reference",
+    )
+
+
+def _add_query_command(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    query = commands.add_parser(
+        "query",
+        help="query committed knowledge",
+        description="Query committed knowledge from a local Discovery Net ledger.",
+    )
+    query.add_argument(
+        "--ledger-path",
+        required=True,
+        type=Path,
+        help="path to the local SQLite artifact ledger",
+    )
+    queries = query.add_subparsers(dest="query", required=True)
+    artifact = queries.add_parser("artifact", help="get an artifact by reference")
+    artifact.add_argument("artifact_ref", type=_artifact_reference)
+    contributions = queries.add_parser("contributions", help="list contributions")
+    contributions.add_argument(
+        "--kind",
+        type=ContributionKind,
+        choices=tuple(ContributionKind),
+        help="only return contributions of this kind",
+    )
+    relations = queries.add_parser("relations", help="list contribution relations")
+    _add_relation_kind_argument(relations)
+    outgoing = queries.add_parser("outgoing-relations", help="list relations from an artifact")
+    outgoing.add_argument("artifact_ref", type=_artifact_reference)
+    _add_relation_kind_argument(outgoing)
+    incoming = queries.add_parser("incoming-relations", help="list relations to an artifact")
+    incoming.add_argument("artifact_ref", type=_artifact_reference)
+    _add_relation_kind_argument(incoming)
+    outgoing_c = queries.add_parser(
+        "outgoing-contributions", help="list contributions reached through outgoing relations"
+    )
+    _add_contribution_traversal_arguments(outgoing_c)
+    incoming_c = queries.add_parser(
+        "incoming-contributions", help="list contributions reached through incoming relations"
+    )
+    _add_contribution_traversal_arguments(incoming_c)
+
+
+def _add_graphql_command(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    graphql = commands.add_parser(
+        "graphql",
+        help="execute a GraphQL query",
+        description="Execute GraphQL against committed knowledge in a local ledger.",
+    )
+    graphql.add_argument(
+        "--ledger-path",
+        required=True,
+        type=Path,
+        help="path to the local SQLite artifact ledger",
+    )
+    graphql.add_argument("--variables", help="GraphQL variables as a JSON object")
+    graphql.add_argument(
+        "--operation-name",
+        help="operation to execute when the document contains multiple operations",
+    )
+    graphql.add_argument("document", help="GraphQL query document")
+
+
+def _add_verify_command(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    verify = commands.add_parser(
+        "verify",
+        help="verify a Lean 4 contribution in a local ledger",
+        description="Deterministically verify a committed Lean 4 contribution and its assumptions.",
+    )
+    verify.add_argument("--ledger-path", required=True, type=Path, help="local SQLite ledger path")
+    verify.add_argument(
+        "--lean-binary", default="lean", help="path to the local Lean 4 executable (default: lean)"
+    )
+    verify.add_argument(
+        "--mathlib-root",
+        type=Path,
+        help="trusted local checkout of the pinned Mathlib release with compiled Lake cache",
+    )
+    _add_verify_runtime_arguments(verify)
+    verify.add_argument("artifact_ref", type=_artifact_reference)
+
+
+def _add_verify_runtime_arguments(verify: argparse.ArgumentParser) -> None:
+    verify.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=60.0,
+        help="wall-clock timeout in seconds per Lean subprocess (default: 60.0)",
+    )
+    verify.add_argument(
+        "--total-timeout-seconds",
+        type=float,
+        default=300.0,
+        help="overall wall-clock verification budget in seconds (default: 300.0)",
+    )
+    verify.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="persistent disk cache directory for verified check bundles",
+    )
+    verify.add_argument(
+        "--mode",
+        choices=("reuse", "replay", "rebuild", "rebuild_closure"),
+        default="reuse",
+        help="cache and reproduction policy (default: reuse)",
+    )
+    verify.add_argument(
+        "--require-verified",
+        action="store_true",
+        help="exit non-zero unless status is strictly 'verified' (rejecting 'well_formed')",
+    )
+
+
+def _add_submission_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--private-key",
+        required=True,
+        type=Path,
+        help="path to an unencrypted Ed25519 PEM private key",
+    )
+    parser.add_argument(
+        "--rpc-url",
+        default=DEFAULT_COMETBFT_RPC_URL,
+        help=f"local CometBFT RPC URL (default: {DEFAULT_COMETBFT_RPC_URL})",
+    )
+
+
+def _add_relation_kind_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--kind",
+        type=RelationKind,
+        choices=tuple(RelationKind),
+        help="only return relations of this kind",
+    )
+
+
+def _add_contribution_traversal_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("artifact_ref", type=_artifact_reference)
+    parser.add_argument(
+        "--via",
+        required=True,
+        type=RelationKind,
+        choices=tuple(RelationKind),
+        help="relation kind to follow",
+    )
+    parser.add_argument(
+        "--kind",
+        type=ContributionKind,
+        choices=tuple(ContributionKind),
+        help="only return contributions of this kind",
+    )
+
+
+def _artifact_reference(value: str) -> ArtifactRef:
+    try:
+        return parse_artifact_ref(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _relation_argument(value: str) -> tuple[RelationKind, ArtifactRef]:
+    kind_value, separator, reference_value = value.partition(":")
+    if not separator:
+        raise argparse.ArgumentTypeError("relation must use KIND:CONTRIBUTION_REF")
+    try:
+        return RelationKind(kind_value), parse_artifact_ref(reference_value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _file_argument(value: str) -> tuple[str, Path]:
+    target_path, separator, local_path = value.partition("=")
+    if not separator or not target_path or not local_path:
+        raise argparse.ArgumentTypeError("file must use TARGET_PATH=LOCAL_FILE")
+    return target_path, Path(local_path)

@@ -5,11 +5,18 @@ library and reserved root policies, and maintains a persistent 16-way MSB radix
 trie with ``shared_bitmap`` pruning for fast import lookups and collision checks.
 """
 
-import re
 from dataclasses import dataclass
 from typing import Final, Literal, Self
 from unicodedata import normalize
 
+from .._lean_syntax import (
+    RESERVED_ROOTS,
+    is_valid_lean_filename,
+    is_valid_module_segment,
+)
+from .._lean_syntax import (
+    is_valid_utf8 as is_valid_utf8,
+)
 from ..budget import Budget
 from ..models import Artifact, Ref, Source
 
@@ -23,10 +30,6 @@ _MIN_SHIFT_CAPACITY: Final[int] = 1 << (_MIN_ROOT_SHIFT + _RADIX_BITS)
 _LONG_PATH_CHARGE_DIVISOR: Final[int] = 1024
 _DEFAULT_LIBRARY_ROOTS: Final[frozenset[str]] = frozenset({"Init", "Std", "Mathlib"})
 _TOOLCHAIN_LIBRARY_ROOTS: Final[dict[str, frozenset[str]]] = {}
-_RESERVED_ROOTS: Final[frozenset[str]] = frozenset(
-    {"init", "std", "lean", "lake", "mathlib", "discoveryverify"}
-)
-_SEGMENT_RE: Final = re.compile(r"[^\W\d][\w']*\Z")
 
 
 class ModuleError(Exception):
@@ -117,17 +120,6 @@ class ScopeHandle:
     open_imports: bool
 
 
-def is_valid_utf8(text: str) -> bool:
-    """Returns whether ``text`` encodes cleanly as UTF-8 (contains no lone surrogates)."""
-    if text.isascii():
-        return True
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
 def folded_name(text: str) -> str:
     """Returns canonical NFC case-folded identity for a module or path stem."""
     return text.lower() if text.isascii() else normalize("NFC", text.casefold())
@@ -142,7 +134,7 @@ def is_library_module(module: str, toolchain: str) -> bool:
 
 def is_reserved_root(root: str) -> bool:
     """Returns whether top-level segment ``root`` is reserved case-insensitively."""
-    return root.casefold() in _RESERVED_ROOTS
+    return root.casefold() in RESERVED_ROOTS
 
 
 def path_to_module(path: str) -> str:
@@ -150,16 +142,18 @@ def path_to_module(path: str) -> str:
 
     Raises:
         ModuleError: With ``invalid_artifact`` if ``path`` violates POSIX, UTF-8,
-            Lean identifier, or reserved-root rules.
+            filename-length, Lean identifier, or reserved-root rules.
     """
     if "\x00" in path or "\\" in path or not path.endswith(".lean") or not is_valid_utf8(path):
+        raise ModuleError("invalid_artifact")
+    if not is_valid_lean_filename(path):
         raise ModuleError("invalid_artifact")
     stem = path[:-5]
     if not stem or "." in stem:
         raise ModuleError("invalid_artifact")
     segments = stem.split("/")
     for seg in segments:
-        if not seg or seg == "_" or _SEGMENT_RE.match(seg) is None:
+        if not is_valid_module_segment(seg):
             raise ModuleError("invalid_artifact")
     if is_reserved_root(segments[0]):
         raise ModuleError("invalid_artifact")

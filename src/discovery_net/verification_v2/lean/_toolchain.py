@@ -8,6 +8,7 @@ subprocesses), discovers local Lean 4 toolchain paths lazily under a ``Budget``
 deterministically via ``close()`` or ``weakref.finalize``.
 """
 
+import contextlib
 import hashlib
 import os
 import re
@@ -44,6 +45,7 @@ from ._runner import (
     _HostCommandSpec,
     _ProcessExited,
     _ProcessOutcome,
+    _ProcessTimedOut,
     build_clean_env,
     map_process_outcome,
 )
@@ -79,6 +81,9 @@ _CHECKER_RUNNER_SOURCE: Final[bytes] = (
     b"import DiscoveryVerify.Checker\n\n"
     b"def main (args : List String) : IO Unit :=\n"
     b"  DiscoveryVerify.runChecker args\n"
+)
+_NATIVE_MAIN_SUFFIX: Final[bytes] = (
+    b"\ndef main (args : List String) : IO Unit := DiscoveryVerify.runChecker args\n"
 )
 _LEAN_VERSION_RE: Final = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)")
 _QUERY_TIMEOUT_SECONDS: Final[float] = 15.0
@@ -174,6 +179,17 @@ def compute_policy_fingerprint(
         _hash_bytes(hasher, spec.revision.encode("utf-8"))
         _hash_strings(hasher, tuple(sorted(spec.reserved_roots)))
     return hasher.digest()
+
+
+def _is_noexec_mount(path: Path) -> bool:
+    """Returns whether ``path`` resides on a filesystem mounted with ``ST_NOEXEC``."""
+    st_noexec: int = getattr(os, "ST_NOEXEC", 0)
+    if not st_noexec:
+        return False
+    try:
+        return bool(os.statvfs(path).f_flag & st_noexec)
+    except OSError:
+        return False
 
 
 def _outcome_stdout(outcome: _ProcessOutcome, *, fail_cause: str) -> bytes:
@@ -329,20 +345,40 @@ class _ToolchainManager:
         )
         _outcome_stdout(self._runner.run(spec, budget=budget), fail_cause="checker_build_failed")
 
+    def _verify_native_executable(
+        self, checker_dir: Path, exe_path: Path, lean: _DiscoveredLean, budget: Budget
+    ) -> bool:
+        if not exe_path.is_file() or not os.access(exe_path, os.X_OK):
+            return False
+        if _is_noexec_mount(checker_dir):
+            return False
+        env = build_clean_env(
+            lean_path=str(lean.libdir),
+            home_dir=checker_dir / "home",
+            tmp_dir=checker_dir / "tmp",
+            shared_lib_dir=lean.libdir,
+        )
+        spec = _HostCommandSpec(
+            args=(str(exe_path),),
+            cwd=checker_dir,
+            env=env,
+            timeout_seconds=min(self._config.timeout_seconds, _QUERY_TIMEOUT_SECONDS),
+            max_output_bytes=max(self._config.max_output_bytes, _MIN_BUILD_OUTPUT_BYTES),
+        )
+        outcome = self._runner.run(spec, budget=budget)
+        if isinstance(outcome, _ProcessTimedOut):
+            raise _ToolchainError("timeout")
+        return isinstance(outcome, _ProcessExited) and outcome.returncode == 0
+
     def _try_native_build(
         self, checker_dir: Path, lean: _DiscoveredLean, budget: Budget
     ) -> Path | None:
         leanc_path = lean.sysroot / "bin" / "leanc"
-        if not leanc_path.is_file():
+        if not leanc_path.is_file() or _is_noexec_mount(checker_dir):
             return None
         native_src = checker_dir / "DiscoveryVerify" / "NativeMain.lean"
-        native_code = (
-            self._checker_source
-            + b"\ndef main (args : List String) : IO Unit := DiscoveryVerify.runChecker args\n"
-        )
-        write_new_file(native_src, native_code)
-        c_file = checker_dir / "Checker.c"
-        exe_path = checker_dir / "discovery_verify_checker"
+        write_new_file(native_src, self._checker_source + _NATIVE_MAIN_SUFFIX)
+        c_file, exe_path = checker_dir / "Checker.c", checker_dir / "discovery_verify_checker"
         env = build_clean_env(
             lean_path=str(lean.libdir),
             home_dir=checker_dir / "home",
@@ -366,7 +402,11 @@ class _ToolchainManager:
             if err.cause == "timeout":
                 raise
             return None
-        return exe_path if exe_path.is_file() else None
+        if not self._verify_native_executable(checker_dir, exe_path, lean, budget):
+            with contextlib.suppress(OSError):
+                exe_path.unlink()
+            return None
+        return exe_path
 
     def _compile_checker_in_dir(
         self, checker_dir: Path, lean: _DiscoveredLean, budget: Budget

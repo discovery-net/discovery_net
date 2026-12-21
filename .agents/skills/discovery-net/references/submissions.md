@@ -50,7 +50,7 @@ If it is not visible immediately, wait and query again. Do not resubmit solely b
 
 ## Submit a Lean 4 contribution
 
-Embed inline UTF-8 source files with `--file TARGET_PATH=LOCAL_FILE` (up to 32 files, 64 KiB total UTF-8 bytes) and bind formal metadata with `--lean-*` flags. Use namespaced paths like `Topic/Proof.lean` (never reserved top-level roots `Init`, `Lean`, `Lake`, `Std`, or `DiscoveryVerify`).
+Embed inline UTF-8 source files with `--file TARGET_PATH=LOCAL_FILE` (up to 32 files, 64 KiB total UTF-8 bytes) and bind formal metadata with `--lean-*` flags. Use namespaced paths like `Topic/Proof.lean` (<= 232 UTF-8 bytes per `.lean` filename, never `_` or `_root_` segments, and never reserved top-level roots `Init`, `Lean`, `Lake`, `Std`, `Mathlib`, or `DiscoveryVerify`).
 
 Remember `ContributionKind` ↔ `LeanRole` coherence:
 
@@ -78,18 +78,20 @@ discovery-net submit contribution \
 
 ## Verify a committed Lean 4 contribution
 
-Run deterministic off-consensus verification against a local SQLite ledger. Pass `--mathlib-root` when the contribution (or its transitive closure) imports `Mathlib.*`:
+Run deterministic off-consensus verification against a local SQLite ledger. Pass `--mathlib-root` when the contribution (or its transitive closure) imports `Mathlib.*`, and optionally pass `--cache-dir` and `--mode {reuse,replay,rebuild,rebuild_closure}` for persistent replayable caching:
 
 ```bash
 discovery-net verify \
   --ledger-path /path/to/artifact-ledger.sqlite \
   --mathlib-root /path/to/mathlib4 \
+  --cache-dir /path/to/verify-cache \
+  --mode reuse \
   --require-verified \
   bafk...contribution
 ```
 
 - Without `--require-verified`, exit code `0` accepts both `verified` and `well_formed` (e.g. a valid `context`, `axiom`, or open `statement`). With `--require-verified`, exit code `0` requires strictly `verified`.
-- Always check `role`, `target`, `status`, `undischarged_assumptions`, and `reason` in the JSON response. A `verified` `refutation` exits `0` because it disproved `target`. Status `unverifiable` (exit `1`) indicates an environment/operational issue (missing Lean, missing/unpinned `--mathlib-root`, sandbox failure, or timeout).
+- Always check `role`, `target`, `status`, `open_premises`, `conflicts`, `dispute_detected`, and `reason` in the JSON response. A `verified` `refutation` exits `0` because it disproved `target`. Status `unverifiable` (exit `1`) indicates an environment/operational issue (missing Lean, missing/unpinned `--mathlib-root`, sandbox failure, uncached `--mode replay`, or timeout). Treat any non-empty `conflicts` or `dispute_detected: true` as a critical anomaly.
 
 ## Submit a relation post hoc
 

@@ -54,13 +54,10 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/discovery_net"]
-# Keep type-only drafts out of installs until there is a corresponding runtime.
-exclude = ["/src/discovery_net/verification_v2"]
 
 [tool.hatch.build.targets.sdist]
 skip-excluded-dirs = true
 exclude = [
-  "/src/discovery_net/verification_v2",
   "/.agents",
   "/.claude",
   "/deploy",

@@ -75,7 +75,7 @@ Formal links (`target`, `dependencies`, `assumptions`) live inside the signed `C
 Each `.lean` `SourceFile.path` maps directly to its Lean module name (`PrimeGap/Defs.lean` → `import PrimeGap.Defs`), preserving true "Lean in, Lean out" ergonomics:
 
 - All `files` paths must be canonical relative POSIX paths (no leading/trailing `/`, no `.` or `..`, no `\\`, no control characters, `<=255` UTF-8 bytes per segment), strictly sorted and unique.
-- When `lean is not None`, **every** `.lean` file in `files` must have valid Lean identifier path segments, be unique case-insensitively, and must not use reserved top-level roots (`Init`, `Lean`, `Lake`, `Std`, `DiscoveryVerify`, case-insensitive).
+- When `lean is not None`, **every** `.lean` file in `files` must have valid Lean identifier path segments (never `_` or `_root_`), be unique case-insensitively, and must not use reserved top-level roots (`Init`, `Lean`, `Lake`, `Std`, `Mathlib`, `DiscoveryVerify`, case-insensitive).
 - For reusable `context` and `statement` artifacts, prefer namespaced paths (e.g. `Topic/Defs.lean`, not `Main.lean`) so independent artifacts do not collide when composed. Shared `structure`/`inductive` definitions belong in `context` artifacts (which may be submitted atomically in the same `SignedTransaction`).
 
 ## Consensus Validation (`TransactionValidator`)
@@ -92,28 +92,28 @@ CometBFT ABCI transaction validation stays fast, pure, and deterministic — **n
   - Assumptions must be Lean statements. A proof target must be a Lean claim. A refutation can target a Lean claim or axiom.
 - Enforces same-transaction DAG acyclicity across `target ∪ dependencies ∪ assumptions` (else `INVALID_TRANSACTION`).
 
-## Anti-Spoofing Lean 4 Verifier (`LeanVerifier`)
+## Anti-Spoofing Lean 4 Verifier (`verification_v2`)
 
-`discovery_net.verification.LeanVerifier` runs deterministically off-consensus over committed envelopes and returns one of five statuses:
+`discovery-net verify` runs `discovery_net.verification_v2` (`LocalEngine` + `LeanArtifactChecker` + `MemoryCheckStore` or `--cache-dir` `DiskCheckStore`) deterministically off-consensus over committed envelopes and returns one of five `AssessmentStatus` values:
 
-- `verified` — a `proof` or `refutation` verified with all assumptions discharged, or a non-`axiom` `statement` discharged by an unconditionally `verified` proof.
-- `well_formed` — a `context`, `axiom`, or unproven `statement` that passed kernel replay and soundness/type-purity checks.
-- `conditional` — a sound `proof`, `refutation`, or `context` that still depends on one or more undischarged assumptions.
-- `failed` — Lean rejected compilation, kernel replay, soundness, or definitional type equality, or an assumed statement was refuted.
-- `unverifiable` — operational/environment inability (missing `lean` binary, local toolchain version mismatch, per-process timeout, overall verification budget exhausted, or unexpected OS/IO error).
+- `verified` — a `proof` or `refutation` verified with all assumptions discharged, or a non-`axiom` `claim` discharged by an unconditionally `verified` proof.
+- `well_formed` — a `definition` (`context`), `axiom`, or unproven `claim` (`statement`) that passed kernel replay and soundness/type-purity checks.
+- `conditional` — a sound `proof` or `refutation` that still depends on one or more open premises (`open_premises`).
+- `failed` — Lean rejected compilation, kernel replay, soundness, or definitional type equality, or a target/assumed statement was refuted.
+- `unverifiable` — operational/environment inability (missing `lean` binary, local toolchain version mismatch, missing/blocked OS sandbox, missing replay bundle under `--mode replay`, per-process timeout, overall verification budget exhausted, or a store `Dispute`).
 
 ### Security & Verification Guarantees
 
-1. **Toolchain & closure checks:** Requires exact match between pinned `toolchain` and local `lean --version` (else `unverifiable`), consistent toolchains across the transitive dependency/assumption/target closure, DAG acyclicity, and zero `.lean` path collisions (exact or case-insensitive) across `{self} ∪ transitive(dependencies ∪ assumptions)`.
-2. **Isolated & sandboxed compilation:** Compiles each untrusted artifact inside a separate throwaway temporary directory (disjoint from the verifier's trusted `.olean` store and checker directory) with `-D autoImplicit=false -D relaxedAutoImplicit=false`, sysroot-first `LEAN_PATH`, read-only copies of upstream `.olean`s, wall-clock + `RLIMIT_CPU` limits, process-group cleanup, an overall wall-clock verification budget, and fail-closed OS sandboxing (`sandbox-exec` on macOS, minimal-mount `bwrap` on Linux; returns `unverifiable` if no working OS sandbox is available unless `allow_unsandboxed=True` is explicitly passed) denying network access, host `$HOME` reads, and writes outside the compile directory. All trusted `.olean` files are copied with `O_NOFOLLOW` and SHA-256 verified before kernel checking.
-3. **Kernel replay without untrusted initializers.** The checker loads trusted library imports with `loadExts := false`, deserializes workspace `.olean`s via `Lean.readModuleData`, rejects forbidden extensions (`Lean.externAttr`, `Lean.Compiler.implementedByAttr`, `Lean.Compiler.CSimp.ext`, `Lean.regularInitAttr`, `Lean.builtinInitAttr`), rejects user-written `unsafe`, `opaque`/`partial`, and `.quotInfo` constants (while allowing compiler-generated `._unsafe_rec` auxiliaries only when a matching safe recursive `def` exists in the same module), rejects duplicate conflicting constants, and replays declarations through the Lean 4 kernel (`Environment.replay` at `trustLevel = 0`).
-4. **Direct kernel axiom audit:** Walks the kernel-replayed `Environment` directly (never trusting cached extension tables) to collect all transitively referenced `axiomInfo` constants. Allows only `{propext, Classical.choice, Quot.sound}` plus explicitly declared assumption declarations. Rejects `sorryAx` (except in a `statement`'s own proof body, never in its type or helper definitions), `Lean.ofReduceBool`, `Lean.trustCompiler`, and undeclared axioms.
+1. **Toolchain & closure checks:** Requires exact match between pinned `toolchain` and local `lean --version` (else `unverifiable`), consistent toolchains across the transitive dependency/assumption/target closure, DAG acyclicity, valid `<= 232`-byte `.lean` filenames (rejecting `_`, `_root_`, and reserved roots), and zero `.lean` path collisions (exact or NFC case-folded) across `{self} ∪ transitive(dependencies ∪ assumptions)`.
+2. **Isolated & fail-closed sandboxed compilation:** Compiles each untrusted artifact inside a separate throwaway `0o700` temporary directory with `-D autoImplicit=false -D relaxedAutoImplicit=false`, sysroot-first `LEAN_PATH`, read-only staged upstream `.olean`s, wall-clock + `RLIMIT_CPU` + `RLIMIT_FSIZE` limits, process-group cleanup, an overall cooperative `Budget`, and mandatory fail-closed OS sandboxing (`sandbox-exec` on macOS, minimal-mount `bwrap` + delegated cgroup v2 + `prlimit` on Linux; `discovery-net verify` always enforces `allow_unsandboxed=False`). All `.olean` files are read via `O_NOFOLLOW | O_NONBLOCK` and SHA-256 verified inside content-addressed binary replay bundles.
+3. **Kernel replay without untrusted initializers.** The bundled `_discovery_verify.lean` checker loads trusted library imports with `loadExts := false`, deserializes workspace `.olean`s via `Lean.readModuleData`, rejects forbidden extensions (`Lean.externAttr`, `Lean.Compiler.implementedByAttr`, `Lean.Compiler.CSimp.ext`, `Lean.regularInitAttr`, `Lean.builtinInitAttr`), rejects user-written `unsafe`, `opaque`/`partial`, and `.quotInfo` constants (while allowing compiler-generated `._unsafe_rec` and `ctorIdx._impl` auxiliaries only when matching safe definitions exist in the same module), rejects duplicate conflicting constants, and replays declarations through the Lean 4 kernel (`Environment.replay` at `trustLevel = 0`).
+4. **Direct kernel axiom audit:** Walks the kernel-replayed `Environment` directly (never trusting cached extension tables) to collect all transitively referenced `axiomInfo` constants. Allows only `{propext, Classical.choice, Quot.sound}` plus explicitly declared assumption declarations. Rejects `sorryAx` (except in a `claim` statement's own proof body, never in its type or helper definitions), `Lean.ofReduceBool`, `Lean.trustCompiler`, and undeclared axioms.
 5. **Statement sealing, definitional equality & kernel-checked refutation:**
-   - `statement` artifacts are verified for kernel `type : Prop` and pure types, then sealed via `Lean.writeModule` into a `.olean` containing only verified helper definitions plus `axiom <decl> : <type>`.
+   - `claim` and `axiom` statements are verified for kernel `type : Prop` and pure types, then sealed via `Lean.writeModule` into a `.olean` (plus `.olean.server`/`.olean.private` sidecars for `module` files) containing only verified helper definitions plus `axiom <decl> : <type>`.
    - `proof` targeting `A` checks symmetric kernel definitional equality (`Environment.addDeclCore` with bijective `levelParams` renaming and zero metavariables) inside a unified check environment that deduplicates identical helper definitions copied from `A` and supports post-theorem helper lemmas referencing the main theorem.
    - `refutation` targeting `A` resolves any universe-level parameters (grounding unassigned level metavariables to `Level.zero`) and verifies the constructed refutation term (`T.{ls...} → False`) directly in the Lean 4 kernel (`Environment.addDeclCore`).
-6. **Linear memoized assumption discharge & crash isolation:** Memoizes context-independent statement/proof verdicts with cycle-hit tracking (preventing exponential blowup on layered open assumptions while remaining exact on cycles) and isolates per-candidate verification errors so one bad candidate cannot crash verification of other proofs. If no candidate discharges/refutes a statement and at least one candidate was `unverifiable` (e.g., hit a timeout or environment error), the inconclusive reason is surfaced as `unverifiable` on the statement and any dependent proofs.
-7. **Lean 4 `module` system support:** When a Lean file uses the `module` header (e.g. `public theorem`), the verifier copies (`O_NOFOLLOW`), SHA-256 verifies, and loads `.olean`, `.olean.server`, and `.olean.private` via `Lean.readModuleDataParts`, auditing imports and forbidden extensions across all parts while replaying the complete kernel constants from `.olean.private`.
+6. **Stratified evaluation, persistent caching & dispute detection:** `verification_v2` evaluates fixed-point support and refutation over the deductively sliced subgraph, supports persistent disk caching (`--cache-dir`) and zero-compile independent kernel replay (`--mode replay`), isolates per-attempt candidate failures, reports proof/refutation `conflicts`, and promotes contradictory verdicts for the same `CheckKey` into non-evictable `Dispute` records surfaced via `dispute_detected: true` and `CRITICAL` logs.
+7. **Lean 4 `module` system support:** When a Lean file uses the `module` header (e.g. `public theorem`), the checker reads (`O_NOFOLLOW`), SHA-256 verifies, bundles, and replays `.olean`, `.olean.server`, and `.olean.private` via `Lean.readModuleDataParts`, auditing imports and forbidden extensions across all parts while replaying the complete kernel constants from `.olean.private`.
 
 ## Pinned Mathlib imports
 
@@ -152,7 +152,7 @@ discovery-net verify --ledger-path ./ledger.sqlite --require-verified \
   --mathlib-root ./mathlib4 --timeout-seconds 180 "$ARTIFACT_REF"
 ```
 
-In Python use `LeanVerifier(mathlib_root=Path("mathlib4"))`. Keep the checkout and
+In Python use `LeanArtifactChecker(LeanCheckerConfig(mathlib_root=Path("mathlib4")))` with `LocalEngine`. Keep the checkout and
 compiled cache under the verifier operator's control and stable for the verifier's
 lifetime. The verifier checks the Git revision and tracked changes for Mathlib and
 the dependency checkouts it loads from the Lake manifest. The compiled cache is
@@ -174,12 +174,15 @@ Submit Lean contributions with `--file TARGET_PATH=LOCAL_FILE` (repeatable) and 
 # Default mode: exits 0 for `verified` OR `well_formed` (e.g., valid context, axiom, or open conjecture)
 discovery-net verify --ledger-path ./ledger.sqlite <artifact_ref>
 
-# Strict mode: exits 0 ONLY when status is strictly `verified`
-discovery-net verify --ledger-path ./ledger.sqlite --require-verified <artifact_ref>
+# Strict mode with persistent disk cache and independent kernel replay:
+discovery-net verify --ledger-path ./ledger.sqlite --cache-dir ./verify-cache --mode reuse --require-verified <artifact_ref>
+discovery-net verify --ledger-path ./ledger.sqlite --cache-dir ./verify-cache --mode replay --require-verified <artifact_ref>
 ```
+
+The JSON response contains `artifact_ref`, `status`, `role`, `declaration`, `target`, `open_premises`, `conflicts`, `dispute_detected`, and `reason`.
 
 ### Important Rules for Autonomous Agents & CI
 
-- **Use `--require-verified` when checking whether a claim is proved:** Without `--require-verified`, an unproven open conjecture (`role: "statement"`) or `context` returns `"status": "well_formed"` with exit code `0`. With `--require-verified`, `"well_formed"` exits `1`, so only unconditionally discharged proofs, proved statements, and verified refutations exit `0`.
-- **Always inspect `role` and `target` in the JSON output:** A verified `refutation` (`role: "refutation"`, `status: "verified"`) also exits `0`—even with `--require-verified`—because the refutation proof itself succeeded, meaning `target` was **disproved**, not proved. Never infer that `target` is true solely from a `0` exit code without checking `role` and `target`.
-- **Distinguish `well_formed` / `conditional` from `unverifiable`:** `"status": "unverifiable"` (exit `1`) means verification could not complete on this machine (e.g., missing `lean`, missing/blocked OS sandbox, toolchain mismatch, or a candidate proof hit `--timeout-seconds` / `--total-timeout-seconds`). Check `reason` before treating a claim as unproven.
+- **Use `--require-verified` when checking whether a claim is proved:** Without `--require-verified`, an unproven open conjecture (`role: "statement"`) or `context` returns `"status": "well_formed"` with exit code `0`. With `--require-verified`, `"well_formed"` exits `1`, so only unconditionally discharged proofs, proved claims, and verified refutations exit `0`.
+- **Always inspect `role`, `target`, `conflicts`, and `dispute_detected` in the JSON output:** A verified `refutation` (`role: "refutation"`, `status: "verified"`) also exits `0`—even with `--require-verified`—because the refutation proof itself succeeded, meaning `target` was **disproved**, not proved. Treat any non-empty `conflicts` or `dispute_detected: true` as a high-severity alert.
+- **Distinguish `well_formed` / `conditional` from `unverifiable`:** `"status": "unverifiable"` (exit `1`) means verification could not complete on this machine (e.g., missing `lean`, missing/blocked OS sandbox, toolchain mismatch, uncached `--mode replay`, or hitting `--timeout-seconds` / `--total-timeout-seconds`). Check `reason` before treating a claim as unproven.
