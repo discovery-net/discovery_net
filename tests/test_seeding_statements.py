@@ -224,12 +224,12 @@ def test_committed_fc_packs_and_mappings_load_cleanly() -> None:
         "map-fc-sa-msc2020-l1",
         "map-fc-arxiv-msc2020-l1",
     }
-    assert len(by_id["formal-conjectures"].nodes) == 3317
-    assert len(by_id["formal-conjectures-cc-by-sa"].nodes) == 1380
-    assert len(by_id["formal-conjectures-arxiv"].nodes) == 19
-    assert len(by_id["map-fc-msc2020-l1"].edges) == 4351
-    assert len(by_id["map-fc-sa-msc2020-l1"].edges) == 1647
-    assert len(by_id["map-fc-arxiv-msc2020-l1"].edges) == 38
+    assert len(by_id["formal-conjectures"].nodes) == 1844
+    assert len(by_id["formal-conjectures-cc-by-sa"].nodes) == 938
+    assert len(by_id["formal-conjectures-arxiv"].nodes) == 2
+    assert len(by_id["map-fc-msc2020-l1"].edges) == 2366
+    assert len(by_id["map-fc-sa-msc2020-l1"].edges) == 1121
+    assert len(by_id["map-fc-arxiv-msc2020-l1"].edges) == 2
 
     fc_nodes = {n.logical_id: n for n in by_id["formal-conjectures"].nodes}
     rh = fc_nodes[LogicalId("fc:Millennium.RiemannHypothesis:RiemannHypothesis.riemannHypothesis")]
@@ -250,6 +250,11 @@ def test_committed_fc_packs_and_mappings_load_cleanly() -> None:
     assert "def collatzStep" in collatz.files[0].content
     assert "collatz_conjecture" in collatz.files[0].content
 
+    banned_re = re.compile(
+        r"\b(?:decide\s*\+\s*kernel|Lean\.ofReduceBool|Lean\.trustCompiler|"
+        r"unsafe|partial|opaque|native_decide)\b|^\s*axiom\b",
+        re.M,
+    )
     entrypoints: set[str] = set()
     for pid in ("formal-conjectures", "formal-conjectures-cc-by-sa", "formal-conjectures-arxiv"):
         for node in by_id[pid].nodes:
@@ -262,6 +267,9 @@ def test_committed_fc_packs_and_mappings_load_cleanly() -> None:
             assert "FormalConjecturesUtil" not in src
             assert "linter.style." not in src
             assert re.search(r"@\[[^\]]*\b(?:category|AMS|formal_proof)\b", src) is None
+            code = re.sub(r"--.*", "", re.sub(r"/--?[\s\S]*?-/", "", src))
+            assert banned_re.search(code) is None, node.logical_id
+            assert len(re.findall(r"\bsorry\b", code)) <= 1, node.logical_id
 
 
 def test_seed_lean_validation_rejects_bad_paths_and_roles() -> None:

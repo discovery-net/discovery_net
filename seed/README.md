@@ -13,12 +13,12 @@ Leaving seeding unset starts an empty graph. Choose packs explicitly:
 | `msc2020-l1` | `CC-BY-NC-SA-4.0` | 63 | 0 | `[]` |
 | `msc2020-l2` | `CC-BY-NC-SA-4.0` | 534 | 534 | `["msc2020-l1"]` |
 | `msc2020-l3` | `CC-BY-NC-SA-4.0` | 5,503 | 5,503 | `["msc2020-l2"]` |
-| `formal-conjectures` | `Apache-2.0 AND CC-BY-4.0` | 3,317 | 0 | `[]` |
-| `formal-conjectures-cc-by-sa` | `Apache-2.0 AND CC-BY-SA-4.0` | 1,380 | 0 | `[]` |
-| `formal-conjectures-arxiv` | `Apache-2.0 AND CC-BY-4.0` | 19 | 0 | `[]` |
-| `map-fc-msc2020-l1` | `Apache-2.0 AND CC-BY-4.0` | 0 | 4,351 | `["formal-conjectures", "msc2020-l1"]` |
-| `map-fc-sa-msc2020-l1` | `Apache-2.0 AND CC-BY-SA-4.0` | 0 | 1,647 | `["formal-conjectures-cc-by-sa", "msc2020-l1"]` |
-| `map-fc-arxiv-msc2020-l1` | `Apache-2.0 AND CC-BY-4.0` | 0 | 38 | `["formal-conjectures-arxiv", "msc2020-l1"]` |
+| `formal-conjectures` | `Apache-2.0 AND CC-BY-4.0` | 1,844 | 0 | `[]` |
+| `formal-conjectures-cc-by-sa` | `Apache-2.0 AND CC-BY-SA-4.0` | 938 | 0 | `[]` |
+| `formal-conjectures-arxiv` | `Apache-2.0 AND CC-BY-4.0` | 2 | 0 | `[]` |
+| `map-fc-msc2020-l1` | `Apache-2.0 AND CC-BY-4.0` | 0 | 2,366 | `["formal-conjectures", "msc2020-l1"]` |
+| `map-fc-sa-msc2020-l1` | `Apache-2.0 AND CC-BY-SA-4.0` | 0 | 1,121 | `["formal-conjectures-cc-by-sa", "msc2020-l1"]` |
+| `map-fc-arxiv-msc2020-l1` | `Apache-2.0 AND CC-BY-4.0` | 0 | 2 | `["formal-conjectures-arxiv", "msc2020-l1"]` |
 
 *(Formal Conjectures packs are extracted from `google-deepmind/formal-conjectures`
 commit `3858303ed9cd3f4860976abdb24055fbfd8fadd3`, retrieved `2026-12-21`.)*
@@ -87,11 +87,19 @@ CLI lands. `src/discovery_net/inspector/seed.py` is strictly the inspector's
   non-theorem `research` declarations (6), French-quoted/invalid Lean
   declaration names (280, mostly `Arxiv/«NNNN.NNNNN»` namespaces), or duplicate
   logical IDs (6) are skipped cleanly and counted in builder output.
-- **Draft status:** full Mathlib `v4.36.0` compilation across all 4,716
-  extracted statements has not yet been run (upstream targets `v4.35.0`, and
-  some statements implicitly reference `FormalConjecturesForMathlib` helpers).
-  Use `discovery-net verify --mathlib-root ./mathlib4` once the full `v4.36.0`
-  cache (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`) is provisioned.
+- **Verified `v4.36.0` subset:** All 2,784 committed statements passed
+  elaboration against `leanprover/lean4:v4.36.0` + pinned Mathlib `v4.36.0`
+  (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`) with `autoImplicit=false` and
+  `relaxedAutoImplicit=false`, confirmed their declared constant exists, and
+  passed a soundness filter rejecting `decide +kernel`, `native_decide`,
+  `Lean.ofReduceBool`, `Lean.trustCompiler`, `unsafe`, `partial`, `opaque`,
+  `axiom`, and extra `sorry`s (1,693 compile errors — mostly implicit
+  `FormalConjecturesForMathlib` helpers — 64 `missing_decl`, 26 `decide +kernel`
+  skipped, and 149 dropped by the soundness/extra-`sorry` filter).
+- Run `discovery-net verify --lean-binary <v4.36.0-lean> --mathlib-root ./mathlib4`
+  for full per-artifact OS-sandboxed kernel replay (`RiemannHypothesis`,
+  `CollatzConjecture`, `lagarias_criterion`, and `twin_primes` spot-checked
+  live as `well_formed`, plus wrong proof vs `RiemannHypothesis` as `failed`).
 
 ## Citations
 

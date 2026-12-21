@@ -595,6 +595,12 @@ def _file_skip_reason(text: str) -> str | None:
     return None
 
 
+def _has_code_sorry(raw_code: str) -> bool:
+    code = re.sub(r"/--?[\s\S]*?-/", "", raw_code)
+    code = re.sub(r"--.*", "", code)
+    return bool(re.search(r"\bsorry\b", code))
+
+
 def _collect_preamble(commands: list[_Command], target_indices: set[int]) -> dict[int, str]:
     preamble_by_idx: dict[int, str] = {}
     for idx, cmd in enumerate(commands):
@@ -602,7 +608,9 @@ def _collect_preamble(commands: list[_Command], target_indices: set[int]) -> dic
             continue
         _, _, raw_code = _extract_attr_and_code(cmd.text)
         decl_match = _DECL_HEAD_RE.match(_strip_leading_set_options(raw_code))
-        if decl_match and decl_match.group(1) in {"theorem", "lemma", "example"}:
+        if decl_match and decl_match.group(1) == "example":
+            continue
+        if decl_match and decl_match.group(1) in {"theorem", "lemma"} and _has_code_sorry(raw_code):
             continue
         if cleaned := _clean_preamble_cmd(cmd.text):
             preamble_by_idx[idx] = cleaned
