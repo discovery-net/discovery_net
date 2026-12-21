@@ -23,6 +23,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     _add_query_command(commands)
     _add_graphql_command(commands)
     _add_verify_command(commands)
+    _add_seed_command(commands)
     return parser
 
 
@@ -273,6 +274,71 @@ def _add_verify_runtime_arguments(verify: argparse.ArgumentParser) -> None:
         "--require-verified",
         action="store_true",
         help="exit non-zero unless status is strictly 'verified' (rejecting 'well_formed')",
+    )
+
+
+def _add_seed_command(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    seed = commands.add_parser(
+        "seed",
+        help="apply opt-in taxonomy seed packs",
+        description=(
+            "Load versioned seed packs and apply missing nodes and edges to a local node. "
+            "No pack is selected by default."
+        ),
+    )
+    seed.add_argument(
+        "pack_ids",
+        nargs="+",
+        metavar="PACK_ID",
+        help="seed pack ID(s) to apply (dependencies are resolved automatically)",
+    )
+    seed.add_argument(
+        "--packs-dir",
+        type=Path,
+        default=Path("seed/packs"),
+        help="directory containing seed pack folders (default: seed/packs)",
+    )
+    seed.add_argument(
+        "--rpc-url",
+        default=DEFAULT_COMETBFT_RPC_URL,
+        help=f"local CometBFT RPC URL (default: {DEFAULT_COMETBFT_RPC_URL})",
+    )
+    seed.add_argument(
+        "--ledger-path",
+        type=Path,
+        help="local SQLite ledger path for content-aware idempotent skipping",
+    )
+    key_group = seed.add_mutually_exclusive_group()
+    key_group.add_argument(
+        "--private-key",
+        type=Path,
+        help="path to an unencrypted Ed25519 PEM private key",
+    )
+    key_group.add_argument(
+        "--ephemeral-key",
+        action="store_true",
+        help="generate a one-shot Ed25519 key in memory and discard it after seeding",
+    )
+    seed.add_argument(
+        "--accept-license",
+        dest="accepted_licenses",
+        action="append",
+        default=[],
+        metavar="LICENSE_ID",
+        help="explicitly accept a non-CC0 pack license before writing to the ledger; repeatable",
+    )
+    seed.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate packs and report net-new counts without signing or broadcasting",
+    )
+    seed.add_argument(
+        "--commit-timeout-seconds",
+        type=float,
+        default=30.0,
+        help="seconds to wait for each submitted seed transaction to commit (default: 30.0)",
     )
 
 

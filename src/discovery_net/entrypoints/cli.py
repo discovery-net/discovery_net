@@ -15,6 +15,12 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints._cli_parser import build_argument_parser
+from discovery_net.entrypoints._seeding_target import (
+    CometBFTSeedTarget,
+    SeedTargetOptions,
+    check_seed_licenses,
+    count_seed_delta,
+)
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
     VerificationCliResult,
@@ -33,6 +39,7 @@ from discovery_net.knowledge_graph import (
 )
 from discovery_net.node import ArtifactLedgerSnapshot
 from discovery_net.query import KnowledgeGraphQueries
+from discovery_net.seeding import apply_seed_packs, load_seed_packs
 from discovery_net.submission import (
     ArtifactSubmitter,
     IncomingRelation,
@@ -123,6 +130,20 @@ class _VerificationOutput(BaseModel):
         )
 
 
+class _SeedOutput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    packs: tuple[str, ...]
+    licenses: tuple[str, ...]
+    dry_run: bool
+    nodes_to_submit: int
+    edges_to_submit: int
+    skipped_nodes: int
+    skipped_edges: int
+    transactions_committed: int
+    tx_hashes: tuple[str, ...]
+
+
 _argument_parser = build_argument_parser
 
 
@@ -136,10 +157,73 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return _query(parsed)
         if parsed.command == "verify":
             return _verify(parsed)
+        if parsed.command == "seed":
+            return _seed(parsed)
         return _graphql(parsed)
-    except (OSError, sqlite3.Error, TypeError, ValueError, SubmissionError) as error:
+    except (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError, SubmissionError) as error:
         _write_error(error)
         return 1
+
+
+def _seed(arguments: argparse.Namespace) -> int:
+    packs = load_seed_packs(arguments.packs_dir, arguments.pack_ids)
+    pack_ids = tuple(pack.manifest.pack_id for pack in packs)
+    licenses = tuple(dict.fromkeys(pack.manifest.license for pack in packs))
+    if arguments.dry_run:
+        nodes_to_submit, edges_to_submit, skipped_nodes, skipped_edges = count_seed_delta(
+            packs, arguments.ledger_path
+        )
+        if arguments.ledger_path is None or not arguments.ledger_path.is_file():
+            sys.stderr.write(
+                "note: --ledger-path not provided or absent; skipping existing-state dedup\n"
+            )
+        _write_output(
+            _SeedOutput(
+                packs=pack_ids,
+                licenses=licenses,
+                dry_run=True,
+                nodes_to_submit=nodes_to_submit,
+                edges_to_submit=edges_to_submit,
+                skipped_nodes=skipped_nodes,
+                skipped_edges=skipped_edges,
+                transactions_committed=0,
+                tx_hashes=(),
+            )
+        )
+        return 0
+
+    check_seed_licenses(packs, frozenset(arguments.accepted_licenses))
+    if arguments.ephemeral_key:
+        private_key = Ed25519PrivateKey.generate()
+    elif arguments.private_key is not None:
+        private_key = _load_private_key(arguments.private_key)
+    else:
+        raise ValueError("seed requires --private-key or --ephemeral-key (unless --dry-run)")
+
+    target = CometBFTSeedTarget(
+        SeedTargetOptions(
+            rpc_url=arguments.rpc_url,
+            private_key=private_key,
+            ledger_path=arguments.ledger_path,
+            commit_timeout_seconds=arguments.commit_timeout_seconds,
+        )
+    )
+    nodes_to_submit, edges_to_submit, skipped_nodes, skipped_edges = target.preview_delta(packs)
+    commits = apply_seed_packs(packs, target)
+    _write_output(
+        _SeedOutput(
+            packs=pack_ids,
+            licenses=licenses,
+            dry_run=False,
+            nodes_to_submit=nodes_to_submit,
+            edges_to_submit=edges_to_submit,
+            skipped_nodes=skipped_nodes,
+            skipped_edges=skipped_edges,
+            transactions_committed=len(commits),
+            tx_hashes=tuple(commit.tx_hash for commit in commits),
+        )
+    )
+    return 0
 
 
 def _submit_contribution(

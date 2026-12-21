@@ -9,3 +9,13 @@ class _BroadcastResponse:
 
     transaction_hash: str
     check_tx_code: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _CommittedTx:
+    """Execution outcome returned by CometBFT once a transaction commits."""
+
+    transaction_hash: str
+    height: int
+    code: int
+    log: str
