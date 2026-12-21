@@ -1,26 +1,52 @@
 # Seed Packs
 
-This directory will hold opt-in, versioned seed packs for bootstrapping a fresh
-or existing Discovery Net knowledge graph (see Issue #71).
+Opt-in, versioned taxonomy seed packs for bootstrapping a fresh or existing
+Discovery Net knowledge graph (Issue #71).
 
-## Conventions
+## Available packs (no default)
 
-- **No default pack.** Leaving seeding unset starts an empty graph; packs are
-  explicit opt-in choices (for example `arxiv-math`, `msc2020-l1`, `msc2020-l2`,
-  or `msc2020-l3`).
-- **Composable deltas.** Layered packs declare `depends_on` in their manifest
-  instead of duplicating ancestor records (for example `msc2020-l2` depends on
-  `msc2020-l1`, and `msc2020-l3` depends on `msc2020-l2`).
-- **Per-pack license isolation.** Code in this repository is Apache-2.0. Any
-  pack whose upstream taxonomy carries a different license (such as MSC2020
-  under **CC BY-NC-SA 4.0**, Mathematical Reviews/AMS and zbMATH) lives in its
-  own pack directory with its own `LICENSE` and `NOTICE` file, explicitly
-  excluded from the repository's Apache-2.0 grant.
-- **Excluded from Python distributions.** `/seed` is excluded from `sdist`
-  builds in `pyproject.toml`, and `src/discovery_net/seeding` remains excluded
-  from wheel/sdist builds until the loader and CLI land.
-- **Demo fixture separation.** `src/discovery_net/inspector/seed.py` is strictly
-  the inspector's `--demo` fixture and is unrelated to packs placed here.
+Leaving seeding unset starts an empty graph. Choose packs explicitly:
 
-No taxonomy data or loader CLI is included yet; the draft models and `SeedTarget`
-protocol live in `src/discovery_net/seeding/`.
+| Pack | License | Nodes | Edges | `depends_on` |
+|---|---|---:|---:|---|
+| `arxiv-math` | CC0 1.0 | 32 | 0 | `[]` |
+| `msc2020-l1` | CC BY-NC-SA 4.0 | 63 | 0 | `[]` |
+| `msc2020-l2` | CC BY-NC-SA 4.0 | 534 | 534 | `["msc2020-l1"]` |
+| `msc2020-l3` | CC BY-NC-SA 4.0 | 5,503 | 5,503 | `["msc2020-l2"]` |
+
+## Title and body encoding
+
+- **Titles** use `<code> · <label>` (e.g. `05Cxx · Graph theory`,
+  `math.CO · Combinatorics`) so both code and subject name match substring
+  search and the Inspector's existing `cleanTitle` badge stripping. All 534
+  MSC2020 `NNA99` catch-all nodes add ` (other)` (e.g.
+  `05C99 · Graph theory (other)`) so they remain distinct from their parent.
+- **Bodies** start with plain prose (compatible with the Inspector's Explore
+  preview, which renders paragraph 1 without `markdown-it`) and preserve
+  `\(...\)` math spans for KaTeX.
+- **Optional directive lines** appear only when present in the source:
+  - MSC2020: `**Scope exclusions:**`, `**See mainly:**`, `**See also:**`,
+    `**Classification notes:**` (with referenced MSC codes expanded to
+    `<code> (<label>)`).
+  - arXiv: `**Cross-archive alias:**` (`cs.IT`, `cs.NA`, `math-ph`, `stat.TH`).
+- **Footer:** `Source:` attribution line plus an anchored final
+  `Seed ID: <scheme>:<code>` line so idempotent loaders can match committed
+  areas without protocol changes.
+
+## License isolation
+
+Code in this repository is Apache-2.0. The `seed/packs/msc2020-*/` directories
+are **excluded from the Apache-2.0 grant** and governed by **CC BY-NC-SA 4.0**
+(see each directory's `LICENSE` and `NOTICE`; Mathematical Reviews/AMS and
+zbMATH). `/seed` is excluded from `sdist` builds in `pyproject.toml`, and
+`src/discovery_net/seeding` stays excluded from wheel/sdist builds until the
+CLI lands.
+
+`src/discovery_net/inspector/seed.py` is strictly the inspector's `--demo`
+fixture and is unrelated to packs in this directory.
+
+## Rebuilding
+
+```sh
+PYTHONPATH=src python seed/build_packs.py --msc-csv /path/to/MSC_2020.csv
+```

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "pack_id": "msc2020-l3",
+  "license": "CC-BY-NC-SA-4.0",
+  "depends_on": [
+    "msc2020-l2"
+  ]
+}
