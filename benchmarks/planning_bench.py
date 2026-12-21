@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark suite for verification_v2.planning throughput, scaling, and allocations.
+"""Benchmark suite for verification.planning throughput, scaling, and allocations.
 
 Usage:
     # 1. Run all scenarios and enforce CI-safe thresholds
@@ -39,8 +39,8 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits  # noqa: E402
-from discovery_net.verification_v2.models import (  # noqa: E402
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits  # noqa: E402
+from discovery_net.verification.models import (  # noqa: E402
     Artifact,
     Checked,
     Claim,
@@ -51,7 +51,7 @@ from discovery_net.verification_v2.models import (  # noqa: E402
     Source,
     VerificationContext,
 )
-from discovery_net.verification_v2.planning import Plan, PlanningFailure  # noqa: E402
+from discovery_net.verification.planning import Plan, PlanningFailure  # noqa: E402
 
 type ScenarioName = Literal[
     "chain_deep",
@@ -786,7 +786,7 @@ def _write_report(out_path: Path, report: BenchmarkReport) -> None:
 def _print_header(report: BenchmarkReport) -> None:
     dirty_tag = "*" if report.git_dirty else ""
     print(
-        f"=== verification_v2.planning Benchmark [{report.label}] ===\n"
+        f"=== verification.planning Benchmark [{report.label}] ===\n"
         f"Git: {report.git_branch}@{report.git_sha}{dirty_tag} | "
         f"Python {report.python_version} | {report.platform_info} | "
         f"CPUs: {report.cpu_count}\n"
@@ -954,6 +954,7 @@ def _load_matplotlib() -> Any:
     return plt
 
 
+# lint-reason: optional matplotlib Axes dependency is untyped
 def _plot_bar_panel(
     ax: Any,
     runs: Sequence[dict[str, Any]],
@@ -991,7 +992,7 @@ def plot_reports(args: argparse.Namespace) -> int:
     _plot_bar_panel(ax_ratio, runs, common, "scaling_ratio")
     ax_ratio.set_title("2N / N Scaling Ratio (lower is better)")
     ax_ratio.set_ylabel("ratio")
-    fig.suptitle("verification_v2.planning Benchmark Comparison", fontweight="bold")
+    fig.suptitle("verification.planning Benchmark Comparison", fontweight="bold")
     fig.tight_layout()
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

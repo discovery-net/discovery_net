@@ -6,7 +6,7 @@ index and SHA-256 content-addressed blob files. Active pins keep records safe
 from eviction until exit without holding file descriptors across caller blocks,
 and ``Budget`` operations are always executed outside internal store locks.
 
-Depends only on the Python standard library and ``verification_v2`` contracts.
+Depends only on the Python standard library and ``verification`` contracts.
 """
 
 import weakref

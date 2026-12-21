@@ -6,7 +6,7 @@ an exclusive ``flock`` lockfile (``.lock``), private ``0o700`` directories,
 atomic staging via ``tmp/``, streaming SHA-256 verification reads under a
 ``Budget``, and startup orphan sweeping.
 
-Depends only on the Python standard library and ``verification_v2`` contracts.
+Depends only on the Python standard library and ``verification`` contracts.
 """
 
 import errno

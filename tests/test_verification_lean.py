@@ -1,4 +1,4 @@
-"""Unit, fuzz, mock-runner, isolation, and live Lean 4.36.0 tests for verification_v2.lean."""
+"""Unit, fuzz, mock-runner, isolation, and live Lean 4.36.0 tests for verification.lean."""
 
 import ast
 import hashlib
@@ -19,33 +19,33 @@ from pathlib import Path
 
 import pytest
 
-from discovery_net.verification_v2._lean_syntax import MAX_LEAN_FILENAME_BYTES
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
-from discovery_net.verification_v2.checking import open_session
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification._lean_syntax import MAX_LEAN_FILENAME_BYTES
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification.checking import open_session
+from discovery_net.verification.checking.backends import (
     Binding,
     Bundle,
     CheckedBundle,
     CheckRequest,
 )
-from discovery_net.verification_v2.lean import (
+from discovery_net.verification.lean import (
     LeanArtifactChecker,
     LeanCheckerConfig,
     SandboxConfig,
 )
-from discovery_net.verification_v2.lean._bundle import (
+from discovery_net.verification.lean._bundle import (
     BundleFileInput,
     BundleMetadata,
     decode_bundle,
     encode_bundle,
 )
-from discovery_net.verification_v2.lean._closure import (
+from discovery_net.verification.lean._closure import (
     _ClosureBuilder,
     _ClosureError,
     _ClosurePolicy,
 )
-from discovery_net.verification_v2.lean._exec import _BoundedSubprocessRunner
-from discovery_net.verification_v2.lean._paths import (
+from discovery_net.verification.lean._exec import _BoundedSubprocessRunner
+from discovery_net.verification.lean._paths import (
     BUNDLE_MAGIC,
     OLEAN_MAGIC,
     ArtifactRole,
@@ -57,13 +57,13 @@ from discovery_net.verification_v2.lean._paths import (
     path_to_module,
     type_digest_prefix,
 )
-from discovery_net.verification_v2.lean._protocol import (
+from discovery_net.verification.lean._protocol import (
     _REJECTED_CODES,
     _CheckerAccepted,
     _CheckerRejected,
     parse_checker_response,
 )
-from discovery_net.verification_v2.lean._runner import (
+from discovery_net.verification.lean._runner import (
     _UNAVAILABLE_RUNNER,
     _HostCommandSpec,
     _ProcessExited,
@@ -81,14 +81,14 @@ from discovery_net.verification_v2.lean._runner import (
     build_clean_env,
     map_process_outcome,
 )
-from discovery_net.verification_v2.lean._toolchain import (
+from discovery_net.verification.lean._toolchain import (
     _DiscoveredLean,
     _ToolchainError,
     _ToolchainInfo,
     _ToolchainManager,
     normalize_toolchain_version,
 )
-from discovery_net.verification_v2.lean._workspace import (
+from discovery_net.verification.lean._workspace import (
     _UntrustedFileError,
     _Workspace,
     read_untrusted_file_nofollow,
@@ -96,7 +96,7 @@ from discovery_net.verification_v2.lean._workspace import (
     stream_type_repr_digest,
     write_new_file,
 )
-from discovery_net.verification_v2.models import (
+from discovery_net.verification.models import (
     Axiom,
     Checked,
     Claim,
@@ -108,7 +108,7 @@ from discovery_net.verification_v2.models import (
     Rejected,
     Source,
 )
-from discovery_net.verification_v2.storage import MemoryCheckStore
+from discovery_net.verification.storage import MemoryCheckStore
 
 _FAKE_FP = b"\xab" * 32
 _FAKE_FP_HEX = _FAKE_FP.hex()
@@ -1175,7 +1175,7 @@ def test_config_validation_rejects_invalid_values(kwargs: dict[str, object]) -> 
 def test_static_policy_fingerprint_and_fail_closed_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("discovery_net.verification_v2.lean._sandbox.shutil.which", lambda _n: None)
+    monkeypatch.setattr("discovery_net.verification.lean._sandbox.shutil.which", lambda _n: None)
     c1 = LeanArtifactChecker(
         LeanCheckerConfig(lean_binary="/nonexistent/lean", timeout_seconds=5.0)
     )
@@ -1216,19 +1216,19 @@ def _assert_file_imports_allowed(py_file: Path, allowed: tuple[str, ...]) -> Non
             assert all(a.name.split(".")[0] in sys.stdlib_module_names for a in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level > 0:
             res = resolve_name(
-                "." * node.level + (node.module or ""), "discovery_net.verification_v2.lean"
+                "." * node.level + (node.module or ""), "discovery_net.verification.lean"
             )
             assert any(res == p or res.startswith(p + ".") for p in allowed)
 
 
 def test_lean_import_allowlist_and_stdlib_only_isolation() -> None:
-    lean_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification_v2/lean"
+    lean_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification/lean"
     allowed = (
-        "discovery_net.verification_v2.lean",
-        "discovery_net.verification_v2._lean_syntax",
-        "discovery_net.verification_v2.models",
-        "discovery_net.verification_v2.budget",
-        "discovery_net.verification_v2.checking.backends",
+        "discovery_net.verification.lean",
+        "discovery_net.verification._lean_syntax",
+        "discovery_net.verification.models",
+        "discovery_net.verification.budget",
+        "discovery_net.verification.checking.backends",
     )
     for py_file in sorted(lean_dir.glob("*.py")):
         _assert_file_imports_allowed(py_file, allowed)
@@ -1236,13 +1236,13 @@ def test_lean_import_allowlist_and_stdlib_only_isolation() -> None:
     script = (
         "import sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
-        "import discovery_net.verification_v2\n"
-        "import discovery_net.verification_v2.lean\n"
-        "import discovery_net.verification_v2.storage\n"
+        "import discovery_net.verification\n"
+        "import discovery_net.verification.lean\n"
+        "import discovery_net.verification.storage\n"
         "bad = [m for m in sys.modules if m.startswith('discovery_net.') "
-        "and not m.startswith('discovery_net.verification_v2')]\n"
+        "and not m.startswith('discovery_net.verification')]\n"
         "assert not bad, bad\n"
-        "from discovery_net.verification_v2.lean import (\n"
+        "from discovery_net.verification.lean import (\n"
         "    LeanArtifactChecker,\n"
         "    LeanCheckerConfig,\n"
         "    SandboxConfig,\n"

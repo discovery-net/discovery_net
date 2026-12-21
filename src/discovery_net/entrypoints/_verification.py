@@ -1,4 +1,4 @@
-"""Boundary observers, lifecycle wiring, and CLI runner for ``verification_v2``.
+"""Boundary observers, lifecycle wiring, and CLI runner for ``verification``.
 
 Wraps ``ArtifactChecker`` and ``CheckStore`` with zero-pollution boundary
 observers (including a P0 ``Dispute`` and conflict ``CRITICAL`` logger), runs
@@ -21,7 +21,7 @@ from typing import Final, Literal, assert_never
 from discovery_net.entrypoints._verification_slice import RootMetadata, slice_request
 from discovery_net.indexing import KnowledgeGraphIndex
 from discovery_net.knowledge_graph import ArtifactRef, LeanRole
-from discovery_net.verification_v2 import (
+from discovery_net.verification import (
     AssessmentResult,
     AssessmentStatus,
     InvalidRequest,
@@ -33,8 +33,8 @@ from discovery_net.verification_v2 import (
     VerificationOutcome,
     VerificationRequest,
 )
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification.budget import Budget, BudgetExceeded
+from discovery_net.verification.checking.backends import (
     ArtifactChecker,
     Bundle,
     CheckedBundle,
@@ -46,9 +46,9 @@ from discovery_net.verification_v2.checking.backends import (
     Record,
     ReplayResult,
 )
-from discovery_net.verification_v2.lean import LeanArtifactChecker, LeanCheckerConfig
-from discovery_net.verification_v2.models import Checked, Incomplete, Rejected
-from discovery_net.verification_v2.storage import DiskCheckStore, MemoryCheckStore
+from discovery_net.verification.lean import LeanArtifactChecker, LeanCheckerConfig
+from discovery_net.verification.models import Checked, Incomplete, Rejected
+from discovery_net.verification.storage import DiskCheckStore, MemoryCheckStore
 
 _LOGGER: Final = logging.getLogger("discovery_net.entrypoints.verification")
 _DEFAULT_CACHE_MAX_BYTES: Final[int] = 1024 * 1024 * 1024
@@ -426,7 +426,7 @@ def _run_engine_verify(
 def verify_ledger_artifact(
     artifact_ref: ArtifactRef, index: KnowledgeGraphIndex, options: VerificationCliOptions
 ) -> VerificationCliResult:
-    """Verifies a committed Lean contribution from ``index`` using ``verification_v2``."""
+    """Verifies a committed Lean contribution from ``index`` using ``verification``."""
     t0 = monotonic()
     built = build_verification_request(artifact_ref, index)
     if isinstance(built, VerificationCliResult):

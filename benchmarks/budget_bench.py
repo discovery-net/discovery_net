@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Microbenchmark suite for verification_v2.budget throughput, latency, and allocations.
+"""Microbenchmark suite for verification.budget throughput, latency, and allocations.
 
 Usage:
     # 1. Run all scenarios and enforce CI-safe thresholds
@@ -39,7 +39,7 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits  # noqa: E402
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits  # noqa: E402
 
 type ScenarioName = Literal[
     "charge_flat",
@@ -427,7 +427,7 @@ def _write_report(out_path: Path, report: BenchmarkReport) -> None:
 def _print_header(report: BenchmarkReport) -> None:
     dirty_tag = "*" if report.git_dirty else ""
     print(
-        f"=== verification_v2.budget Benchmark [{report.label}] ===\n"
+        f"=== verification.budget Benchmark [{report.label}] ===\n"
         f"Git: {report.git_branch}@{report.git_sha}{dirty_tag} | "
         f"Python {report.python_version} | {report.platform_info} | "
         f"CPUs: {report.cpu_count}\n"
@@ -600,6 +600,7 @@ def _load_matplotlib() -> Any:
     return plt
 
 
+# lint-reason: optional matplotlib Axes dependency is untyped
 def _plot_bar_panel(
     ax: Any,
     runs: Sequence[dict[str, Any]],
@@ -638,7 +639,7 @@ def plot_reports(args: argparse.Namespace) -> int:
     _plot_bar_panel(ax_ops, runs, common, "ops_per_sec")
     ax_ops.set_title("Throughput (Mops/s, higher is better)")
     ax_ops.set_ylabel("Mops / s")
-    fig.suptitle("verification_v2.budget Benchmark Comparison", fontweight="bold")
+    fig.suptitle("verification.budget Benchmark Comparison", fontweight="bold")
     fig.tight_layout()
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

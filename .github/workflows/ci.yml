@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
 
           INTEGRATION_RE='^(localnet/cometbft/|src/discovery_net/(node|wire|submission)/|tests/integration/|tests/runtime_test_support\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
-          LEAN_RE='^(src/discovery_net/(verification_v2|knowledge_graph)/|src/discovery_net/entrypoints/(cli|_cli_parser|_verification.*)\.py|tests/test_verification_v2_lean.*\.py|tests/test_cli\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
+          LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|src/discovery_net/entrypoints/(cli|_cli_parser|_verification.*)\.py|tests/test_verification_lean.*\.py|tests/test_cli\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
           GCP_RE='^(deploy/|localnet/|pyproject\.toml|\.github/workflows/ci\.yml)'
           DOCKER_RE='^(localnet/|deploy/|src/discovery_net/node/|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
 
@@ -230,7 +230,7 @@ jobs:
           lake exe cache get Mathlib.Tactic.NormNum.Prime
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e '.[dev]' pytest-xdist
-      - name: Run verification_v2.lean sandboxed verifier tests in parallel
+      - name: Run verification.lean sandboxed verifier tests in parallel
         run: |
           set -euo pipefail
           echo "$$" | sudo tee /sys/fs/cgroup/discovery-net-ci/runner/cgroup.procs >/dev/null
@@ -238,7 +238,7 @@ jobs:
           DISCOVERY_NET_CGROUP_ROOT=/sys/fs/cgroup/discovery-net-ci/jobs \
           DISCOVERY_NET_LEAN_436="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" \
           DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" \
-          pytest -n 2 -rs tests/test_verification_v2_lean.py tests/test_verification_v2_lean_sandbox.py tests/test_verification_v2_lean_pinned_lib.py
+          pytest -n 2 -rs tests/test_verification_lean.py tests/test_verification_lean_sandbox.py tests/test_verification_lean_pinned_lib.py
       - name: Run CLI Lean & Mathlib verification tests
         run: |
           set -euo pipefail

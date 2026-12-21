@@ -6,7 +6,7 @@ replay blobs), both retaining conclusive ``Record`` values and terminal,
 non-evictable ``Dispute`` markers keyed by ``CheckKey``.
 
 Store implementations are pure key-value vaults keyed by ``CheckKey``; they
-depend only on the standard library and ``verification_v2`` contracts.
+depend only on the standard library and ``verification`` contracts.
 """
 
 from ._disk import DiskCheckStore

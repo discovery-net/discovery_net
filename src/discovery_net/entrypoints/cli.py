@@ -40,7 +40,7 @@ from discovery_net.submission import (
     SubmissionError,
     SubmissionReceipt,
 )
-from discovery_net.verification_v2 import AssessmentStatus
+from discovery_net.verification import AssessmentStatus
 from discovery_net.wire import PayloadType
 
 

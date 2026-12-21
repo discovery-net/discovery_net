@@ -4,7 +4,7 @@ Keeps all ``Budget`` hashing, verification, and staging I/O outside ``_DiskState
 while keeping every SQLite mutation and post-commit blob unlink strictly inside the lock
 to prevent ABA unlinks of newly published content-addressed blobs.
 
-Depends only on the Python standard library and ``verification_v2`` contracts.
+Depends only on the Python standard library and ``verification`` contracts.
 """
 
 import os

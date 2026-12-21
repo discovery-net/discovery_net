@@ -1,4 +1,4 @@
-"""Tests for verification_v2.storage.DiskCheckStore durability, security, and integration."""
+"""Tests for verification.storage.DiskCheckStore durability, security, and integration."""
 
 import gc
 import hashlib
@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from discovery_net.verification_v2 import (
+from discovery_net.verification import (
     AssessmentResult,
     AssessmentStatus,
     Claim,
@@ -30,9 +30,9 @@ from discovery_net.verification_v2 import (
     VerificationContext,
     VerificationRequest,
 )
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded
-from discovery_net.verification_v2.checking import open_session
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification.budget import Budget, BudgetExceeded
+from discovery_net.verification.checking import open_session
+from discovery_net.verification.checking.backends import (
     Bundle,
     CheckedBundle,
     CheckKey,
@@ -41,8 +41,8 @@ from discovery_net.verification_v2.checking.backends import (
     Dispute,
     ReplayResult,
 )
-from discovery_net.verification_v2.models import Checked, Rejected
-from discovery_net.verification_v2.storage import DiskCheckStore
+from discovery_net.verification.models import Checked, Rejected
+from discovery_net.verification.storage import DiskCheckStore
 from tests.check_store_contract import CheckStoreContractTests, StoreFactory
 
 _TC = "leanprover/lean4:v4.12.0"
@@ -55,7 +55,7 @@ import types
 from pathlib import Path
 
 pkg_root = Path(sys.argv[1])
-v2_dir = pkg_root / "verification_v2"
+v2_dir = pkg_root / "verification"
 
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -117,7 +117,7 @@ for mod_name in list(sys.modules):
 _CHILD_LOCK_SCRIPT = """
 import sys
 from pathlib import Path
-from discovery_net.verification_v2.storage import DiskCheckStore
+from discovery_net.verification.storage import DiskCheckStore
 
 root = Path(sys.argv[1])
 store = DiskCheckStore(root)
@@ -1232,7 +1232,7 @@ def test_dropped_store_with_live_pin_keeps_resources_open_until_pin_gc(tmp_path:
 def test_empty_bundle_retry_respects_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import discovery_net.verification_v2.storage._disk_commit as disk_commit
+    import discovery_net.verification.storage._disk_commit as disk_commit
 
     root = tmp_path / "empty_retry"
     key = CheckKey(b"empty")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark suite for verification_v2.lean bundle codec, staging, and replay paths.
+"""Benchmark suite for verification.lean bundle codec, staging, and replay paths.
 
 Usage:
     # 1. Run all CI-safe pure-Python + mock-runner scenarios with threshold assertions
@@ -44,28 +44,28 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
-from discovery_net.verification_v2.budget import Budget, Limits  # noqa: E402
-from discovery_net.verification_v2.checking.backends import (  # noqa: E402
+from discovery_net.verification.budget import Budget, Limits  # noqa: E402
+from discovery_net.verification.checking.backends import (  # noqa: E402
     Binding,
     CheckedBundle,
     CheckRequest,
 )
-from discovery_net.verification_v2.lean import (  # noqa: E402
+from discovery_net.verification.lean import (  # noqa: E402
     LeanArtifactChecker,
     LeanCheckerConfig,
 )
-from discovery_net.verification_v2.lean._bundle import (  # noqa: E402
+from discovery_net.verification.lean._bundle import (  # noqa: E402
     BundleFileInput,
     BundleMetadata,
     decode_bundle,
     encode_bundle,
 )
-from discovery_net.verification_v2.lean._paths import (  # noqa: E402
+from discovery_net.verification.lean._paths import (  # noqa: E402
     BUNDLE_MAGIC,
     OLEAN_MAGIC,
     BundleError,
 )
-from discovery_net.verification_v2.lean._runner import (  # noqa: E402
+from discovery_net.verification.lean._runner import (  # noqa: E402
     _ProcessExited,
     _ProcessOutcome,
     _ProcessOutputExceeded,
@@ -73,16 +73,16 @@ from discovery_net.verification_v2.lean._runner import (  # noqa: E402
     _ProcessSpec,
     _ProcessTimedOut,
 )
-from discovery_net.verification_v2.lean._toolchain import (  # noqa: E402
+from discovery_net.verification.lean._toolchain import (  # noqa: E402
     _DiscoveredLean,
     _ToolchainInfo,
 )
-from discovery_net.verification_v2.lean._workspace import (  # noqa: E402
+from discovery_net.verification.lean._workspace import (  # noqa: E402
     _Workspace,
     set_tree_readonly,
     write_new_file,
 )
-from discovery_net.verification_v2.models import (  # noqa: E402
+from discovery_net.verification.models import (  # noqa: E402
     Claim,
     Definition,
     Incomplete,
@@ -851,7 +851,7 @@ def _write_report(out_path: Path, report: BenchmarkReport) -> None:
 def _print_header(report: BenchmarkReport) -> None:
     dirty_tag = "*" if report.git_dirty else ""
     print(
-        f"=== verification_v2.lean Benchmark [{report.label}] ===\n"
+        f"=== verification.lean Benchmark [{report.label}] ===\n"
         f"Git: {report.git_branch}@{report.git_sha}{dirty_tag} | "
         f"Python {report.python_version} | {report.platform_info} | CPUs: {report.cpu_count}\n"
         f"Scale: {report.scale:.2f} | Trials: {report.measured_trials} "
@@ -1112,7 +1112,7 @@ def plot_reports(args: argparse.Namespace) -> int:
     _plot_bar_panel(ax_ratio, runs, common, "scaling_ratio")
     ax_ratio.set_title("2N / N Scaling Ratio (lower is better)")
     ax_ratio.set_ylabel("ratio")
-    fig.suptitle("verification_v2.lean Benchmark Comparison", fontweight="bold")
+    fig.suptitle("verification.lean Benchmark Comparison", fontweight="bold")
     fig.tight_layout()
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

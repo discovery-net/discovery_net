@@ -1,7 +1,7 @@
-"""Pure ledger-to-``verification_v2`` conversion and fixpoint deductive slicing.
+"""Pure ledger-to-``verification`` conversion and fixpoint deductive slicing.
 
 Converts committed ``Contribution`` records from ``KnowledgeGraphIndex`` into
-immutable ``verification_v2`` graph artifacts (strictly filtering ``.lean`` files
+immutable ``verification`` graph artifacts (strictly filtering ``.lean`` files
 with verbatim UTF-8 bytes and mapping ``AXIOM`` to ``Axiom``), and slices only
 the deductively relevant subgraph via forward edges plus reverse witnesses.
 """
@@ -20,7 +20,7 @@ from discovery_net.knowledge_graph import (
     LeanSpec,
 )
 from discovery_net.knowledge_graph.grammar import validate_contribution_lean_coherence
-from discovery_net.verification_v2 import (
+from discovery_net.verification import (
     Artifact,
     Axiom,
     Claim,
@@ -45,7 +45,7 @@ class RootMetadata:
 
 
 def _convert_statement(
-    v2_ref: Ref,
+    artifact_ref: Ref,
     kind: ContributionKind,
     spec: LeanSpec,
     sources: tuple[Source, ...],
@@ -55,7 +55,7 @@ def _convert_statement(
         return None
     if kind is ContributionKind.AXIOM:
         return Axiom(
-            ref=v2_ref,
+            ref=artifact_ref,
             toolchain=spec.toolchain,
             entrypoint=spec.entrypoint,
             sources=sources,
@@ -64,7 +64,7 @@ def _convert_statement(
         )
     if kind is ContributionKind.CLAIM:
         return Claim(
-            ref=v2_ref,
+            ref=artifact_ref,
             toolchain=spec.toolchain,
             entrypoint=spec.entrypoint,
             sources=sources,
@@ -75,7 +75,7 @@ def _convert_statement(
 
 
 def _convert_witness(
-    v2_ref: Ref,
+    artifact_ref: Ref,
     kind: ContributionKind,
     spec: LeanSpec,
     sources: tuple[Source, ...],
@@ -86,7 +86,7 @@ def _convert_witness(
     assumps = tuple(Ref(item) for item in spec.assumptions)
     if kind is ContributionKind.PROOF:
         return Proof(
-            ref=v2_ref,
+            ref=artifact_ref,
             toolchain=spec.toolchain,
             entrypoint=spec.entrypoint,
             sources=sources,
@@ -97,7 +97,7 @@ def _convert_witness(
         )
     if kind is ContributionKind.COUNTEREXAMPLE and spec.target is not None:
         return Refutation(
-            ref=v2_ref,
+            ref=artifact_ref,
             toolchain=spec.toolchain,
             entrypoint=spec.entrypoint,
             sources=sources,
@@ -110,7 +110,7 @@ def _convert_witness(
 
 
 def convert_contribution(ref: ArtifactRef, contrib: Contribution) -> Artifact | None:
-    """Converts one Lean ``Contribution`` into a ``verification_v2.Artifact``."""
+    """Converts one Lean ``Contribution`` into a ``verification.Artifact``."""
     spec = contrib.lean
     if spec is None:
         return None
@@ -123,19 +123,19 @@ def convert_contribution(ref: ArtifactRef, contrib: Contribution) -> Artifact | 
         for sf in contrib.files
         if sf.path.endswith(".lean")
     )
-    v2_ref = Ref(ref)
+    artifact_ref = Ref(ref)
     deps = tuple(Ref(dep) for dep in spec.dependencies)
     if contrib.kind is ContributionKind.DEFINITION:
         return Definition(
-            ref=v2_ref,
+            ref=artifact_ref,
             toolchain=spec.toolchain,
             entrypoint=spec.entrypoint,
             sources=sources,
             dependencies=deps,
         )
     if contrib.kind in (ContributionKind.AXIOM, ContributionKind.CLAIM):
-        return _convert_statement(v2_ref, contrib.kind, spec, sources, deps)
-    return _convert_witness(v2_ref, contrib.kind, spec, sources, deps)
+        return _convert_statement(artifact_ref, contrib.kind, spec, sources, deps)
+    return _convert_witness(artifact_ref, contrib.kind, spec, sources, deps)
 
 
 def _index_reverse_witnesses(index: KnowledgeGraphIndex) -> dict[ArtifactRef, list[ArtifactRef]]:

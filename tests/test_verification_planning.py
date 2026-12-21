@@ -1,4 +1,4 @@
-"""Unit and contract tests for standalone verification_v2.planning."""
+"""Unit and contract tests for standalone verification.planning."""
 
 import ast
 import inspect
@@ -13,9 +13,9 @@ from typing import get_args, get_origin, get_type_hints
 
 import pytest
 
-from discovery_net.verification_v2 import planning
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
-from discovery_net.verification_v2.models import (
+from discovery_net.verification import planning
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification.models import (
     Artifact,
     Axiom,
     Blocked,
@@ -31,11 +31,11 @@ from discovery_net.verification_v2.models import (
     Source,
     VerificationContext,
 )
-from discovery_net.verification_v2.planning import Plan, PlannedJob, PlanningFailure
-from discovery_net.verification_v2.planning import _imports as imports_mod
-from discovery_net.verification_v2.planning import _modules as modules_mod
-from discovery_net.verification_v2.planning._imports import HeaderError, extract_imports
-from discovery_net.verification_v2.planning._modules import (
+from discovery_net.verification.planning import Plan, PlannedJob, PlanningFailure
+from discovery_net.verification.planning import _imports as imports_mod
+from discovery_net.verification.planning import _modules as modules_mod
+from discovery_net.verification.planning._imports import HeaderError, extract_imports
+from discovery_net.verification.planning._modules import (
     ModuleError,
     ModuleLayout,
     build_self_trie,

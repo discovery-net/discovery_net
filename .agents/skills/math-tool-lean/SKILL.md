@@ -5,7 +5,7 @@ description: Implement, check, package, and verify Lean 4 mathematical artifacts
 
 # Lean 4 for Discovery Net
 
-Use Lean 4 to produce machine-checked definitions, statements, proofs, and refutations that pass Discovery Net's deterministic off-consensus `verification_v2` engine (`discovery-net verify`).
+Use Lean 4 to produce machine-checked definitions, statements, proofs, and refutations that pass Discovery Net's deterministic off-consensus `verification` engine (`discovery-net verify`).
 
 ## Theorem alignment
 
@@ -16,7 +16,7 @@ Use Lean 4 to produce machine-checked definitions, statements, proofs, and refut
 
 ## Discovery Net verifier rules
 
-Contributions verified by `discovery-net verify` (`discovery_net.verification_v2` with `LeanArtifactChecker`) are compiled offline in an isolated, fail-closed OS-sandboxed throwaway workspace (`-D autoImplicit=false -D relaxedAutoImplicit=false`) and replayed through the Lean 4 kernel (`trustLevel = 0`, `loadExts = false`):
+Contributions verified by `discovery-net verify` (`discovery_net.verification` with `LeanArtifactChecker`) are compiled offline in an isolated, fail-closed OS-sandboxed throwaway workspace (`-D autoImplicit=false -D relaxedAutoImplicit=false`) and replayed through the Lean 4 kernel (`trustLevel = 0`, `loadExts = false`):
 
 - **Pinned toolchain and Mathlib:** Match the pinned Lean toolchain exactly (currently `leanprover/lean4:v4.36.0`, mapped to pinned Mathlib `v4.36.0` commit `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`). Direct external imports are restricted to `Init`, `Std`, and (when `--mathlib-root` is provisioned) `Mathlib`.
 - **ContributionKind ↔ LeanRole coherence:**

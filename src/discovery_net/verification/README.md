@@ -1,8 +1,8 @@
-# Standalone verification engine (`verification_v2`)
+# Standalone verification engine (`verification`)
 
-`discovery_net.verification_v2` is Discovery Net's standalone, stdlib-only verification engine powering `discovery-net verify`. See the [architecture diagram and rationale](https://github.com/discovery-net/discovery_net/issues/130#issuecomment-7875240142) and [behavioral specification](https://github.com/discovery-net/discovery_net/pull/135).
+`discovery_net.verification` is Discovery Net's standalone, stdlib-only verification engine powering `discovery-net verify`. See the [architecture diagram and rationale](https://github.com/discovery-net/discovery_net/issues/130#issuecomment-7875240142) and [behavioral specification](https://github.com/discovery-net/discovery_net/pull/135).
 
-A caller supplies a finite `VerificationContext` and a `root` reference (or a named `Derivation`). All ledger discovery and slicing happens before calling the engine. Every module inside `verification_v2` depends exclusively on the Python standard library and internal `verification_v2` contracts—enforced statically by `tools/import_policy.py` and verified unmocked via `python3 -I -S`.
+A caller supplies a finite `VerificationContext` and a `root` reference (or a named `Derivation`). All ledger discovery and slicing happens before calling the engine. Every module inside `verification` depends exclusively on the Python standard library and internal `verification` contracts—enforced statically by `tools/import_policy.py` and verified unmocked via `python3 -I -S`.
 
 ## Verifying a claim and checking a derivation
 

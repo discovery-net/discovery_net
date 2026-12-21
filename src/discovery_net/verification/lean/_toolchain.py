@@ -133,7 +133,7 @@ class _ToolchainInfo:
 def load_checker_source() -> bytes:
     """Reads the bundled ``_discovery_verify.lean`` source bytes via package resources."""
     return (
-        resources.files(__package__ or "discovery_net.verification_v2.lean")
+        resources.files(__package__ or "discovery_net.verification.lean")
         .joinpath("_discovery_verify.lean")
         .read_bytes()
     )
