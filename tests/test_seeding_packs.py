@@ -132,24 +132,28 @@ def test_committed_packs_counts_and_rich_encodings() -> None:
     assert len(arxiv[0].nodes) == 32
     assert len(arxiv[0].edges) == 0
     arxiv_by_id = {node.logical_id: node for node in arxiv[0].nodes}
-    assert arxiv_by_id[LogicalId("arxiv:math.NA")].title == "math.NA · Numerical Analysis"
-    assert "**Cross-archive alias:** cs.NA" in arxiv_by_id[LogicalId("arxiv:math.NA")].body
-    assert "**Cross-archive alias:** cs.IT" in arxiv_by_id[LogicalId("arxiv:math.IT")].body
-    assert "**Cross-archive alias:** math-ph" in arxiv_by_id[LogicalId("arxiv:math.MP")].body
-    assert "**Cross-archive alias:** stat.TH" in arxiv_by_id[LogicalId("arxiv:math.ST")].body
+    assert arxiv_by_id[LogicalId("arxiv:math.NA")].title == "Numerical Analysis"
+    assert "- **Classification:** `math.NA`" in arxiv_by_id[LogicalId("arxiv:math.NA")].body
+    assert "- **Cross-archive alias:** `cs.NA`" in arxiv_by_id[LogicalId("arxiv:math.NA")].body
+    assert "- **Cross-archive alias:** `cs.IT`" in arxiv_by_id[LogicalId("arxiv:math.IT")].body
+    assert "- **Cross-archive alias:** `math-ph`" in arxiv_by_id[LogicalId("arxiv:math.MP")].body
+    assert "- **Cross-archive alias:** `stat.TH`" in arxiv_by_id[LogicalId("arxiv:math.ST")].body
 
     msc = load_seed_packs(_PACKS_ROOT, ("msc2020-l3",))
     assert [pack.manifest.pack_id for pack in msc] == ["msc2020-l1", "msc2020-l2", "msc2020-l3"]
     assert [len(pack.nodes) for pack in msc] == [63, 534, 5503]
     assert [len(pack.edges) for pack in msc] == [0, 534, 5503]
     msc_by_id = {node.logical_id: node for pack in msc for node in pack.nodes}
-    assert msc_by_id[LogicalId("msc2020:05Cxx")].title == "05Cxx · Graph theory"
-    assert "**Scope exclusions:**" in msc_by_id[LogicalId("msc2020:05Cxx")].body
-    assert "68R10 (" in msc_by_id[LogicalId("msc2020:05Cxx")].body
-    assert "**See also:** 05D10 (Ramsey theory)" in msc_by_id[LogicalId("msc2020:05C55")].body
-    assert msc_by_id[LogicalId("msc2020:05C99")].title == "05C99 · Graph theory (other)"
-    assert "**See mainly:** 37Pxx (" in msc_by_id[LogicalId("msc2020:11S82")].body
+    assert msc_by_id[LogicalId("msc2020:19-XX")].title == "K-theory"
+    assert msc_by_id[LogicalId("msc2020:05Cxx")].title == "Graph theory"
+    assert "- **Classification:** `05Cxx`" in msc_by_id[LogicalId("msc2020:05Cxx")].body
+    assert "### Scope exclusions" in msc_by_id[LogicalId("msc2020:05Cxx")].body
+    assert "`68R10` (" in msc_by_id[LogicalId("msc2020:05Cxx")].body
+    assert "### See also\n\n- `05D10` — Ramsey theory" in msc_by_id[LogicalId("msc2020:05C55")].body
+    assert msc_by_id[LogicalId("msc2020:05C99")].title == "Graph theory (other)"
+    assert "### See mainly\n\n- `37Pxx` — " in msc_by_id[LogicalId("msc2020:11S82")].body
     assert msc_by_id[LogicalId("msc2020:05Cxx")].body.endswith("\nSeed ID: msc2020:05Cxx")
+    assert all("\\" not in node.title for pack in msc for node in pack.nodes)
 
 
 def test_apply_seed_packs_roundtrip_and_idempotency() -> None:

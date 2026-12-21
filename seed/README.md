@@ -16,22 +16,24 @@ Leaving seeding unset starts an empty graph. Choose packs explicitly:
 
 ## Title and body encoding
 
-- **Titles** use `<code> · <label>` (e.g. `05Cxx · Graph theory`,
-  `math.CO · Combinatorics`) so both code and subject name match substring
-  search and the Inspector's existing `cleanTitle` badge stripping. All 534
-  MSC2020 `NNA99` catch-all nodes add ` (other)` (e.g.
-  `05C99 · Graph theory (other)`) so they remain distinct from their parent.
+- **Titles** are plain human-readable names without classification prefixes
+  (e.g. `Graph theory`, `Combinatorics`, `K-theory`). Inline TeX in MSC2020
+  titles is converted to Unicode so headings render cleanly, and all 534
+  MSC2020 `NNA99` catch-all nodes add ` (other)` (e.g. `Graph theory (other)`).
 - **Bodies** start with plain prose (compatible with the Inspector's Explore
-  preview, which renders paragraph 1 without `markdown-it`) and preserve
-  `\(...\)` math spans for KaTeX.
-- **Optional directive lines** appear only when present in the source:
-  - MSC2020: `**Scope exclusions:**`, `**See mainly:**`, `**See also:**`,
-    `**Classification notes:**` (with referenced MSC codes expanded to
-    `<code> (<label>)`).
-  - arXiv: `**Cross-archive alias:**` (`cs.IT`, `cs.NA`, `math-ph`, `stat.TH`).
-- **Footer:** `Source:` attribution line plus an anchored final
-  `Seed ID: <scheme>:<code>` line so idempotent loaders can match committed
-  areas without protocol changes.
+  preview, which renders paragraph 1 without `markdown-it`), followed by a
+  Markdown metadata list:
+  - `- **Classification:** \`05Cxx\`` (or \`math.NA\`)
+  - `- **Level:** ...` and `- **Parent:** ...` (MSC2020)
+  - `- **Formal title:** ...` (only when the MSC2020 label contains `\(...\)`,
+    preserving KaTeX rendering in the body)
+  - `- **Cross-archive alias:** ...` (arXiv, when present)
+  - `- **Dataset:** ...` and `- **License:** ...`
+- **Directive sections** (`### Scope exclusions`, `### See mainly`,
+  `### See also`, `### Classification notes`) appear as bullet lists only when
+  present in MSC2020, expanding referenced codes to `` `<code>` `` + label.
+- **Footer:** an anchored final `Seed ID: <scheme>:<code>` line so idempotent
+  loaders can match committed areas without protocol changes.
 
 ## License isolation
 
