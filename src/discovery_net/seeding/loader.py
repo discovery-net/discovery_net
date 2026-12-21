@@ -6,9 +6,10 @@ and edges from ``SeedTarget.resolve_existing``, and submits net-new records in
 bounded topological chunks.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from types import MappingProxyType
 
 from discovery_net.seeding.interfaces import SeedTarget
 from discovery_net.seeding.models import (
@@ -30,9 +31,12 @@ _ESTIMATED_NODE_OVERHEAD_BYTES = 600
 
 def load_seed_pack(pack_dir: Path) -> SeedPack:
     """Loads and validates one seed pack directory (``manifest.json`` + JSONL files)."""
-    manifest = SeedManifest.model_validate_json(
-        (pack_dir / "manifest.json").read_text(encoding="utf-8")
-    )
+    if not pack_dir.is_dir():
+        raise FileNotFoundError(f"seed pack directory not found for {pack_dir.name!r}: {pack_dir}")
+    manifest_path = pack_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"missing manifest.json for seed pack {pack_dir.name!r}")
+    manifest = SeedManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
     nodes = tuple(
         SeedNode.model_validate_json(line) for line in _non_empty_lines(pack_dir / "nodes.jsonl")
     )
@@ -55,6 +59,8 @@ def load_seed_packs(packs_root: Path, pack_ids: Sequence[str]) -> tuple[SeedPack
         pack_id = pending.pop()
         if pack_id in loaded:
             continue
+        if not pack_id or Path(pack_id).name != pack_id or pack_id in {".", ".."}:
+            raise ValueError(f"invalid seed pack_id: {pack_id!r}")
         pack = load_seed_pack(packs_root / pack_id)
         if pack.manifest.pack_id != pack_id:
             raise ValueError(
@@ -83,9 +89,12 @@ def apply_seed_packs(
     """Applies missing nodes and edges from ``packs`` to ``target`` in bounded chunks.
 
     Raises:
-        RuntimeError: If ``target.submit`` returns ``SubmitRejected`` or omits a
-            newly submitted node reference.
+        ValueError: On duplicate ``logical_id`` across packs or edges referencing
+            endpoints unavailable before submission.
+        RuntimeError: If ``target.submit`` returns ``SubmitRejected``, omits a
+            newly submitted node reference, or conflicts with an existing ref.
     """
+    _validate_unique_nodes(packs)
     resolved: dict[LogicalId, Ref] = {}
     existing_edges: set[tuple[Ref, Ref]] = set()
     for pack in packs:
@@ -93,6 +102,7 @@ def apply_seed_packs(
         resolved.update(existing.nodes)
         existing_edges.update(existing.edges)
 
+    _validate_edge_availability(packs, resolved)
     commits: list[SubmitCommitted] = []
     for pack in packs:
         commits.extend(_apply_one_pack(pack, target, resolved, existing_edges))
@@ -105,36 +115,51 @@ def _apply_one_pack(
     resolved: dict[LogicalId, Ref],
     existing_edges: set[tuple[Ref, Ref]],
 ) -> list[SubmitCommitted]:
+    pack_id = pack.manifest.pack_id
     commits: list[SubmitCommitted] = []
     pending_nodes = [node for node in pack.nodes if node.logical_id not in resolved]
     for node_chunk in _chunk_nodes(pending_nodes):
-        commit = _submit_and_record(node_chunk, (), target, resolved)
+        commit = _submit_and_record(pack_id, node_chunk, (), target, resolved)
         commits.append(commit)
 
-    pending_edges = [
-        edge
-        for edge in pack.edges
-        if (resolved[edge.from_id], resolved[edge.to_id]) not in existing_edges
-    ]
+    seen_edges = set(existing_edges)
+    pending_edges: list[SeedEdge] = []
+    for edge in pack.edges:
+        pair = (resolved[edge.from_id], resolved[edge.to_id])
+        if pair in seen_edges:
+            continue
+        seen_edges.add(pair)
+        pending_edges.append(edge)
     for edge_chunk in _chunk_edges(pending_edges):
-        commit = _submit_and_record((), edge_chunk, target, resolved)
+        commit = _submit_and_record(pack_id, (), edge_chunk, target, resolved)
         existing_edges.update((resolved[edge.from_id], resolved[edge.to_id]) for edge in edge_chunk)
         commits.append(commit)
     return commits
 
 
 def _submit_and_record(
+    pack_id: str,
     nodes: tuple[SeedNode, ...],
     edges: tuple[SeedEdge, ...],
     target: SeedTarget,
     resolved: dict[LogicalId, Ref],
 ) -> SubmitCommitted:
-    result = target.submit(nodes, edges, resolved=resolved)
+    result = target.submit(nodes, edges, resolved=MappingProxyType(resolved))
     if isinstance(result, SubmitRejected):
-        raise RuntimeError(f"seed submission rejected (code {result.code}): {result.reason}")
+        raise RuntimeError(
+            f"seed submission rejected for pack {pack_id!r} (code {result.code}): {result.reason}"
+        )
     missing = [node.logical_id for node in nodes if node.logical_id not in result.node_refs]
     if missing:
-        raise RuntimeError(f"target omitted committed refs for: {missing}")
+        raise RuntimeError(
+            f"target omitted committed refs for pack {pack_id!r} (tx {result.tx_hash}): {missing}"
+        )
+    for logical_id, new_ref in result.node_refs.items():
+        if (old_ref := resolved.get(logical_id)) is not None and old_ref != new_ref:
+            raise RuntimeError(
+                f"target returned conflicting ref for {logical_id!r} in pack {pack_id!r} "
+                f"(tx {result.tx_hash}): {new_ref!r} != {old_ref!r}"
+            )
     resolved.update(result.node_refs)
     return result
 
@@ -170,13 +195,39 @@ def _chunk_edges(edges: Sequence[SeedEdge]) -> list[tuple[SeedEdge, ...]]:
     return [tuple(edges[index : index + per_chunk]) for index in range(0, len(edges), per_chunk)]
 
 
+def _validate_unique_nodes(packs: Sequence[SeedPack]) -> set[LogicalId]:
+    owners: dict[LogicalId, str] = {}
+    for pack_id, node in ((pack.manifest.pack_id, node) for pack in packs for node in pack.nodes):
+        if (existing_owner := owners.get(node.logical_id)) is not None:
+            raise ValueError(
+                f"duplicate logical_id {node.logical_id!r} in packs "
+                f"{existing_owner!r} and {pack_id!r}"
+            )
+        owners[node.logical_id] = pack_id
+    return set(owners)
+
+
+def _validate_edge_availability(
+    packs: Sequence[SeedPack],
+    resolved: Mapping[LogicalId, Ref],
+) -> None:
+    available = set(resolved)
+    for pack in packs:
+        available.update(node.logical_id for node in pack.nodes)
+        missing = [
+            ref for edge in pack.edges for ref in (edge.from_id, edge.to_id) if ref not in available
+        ]
+        if missing:
+            unique_missing = list(dict.fromkeys(missing))
+            raise ValueError(
+                f"pack {pack.manifest.pack_id!r} references unresolved edge endpoints "
+                f"before they are available: {unique_missing}"
+            )
+
+
 def _validate_pack_closure(packs: Sequence[SeedPack]) -> None:
-    seen_nodes: set[LogicalId] = set()
+    seen_nodes = _validate_unique_nodes(packs)
     edge_sorter: TopologicalSorter[LogicalId] = TopologicalSorter()
-    for node in (node for pack in packs for node in pack.nodes):
-        if node.logical_id in seen_nodes:
-            raise ValueError(f"duplicate logical_id across packs: {node.logical_id!r}")
-        seen_nodes.add(node.logical_id)
     for pack_id, edge in ((pack.manifest.pack_id, edge) for pack in packs for edge in pack.edges):
         if edge.from_id not in seen_nodes or edge.to_id not in seen_nodes:
             raise ValueError(

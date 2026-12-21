@@ -172,35 +172,35 @@ def _parse_directives(description: str) -> tuple[str, dict[str, list[str]]]:
 
     stripped = _CURLY_RE.sub(take_curly, description)
     stripped = _BRACKET_RE.sub(take_bracket, stripped)
-    return re.sub(r"\s+", " ", stripped).strip(), directives
+    cleaned = re.sub(r"\s+", " ", stripped).strip()
+    return re.sub(r"\s+([,;:.])", r"\1", cleaned), directives
 
 
-def _msc_lead_prose(code: str, prose: str, title: str, plain_labels: dict[str, str]) -> str:
+def _msc_lead_prose(code: str, prose: str, raw_text: str, labels: dict[str, str]) -> str:
     parent = _parent_msc_code(code)
     if re.fullmatch(r"\d{2}[A-Z]99", code) and parent is not None:
         return (
             f"MSC2020 classification {code} — none of the above, "
-            f"but in section {parent} ({plain_labels[parent]})."
+            f"but in section {parent} ({labels[parent]})."
         )
-    plain_prose = _plain_math(prose)
-    if plain_prose != title:
-        return f"MSC2020 classification {code}: {plain_prose}"
+    if prose != raw_text:
+        return f"MSC2020 classification {code}: {prose}"
     return f"MSC2020 classification {code}."
 
 
 def _format_msc_body(
     code: str,
-    title: str,
+    raw_text: str,
     description: str,
-    plain_labels: dict[str, str],
+    labels: dict[str, str],
 ) -> str:
     prose, directives = _parse_directives(description)
-    sections = [_msc_lead_prose(code, prose, title, plain_labels)]
-    if "\\(" in prose:
+    sections = [_msc_lead_prose(code, prose, raw_text, labels)]
+    if "\\(" in prose and prose == raw_text:
         sections.append(f"**Formal title:** {prose}")
     for heading, items in directives.items():
         if items:
-            bullets = _format_ref_bullets(items, plain_labels, self_code=code)
+            bullets = _format_ref_bullets(items, labels, self_code=code)
             sections.append(f"### {heading}\n\n" + "\n".join(bullets))
     sections.append("Source: MSC2020 (Mathematical Reviews / AMS & zbMATH), CC BY-NC-SA 4.0.")
     return "\n\n".join(sections)
@@ -211,7 +211,7 @@ def _build_msc_layer(
     pattern: str,
     depends_on: tuple[str, ...],
     rows: list[dict[str, str]],
-    plain_labels: dict[str, str],
+    labels: dict[str, str],
 ) -> SeedPack:
     selected = sorted(
         (row for row in rows if re.fullmatch(pattern, row["code"])), key=lambda r: r["code"]
@@ -220,12 +220,12 @@ def _build_msc_layer(
     edges: list[SeedEdge] = []
     for row in selected:
         code = row["code"]
-        title = _msc_title(code, row["text"])
+        raw_text = row["text"]
         nodes.append(
             SeedNode(
                 logical_id=LogicalId(f"msc2020:{code}"),
-                title=title,
-                body=_format_msc_body(code, title, row["description"], plain_labels),
+                title=_msc_title(code, raw_text),
+                body=_format_msc_body(code, raw_text, row["description"], labels),
             )
         )
         if (parent := _parent_msc_code(code)) is not None:
@@ -254,11 +254,11 @@ def _build_msc_packs(csv_path: Path) -> list[SeedPack]:
         for row in csv.DictReader(io.StringIO(raw), delimiter="\t")
         if not re.fullmatch(r"\d{2}-\d{2}", row["code"])
     ]
-    plain_labels = {row["code"]: _plain_math(row["text"]) for row in rows}
+    labels = {row["code"]: row["text"] for row in rows}
     return [
-        _build_msc_layer("msc2020-l1", r"\d{2}-XX", (), rows, plain_labels),
-        _build_msc_layer("msc2020-l2", r"\d{2}[A-Z]xx", ("msc2020-l1",), rows, plain_labels),
-        _build_msc_layer("msc2020-l3", r"\d{2}[A-Z]\d{2}", ("msc2020-l2",), rows, plain_labels),
+        _build_msc_layer("msc2020-l1", r"\d{2}-XX", (), rows, labels),
+        _build_msc_layer("msc2020-l2", r"\d{2}[A-Z]xx", ("msc2020-l1",), rows, labels),
+        _build_msc_layer("msc2020-l3", r"\d{2}[A-Z]\d{2}", ("msc2020-l2",), rows, labels),
     ]
 
 
