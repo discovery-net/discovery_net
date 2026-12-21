@@ -7,6 +7,7 @@ import json
 import sqlite3
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -15,6 +16,13 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints._cli_parser import build_argument_parser
+from discovery_net.entrypoints._seeding_target import (
+    CometBFTSeedTarget,
+    SeedDelta,
+    SeedTargetOptions,
+    check_seed_licenses,
+    count_seed_delta,
+)
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
     VerificationCliResult,
@@ -33,6 +41,7 @@ from discovery_net.knowledge_graph import (
 )
 from discovery_net.node import ArtifactLedgerSnapshot
 from discovery_net.query import KnowledgeGraphQueries
+from discovery_net.seeding import SeedPack, apply_seed_packs, load_seed_packs
 from discovery_net.submission import (
     ArtifactSubmitter,
     IncomingRelation,
@@ -123,6 +132,47 @@ class _VerificationOutput(BaseModel):
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _SeedCliOptions:
+    packs_dir: Path
+    pack_ids: tuple[str, ...]
+    rpc_url: str
+    ledger_path: Path | None
+    private_key_path: Path | None
+    ephemeral_key: bool
+    accepted_licenses: frozenset[str]
+    dry_run: bool
+    commit_timeout_seconds: float
+
+    @classmethod
+    def from_namespace(cls, arguments: argparse.Namespace) -> _SeedCliOptions:
+        return cls(
+            packs_dir=arguments.packs_dir,
+            pack_ids=tuple(arguments.pack_ids),
+            rpc_url=arguments.rpc_url,
+            ledger_path=arguments.ledger_path,
+            private_key_path=arguments.private_key,
+            ephemeral_key=arguments.ephemeral_key,
+            accepted_licenses=frozenset(arguments.accepted_licenses),
+            dry_run=arguments.dry_run,
+            commit_timeout_seconds=arguments.commit_timeout_seconds,
+        )
+
+
+class _SeedOutput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    packs: tuple[str, ...]
+    licenses: tuple[str, ...]
+    dry_run: bool
+    nodes_to_submit: int
+    edges_to_submit: int
+    skipped_nodes: int
+    skipped_edges: int
+    transactions_committed: int
+    tx_hashes: tuple[str, ...]
+
+
 _argument_parser = build_argument_parser
 
 
@@ -136,10 +186,76 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return _query(parsed)
         if parsed.command == "verify":
             return _verify(parsed)
+        if parsed.command == "seed":
+            return _seed(parsed)
         return _graphql(parsed)
     except (OSError, sqlite3.Error, TypeError, ValueError, SubmissionError) as error:
         _write_error(error)
         return 1
+
+
+def _write_seed_output(
+    *,
+    packs: Sequence[SeedPack],
+    delta: SeedDelta,
+    dry_run: bool,
+    tx_hashes: tuple[str, ...] = (),
+) -> None:
+    _write_output(
+        _SeedOutput(
+            packs=tuple(pack.manifest.pack_id for pack in packs),
+            licenses=tuple(dict.fromkeys(pack.manifest.license for pack in packs)),
+            dry_run=dry_run,
+            nodes_to_submit=delta.nodes_to_submit,
+            edges_to_submit=delta.edges_to_submit,
+            skipped_nodes=delta.skipped_nodes,
+            skipped_edges=delta.skipped_edges,
+            transactions_committed=len(tx_hashes),
+            tx_hashes=tx_hashes,
+        )
+    )
+
+
+def _seed(arguments: argparse.Namespace) -> int:
+    options = _SeedCliOptions.from_namespace(arguments)
+    packs = load_seed_packs(options.packs_dir, options.pack_ids)
+    if options.dry_run:
+        delta = count_seed_delta(packs, options.ledger_path)
+        if options.ledger_path is None or not options.ledger_path.is_file():
+            sys.stderr.write(
+                "note: --ledger-path not provided or absent; skipping existing-state dedup\n"
+            )
+        _write_seed_output(packs=packs, delta=delta, dry_run=True)
+        return 0
+
+    check_seed_licenses(packs, options.accepted_licenses)
+    if options.ephemeral_key:
+        private_key = Ed25519PrivateKey.generate()
+    elif options.private_key_path is not None:
+        private_key = _load_private_key(options.private_key_path)
+    else:
+        raise ValueError("seed requires --private-key or --ephemeral-key (unless --dry-run)")
+
+    target = CometBFTSeedTarget(
+        SeedTargetOptions(
+            rpc_url=options.rpc_url,
+            private_key=private_key,
+            ledger_path=options.ledger_path,
+            commit_timeout_seconds=options.commit_timeout_seconds,
+        )
+    )
+    delta = target.preview_delta(packs)
+    try:
+        commits = apply_seed_packs(packs, target)
+    except RuntimeError as error:
+        raise SubmissionError(str(error)) from error
+    _write_seed_output(
+        packs=packs,
+        delta=delta,
+        dry_run=False,
+        tx_hashes=tuple(commit.tx_hash for commit in commits),
+    )
+    return 0
 
 
 def _submit_contribution(

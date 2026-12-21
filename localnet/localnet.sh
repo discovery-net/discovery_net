@@ -39,6 +39,8 @@
 #   --genesis FILE                   join: trusted genesis.json           (required)
 #   --genesis-sha256 HEX             join: trusted digest                 (required)
 #   --force                          bootstrap: redo validator/genesis even if present
+#   --seed PACK                      bootstrap: apply opt-in seed pack after startup; repeatable
+#   --accept-license ID              bootstrap: accept non-CC0 seed pack license; repeatable
 #
 # Examples
 #   ./localnet/localnet.sh bootstrap
@@ -76,6 +78,8 @@ usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "${BASH_SOU
 ROOT_OPT=""; PEER=""; GENESIS=""; GENESIS_SHA256=""; RPC_PORT=""; FORCE=0
 EGRESS="${DN_EGRESS:-}"
 ADVERTISE="${DN_ADVERTISE:-}"
+SEED_PACKS=()
+ACCEPTED_LICENSES=()
 ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -91,6 +95,8 @@ while [ $# -gt 0 ]; do
     --genesis)        GENESIS="$(abspath "$2")"; shift 2;;
     --genesis-sha256) GENESIS_SHA256="$2"; shift 2;;
     --force)          FORCE=1; shift;;
+    --seed)           SEED_PACKS+=("$2"); shift 2;;
+    --accept-license) ACCEPTED_LICENSES+=("$2"); shift 2;;
     -h|--help)        usage; exit 0;;
     --)               shift; while [ $# -gt 0 ]; do ARGS+=("$1"); shift; done;;
     *)                ARGS+=("$1"); shift;;
@@ -182,12 +188,54 @@ node_id() {  # bare id, read straight from the on-disk node key
   dn_run cometbft show-node-id --home "/work/$1/cometbft-data/cometbft" | tr -d '\r\n'
 }
 
+preflight_seed() {
+  command -v discovery-net >/dev/null 2>&1 || die \
+    "'discovery-net' CLI not found on PATH; install the package or seed manually"
+  local dry_json
+  dry_json="$(discovery-net seed "${SEED_PACKS[@]}" --packs-dir "$REPO_ROOT/seed/packs" --dry-run)"
+  python3 - "$dry_json" "${ACCEPTED_LICENSES[@]+"${ACCEPTED_LICENSES[@]}"}" <<'PY'
+import json, sys
+licenses = json.loads(sys.argv[1])["licenses"]
+accepted = set(sys.argv[2:])
+missing = [lic for lic in licenses if lic != "CC0-1.0" and lic not in accepted]
+if missing:
+    flags = " ".join(f"--accept-license {lic}" for lic in missing)
+    sys.exit(f"error: non-CC0 seed pack license(s) require explicit acceptance: {flags}")
+PY
+}
+
+seed_node() {  # wait for RPC readiness (height stays 0 under --no-create-empty-blocks), then seed
+  local node="$1" rpc_port="$2"
+  local attempt=0
+  until curl -fsS "http://127.0.0.1:$rpc_port/status" >/dev/null 2>&1; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 120 ] || die "RPC at http://127.0.0.1:$rpc_port/status did not become ready"
+    sleep 1
+  done
+  local seed_args=(
+    seed "${SEED_PACKS[@]}"
+    --packs-dir "$REPO_ROOT/seed/packs"
+    --rpc-url "http://127.0.0.1:$rpc_port"
+    --ledger-path "$ROOT/$node/ledger-data/artifact-ledger.sqlite"
+    --ephemeral-key
+  )
+  for lic in ${ACCEPTED_LICENSES[@]+"${ACCEPTED_LICENSES[@]}"}; do
+    seed_args+=(--accept-license "$lic")
+  done
+  discovery-net "${seed_args[@]}"
+}
+
 # ---- subcommands ---------------------------------------------------------------
 cmd_build() {
   docker build -t "$IMAGE" -f "$SCRIPT_DIR/Dockerfile" "$REPO_ROOT"
 }
 
 cmd_bootstrap() {
+  if [ ${#SEED_PACKS[@]} -gt 0 ]; then
+    preflight_seed
+  elif [ ${#ACCEPTED_LICENSES[@]} -gt 0 ]; then
+    die "--accept-license requires --seed"
+  fi
   local node="${1:-node-a}"
   local rpc_port="${RPC_PORT:-26657}"
   local home="/work/$node/cometbft-data/cometbft"
@@ -220,6 +268,10 @@ cmd_bootstrap() {
   ensure_p2p_network "${EGRESS:-0}"
   write_env "$node" "$ROOT/genesis.json" "$sha" "" "$rpc_port"
   compose "$node" up -d
+
+  if [ ${#SEED_PACKS[@]} -gt 0 ]; then
+    seed_node "$node" "$rpc_port"
+  fi
 
   cat <<EOF
 
@@ -294,6 +346,9 @@ cmd_down() {
 
 # ---- dispatch ---------------------------------------------------------------
 SUBCMD="${1:-}"; [ $# -gt 0 ] && shift || true
+if [ "$SUBCMD" != "bootstrap" ] && { [ ${#SEED_PACKS[@]} -gt 0 ] || [ ${#ACCEPTED_LICENSES[@]} -gt 0 ]; }; then
+  die "--seed and --accept-license are only supported with 'bootstrap'"
+fi
 case "$SUBCMD" in
   build)     cmd_build "$@";;
   bootstrap) cmd_bootstrap "$@";;

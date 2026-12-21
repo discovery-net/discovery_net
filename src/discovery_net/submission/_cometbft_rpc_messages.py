@@ -16,7 +16,7 @@ from pydantic import (
     model_validator,
 )
 
-from discovery_net.submission._broadcast_response import _BroadcastResponse
+from discovery_net.submission._broadcast_response import _BroadcastResponse, _CommittedTx
 from discovery_net.submission.submission_error import SubmissionError
 
 _JSON_RPC_ID: Final[Literal[1]] = 1
@@ -54,8 +54,6 @@ class _BroadcastRequest(_RPCRequest):
     @classmethod
     def from_transaction(cls, transaction: bytes) -> Self:
         """Create a request containing one base64-encoded transaction."""
-        if not isinstance(transaction, bytes):
-            raise TypeError("transaction must be bytes")
         return cls(
             params=_BroadcastParameters(
                 tx=base64.b64encode(transaction).decode("ascii"),
@@ -98,7 +96,14 @@ class _BroadcastResult(BaseModel):
 class _RPCError(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
+    code: StrictInt | None = None
     message: StrictStr | None = None
+    data: StrictStr | None = None
+
+    def is_tx_not_found(self) -> bool:
+        """Return True when CometBFT reports that a queried transaction is not committed yet."""
+        detail = f"{self.data or ''} {self.message or ''}".lower()
+        return self.code == -32603 and "not found" in detail
 
     def raise_submission_error(self) -> None:
         """Raise the submission-layer representation of this RPC error."""
@@ -124,8 +129,6 @@ class _BroadcastRPCResponse(_RPCMessage):
     @classmethod
     def decode(cls, data: bytes) -> Self:
         """Decode and validate one complete CometBFT JSON-RPC response."""
-        if not isinstance(data, bytes):
-            raise TypeError("response data must be bytes")
         try:
             return cls.model_validate_json(data)
         except ValidationError as error:
@@ -179,8 +182,6 @@ class _StatusRPCResponse(_RPCMessage):
     @classmethod
     def decode(cls, data: bytes) -> Self:
         """Decode and validate one complete CometBFT status response."""
-        if not isinstance(data, bytes):
-            raise TypeError("response data must be bytes")
         try:
             return cls.model_validate_json(data)
         except ValidationError as error:
@@ -193,3 +194,83 @@ class _StatusRPCResponse(_RPCMessage):
         if self.result is None:
             raise RuntimeError("validated response has no outcome")
         return self.result.node_info.network
+
+
+class _TxLookupParameters(_RPCMessage):
+    hash: StrictStr
+    prove: Literal[False] = False
+
+
+class _TxLookupRequest(_RPCRequest):
+    """The JSON-RPC request that looks up one committed transaction by hash."""
+
+    method: Literal["tx"] = "tx"
+    params: _TxLookupParameters
+
+    @classmethod
+    def from_hash(cls, transaction_hash: str) -> Self:
+        """Build a lookup request from a 64-character uppercase hex transaction hash."""
+        raw_hash = bytes.fromhex(transaction_hash)
+        if len(raw_hash) != 32:
+            raise ValueError("transaction hash must be 32 bytes")
+        return cls(params=_TxLookupParameters(hash=base64.b64encode(raw_hash).decode("ascii")))
+
+
+class _TxExecResult(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+    code: StrictInt
+    log: StrictStr = ""
+
+
+class _TxResult(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+    hash: StrictStr
+    height: StrictStr
+    tx_result: _TxExecResult
+
+    @field_validator("height")
+    @classmethod
+    def validate_height(cls, value: str) -> str:
+        if not value.isdecimal() or int(value) < 1:
+            raise ValueError("transaction height must be a positive integer string")
+        return value
+
+
+class _TxRPCResponse(_RPCMessage):
+    """A JSON-RPC response for a CometBFT committed-transaction lookup."""
+
+    jsonrpc: Literal["2.0"]
+    id: Literal[1]
+    result: _TxResult | None = None
+    error: _RPCError | None = None
+
+    @model_validator(mode="after")
+    def require_one_outcome(self) -> Self:
+        if (self.result is None) == (self.error is None):
+            raise ValueError("response must contain exactly one outcome")
+        return self
+
+    @classmethod
+    def decode(cls, data: bytes) -> Self:
+        """Decode and validate one complete CometBFT transaction-lookup response."""
+        try:
+            return cls.model_validate_json(data)
+        except ValidationError as error:
+            raise SubmissionError("CometBFT RPC returned an invalid response") from error
+
+    def committed_tx(self) -> _CommittedTx | None:
+        """Return committed execution details, or ``None`` if not yet indexed."""
+        if self.error is not None:
+            if self.error.is_tx_not_found():
+                return None
+            self.error.raise_submission_error()
+        if self.result is None:
+            raise RuntimeError("validated response has no outcome")
+        return _CommittedTx(
+            transaction_hash=self.result.hash,
+            height=int(self.result.height),
+            code=self.result.tx_result.code,
+            log=self.result.tx_result.log,
+        )
