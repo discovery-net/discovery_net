@@ -6,7 +6,7 @@ All notable changes to Discovery Net are documented in this file.
 
 ### Breaking Changes
 
-- **Standalone `discovery_net.verification` engine rewrite and CLI schema update:** Replaced the legacy Lean 4 verifier (`LeanVerifier`, `tests/test_lean4_verifier.py`, `tests/test_lean4_sandbox_dos.py`) with the rewritten, stdlib-only, fail-closed sandboxed `discovery_net.verification` engine (`Engine`, `LeanArtifactChecker`, `DiskCheckStore`, `MemoryCheckStore`, `Budget`/`Limits`) and packaged it in wheel/sdist distributions. `discovery-net verify` now emits the first-principles verification JSON schema (`artifact_ref`, `status`, `role`, `declaration`, `target`, `open_premises`, `conflicts`, `dispute_detected`, `reason`), adds `--cache-dir` and `--mode {fast,full}`, and removes legacy compatibility fields (`axioms`, `undischarged_assumptions`, `discharged_assumptions`, `refuted_assumptions`).
+- **Standalone `discovery_net.verification` engine rewrite and CLI schema update:** Replaced the legacy Lean 4 verifier (`LeanVerifier`, `tests/test_lean4_verifier.py`, `tests/test_lean4_sandbox_dos.py`) with the rewritten, stdlib-only, fail-closed sandboxed `discovery_net.verification` engine (`Engine`, `LeanArtifactChecker`, `DiskCheckStore`, `MemoryCheckStore`, `Budget`/`Limits`) and packaged it in wheel/sdist distributions. `discovery-net verify` now emits the first-principles verification JSON schema (`artifact_ref`, `status`, `role`, `declaration`, `target`, `open_premises`, `conflicts`, `dispute_detected`, `reason`), adds `--cache-dir` and `--mode {reuse,replay,rebuild,rebuild_closure}`, and removes legacy compatibility fields (`axioms`, `undischarged_assumptions`, `discharged_assumptions`, `refuted_assumptions`).
 
 ### Fixed
 
