@@ -73,6 +73,19 @@ def is_clean_text(text: str) -> bool:
     return bool(text.strip()) and "\x00" not in text and is_valid_utf8(text)
 
 
+def sanitize_log_detail(detail: str, *, max_len: int = 256) -> str:
+    """Strips control/non-printable chars, collapses whitespace, and truncates."""
+    cleaned = [
+        " " if ch.isspace() else ch
+        for ch in detail
+        if ch.isspace() or (ch.isprintable() and not (0x7F <= ord(ch) <= 0x9F))
+    ]
+    collapsed = " ".join("".join(cleaned).split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max(0, max_len - 3)] + "..."
+
+
 def is_valid_olean_header(raw: bytes | bytearray | memoryview) -> bool:
     """Returns whether ``raw`` meets the minimum size and ``b'olean'`` magic header."""
     return len(raw) >= MIN_OLEAN_BYTES and raw[:5] == OLEAN_MAGIC

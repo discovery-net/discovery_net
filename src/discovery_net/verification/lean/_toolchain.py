@@ -13,8 +13,8 @@ import hashlib
 import os
 import re
 import struct
-import tempfile
 import threading
+import tomllib
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -34,17 +34,14 @@ from ._mathlib import (
     load_mathlib,
     resolve_mathlib_spec,
 )
-from ._paths import (
-    BUNDLE_MAGIC,
-)
-from ._paths import (
-    normalize_toolchain_version as normalize_toolchain_version,
-)
+from ._paths import BUNDLE_MAGIC
+from ._paths import normalize_toolchain_version as normalize_toolchain_version
 from ._runner import (
     _HostCommandRunner,
     _HostCommandSpec,
     _ProcessExited,
     _ProcessOutcome,
+    _ProcessSpawnError,
     _ProcessTimedOut,
     build_clean_env,
     map_process_outcome,
@@ -64,11 +61,7 @@ _SEMANTIC_FLAGS: Final[tuple[str, ...]] = (
     "-D",
     "relaxedAutoImplicit=false",
 )
-_STANDARD_AXIOMS: Final[tuple[str, ...]] = (
-    "Classical.choice",
-    "Quot.sound",
-    "propext",
-)
+_STANDARD_AXIOMS: Final[tuple[str, ...]] = ("Classical.choice", "Quot.sound", "propext")
 _FORBIDDEN_EXTENSIONS: Final[tuple[str, ...]] = (
     "Lean.Compiler.CSimp.ext",
     "Lean.Compiler.implementedByAttr",
@@ -94,10 +87,11 @@ _MIN_BUILD_OUTPUT_BYTES: Final[int] = 4 * 1024 * 1024
 class _ToolchainError(Exception):
     """Raised when local Lean toolchain discovery or checker compilation fails."""
 
-    __slots__ = ("cause",)
+    __slots__ = ("cause", "detail")
 
-    def __init__(self, cause: str) -> None:
+    def __init__(self, cause: str, *, detail: str = "") -> None:
         self.cause = cause
+        self.detail = detail
         super().__init__(cause)
 
 
@@ -132,11 +126,8 @@ class _ToolchainInfo:
 
 def load_checker_source() -> bytes:
     """Reads the bundled ``_discovery_verify.lean`` source bytes via package resources."""
-    return (
-        resources.files(__package__ or "discovery_net.verification.lean")
-        .joinpath("_discovery_verify.lean")
-        .read_bytes()
-    )
+    pkg = __package__ or "discovery_net.verification.lean"
+    return resources.files(pkg).joinpath("_discovery_verify.lean").read_bytes()
 
 
 class _Hasher(Protocol):
@@ -192,16 +183,84 @@ def _is_noexec_mount(path: Path) -> bool:
         return False
 
 
-def _outcome_stdout(outcome: _ProcessOutcome, *, fail_cause: str) -> bytes:
+_ELAN_SETTINGS_MAX_BYTES: Final[int] = 64 * 1024
+
+
+def _resolve_elan_home() -> str | None:
+    env_elan = os.environ.get("ELAN_HOME", "").strip()
+    if env_elan:
+        try:
+            candidate = Path(env_elan).resolve()
+        except (OSError, RuntimeError):
+            return None
+        return str(candidate) if candidate.is_dir() else env_elan
+    try:
+        candidate = (Path.home() / ".elan").resolve()
+    except (OSError, RuntimeError):
+        return None
+    return str(candidate) if candidate.is_dir() else None
+
+
+def _resolve_elan_toolchain(elan_home: str | None) -> str | None:
+    env_tc = os.environ.get("ELAN_TOOLCHAIN", "").strip()
+    if env_tc or elan_home is None:
+        return env_tc or None
+    settings = Path(elan_home) / "settings.toml"
+    try:
+        if not settings.is_file() or settings.stat().st_size > _ELAN_SETTINGS_MAX_BYTES:
+            return None
+        parsed = tomllib.loads(settings.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    default_tc: object = parsed.get("default_toolchain")
+    # lint-reason: untrusted TOML boundary
+    return default_tc.strip() if isinstance(default_tc, str) and default_tc.strip() else None
+
+
+def _build_discovery_env(cwd: Path) -> dict[str, str]:
+    env = build_clean_env(
+        lean_path="",
+        home_dir=cwd,
+        tmp_dir=cwd,
+        path_env=os.environ.get("PATH", "/usr/bin:/bin"),
+    )
+    env["ELAN_OFFLINE"] = "1"
+    elan_home = _resolve_elan_home()
+    if elan_home is not None:
+        env["ELAN_HOME"] = elan_home
+    elan_tc = _resolve_elan_toolchain(elan_home)
+    if elan_tc is not None:
+        env["ELAN_TOOLCHAIN"] = elan_tc
+    return env
+
+
+def _outcome_detail(outcome: _ProcessOutcome, label: str) -> str:
+    prefix = f"{label}: " if label else ""
+    if isinstance(outcome, _ProcessSpawnError):
+        return f"{prefix}{outcome.detail}"
+    if isinstance(outcome, _ProcessExited):
+        stderr = outcome.stderr.decode("utf-8", errors="replace").strip()
+        suffix = f" ({stderr[:160]})" if stderr else ""
+        return f"{prefix}exited with code {outcome.returncode}{suffix}"
+    return f"{prefix}{type(outcome).__name__}"
+
+
+def _outcome_stdout(outcome: _ProcessOutcome, *, fail_cause: str, label: str = "") -> bytes:
     failed = map_process_outcome(
         outcome,
         non_zero=Incomplete(fail_cause),
         spawn_error_cause="toolchain_unavailable",
     )
     if failed is not None:
-        raise _ToolchainError(failed.cause)
+        raise _ToolchainError(failed.cause, detail=_outcome_detail(outcome, label))
     assert isinstance(outcome, _ProcessExited)
     return outcome.stdout
+
+
+def _check_mathlib_version_match(lean_version: str, expected_version: str) -> None:
+    if normalize_toolchain_version(lean_version) != normalize_toolchain_version(expected_version):
+        detail = f"Lean {lean_version!r} does not match mathlib_version {expected_version!r}"
+        raise _ToolchainError("mathlib_unavailable", detail=detail)
 
 
 class _ToolchainManager:
@@ -268,18 +327,17 @@ class _ToolchainManager:
         mathlib_root = self._config.mathlib_root
         if mathlib_root is None:
             return None
-        if normalize_toolchain_version(lean_version) != normalize_toolchain_version(
-            self._config.mathlib_version
-        ):
-            raise _ToolchainError("mathlib_unavailable")
+        _check_mathlib_version_match(lean_version, self._config.mathlib_version)
         if self._mathlib_unavailable:
-            raise _ToolchainError("mathlib_unavailable")
+            detail = f"pinned Mathlib checkout unavailable at {mathlib_root}"
+            raise _ToolchainError("mathlib_unavailable", detail=detail)
         try:
             return load_mathlib(mathlib_root, lean_version, budget=budget, runner=self._runner)
         except _MathlibError as err:
             if err.cause == "mathlib_unavailable" and err.cacheable:
                 self._mathlib_unavailable = True
-            raise _ToolchainError(err.cause) from err
+            detail = f"pinned Mathlib validation failed at {mathlib_root}"
+            raise _ToolchainError(err.cause, detail=detail) from err
 
     def close(self) -> None:
         """Idempotently removes any owned checker build directory and marks manager closed."""
@@ -292,22 +350,17 @@ class _ToolchainManager:
             finalizer()
 
     def _query_lean(self, flag: str, cwd: Path, budget: Budget) -> str:
-        env = build_clean_env(
-            lean_path="",
-            home_dir=cwd,
-            tmp_dir=cwd,
-            path_env=os.environ.get("PATH", "/usr/bin:/bin"),
-        )
         spec = _HostCommandSpec(
             args=(self._config.lean_binary, flag),
             cwd=cwd,
-            env=env,
+            env=_build_discovery_env(cwd),
             timeout_seconds=min(self._config.timeout_seconds, _QUERY_TIMEOUT_SECONDS),
             max_output_bytes=max(self._config.max_output_bytes, _MIN_BUILD_OUTPUT_BYTES),
         )
         out = _outcome_stdout(
             self._runner.run(spec, budget=budget),
             fail_cause="toolchain_unavailable",
+            label=f"{self._config.lean_binary} {flag}",
         )
         return out.decode("utf-8", errors="replace").strip()
 
@@ -315,19 +368,23 @@ class _ToolchainManager:
         if self._discovered is not None:
             return self._discovered
         if self._discovery_unavailable:
-            raise _ToolchainError("toolchain_unavailable")
-        query_cwd = self._workspace_base or Path(tempfile.gettempdir())
+            detail = f"lean_binary={self._config.lean_binary!r} unavailable (cached)"
+            raise _ToolchainError("toolchain_unavailable", detail=detail)
+        query_cwd = make_private_tempdir("dn_v2_probe_", base_dir=self._workspace_base)
         try:
             version_out = self._query_lean("--version", query_cwd, budget)
             match = _LEAN_VERSION_RE.search(version_out)
             if match is None:
-                raise _ToolchainError("toolchain_unavailable")
+                detail = f"unrecognized --version output from {self._config.lean_binary!r}"
+                raise _ToolchainError("toolchain_unavailable", detail=detail)
             sysroot = Path(self._query_lean("--print-prefix", query_cwd, budget)).resolve()
             libdir = Path(self._query_lean("--print-libdir", query_cwd, budget)).resolve()
         except _ToolchainError as err:
             if err.cause == "toolchain_unavailable":
                 self._discovery_unavailable = True
             raise
+        finally:
+            cleanup_owned_dir(query_cwd)
         direct_lean = sysroot / "bin" / "lean"
         lean_exe = str(direct_lean) if direct_lean.is_file() else self._config.lean_binary
         self._discovered = _DiscoveredLean(match.group(1), sysroot, libdir, lean_exe)
@@ -425,12 +482,8 @@ class _ToolchainManager:
                 tmp_dir=checker_dir / "tmp",
             )
             olean = checker_src.with_suffix(".olean")
-            self._run_build_step(
-                (lean.lean_exe, f"--root={checker_dir}", "-o", str(olean), str(checker_src)),
-                checker_dir,
-                env,
-                budget,
-            )
+            cmd = (lean.lean_exe, f"--root={checker_dir}", "-o", str(olean), str(checker_src))
+            self._run_build_step(cmd, checker_dir, env, budget)
         return checker_runner, exe
 
     def _build_checker_dir(

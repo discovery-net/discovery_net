@@ -183,6 +183,7 @@ def _build_seatbelt_profile_resolved(mounts: _SandboxMountSpec, resolved: _Resol
         '(import "system.sb")',
         "(deny network*)",
         "(deny process-fork)",
+        "(deny mach-register)",
         '(deny file-write-create (prefix "/cores/"))',
         '(deny file-read-data (literal "/private/etc/passwd") '
         '(literal "/private/etc/master.passwd"))',

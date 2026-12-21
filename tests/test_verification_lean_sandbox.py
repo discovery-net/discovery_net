@@ -2,6 +2,7 @@
 
 import errno
 import json
+import logging
 import os
 import resource
 import shutil
@@ -28,10 +29,12 @@ from discovery_net.verification.lean._exec import (
     execute_bounded_process,
 )
 from discovery_net.verification.lean._os_limits import (
+    DEFAULT_MAX_OPEN_FILES,
     _CgroupV2Scope,
     _clamp_rlimit_pair,
     _RlimitBounds,
     disk_quota_exceeded,
+    macos_pgid_rss_bytes,
     resolve_cgroup_root,
     wrap_with_macos_ulimit,
     wrap_with_prlimit,
@@ -296,13 +299,33 @@ def test_build_bwrap_args_clearenv_cgroup_and_tmpfs_split(tmp_path: Path) -> Non
     assert args[-3:] == ("--", str(ro / "lean"), "--threads=1")
 
 
-def test_wrap_with_prlimit_and_seatbelt_profile(tmp_path: Path) -> None:
+def test_wrap_with_prlimit_and_nofile_clamp() -> None:
     wrapped = wrap_with_prlimit(
         ("/usr/bin/bwrap", "--", "lean"),
         prlimit_binary="/usr/bin/prlimit",
         bounds=_RlimitBounds(cpu_seconds=12, fsize_bytes=4096),
     )
-    assert wrapped[:5] == ("/usr/bin/prlimit", "--cpu=12:13", "--fsize=4096", "--core=0", "--")
+    nf_soft, nf_hard = _clamp_rlimit_pair(
+        *resource.getrlimit(resource.RLIMIT_NOFILE), DEFAULT_MAX_OPEN_FILES, DEFAULT_MAX_OPEN_FILES
+    )
+    nf_arg = f"{nf_soft}" if nf_soft == nf_hard else f"{nf_soft}:{nf_hard}"
+    assert wrapped[:6] == (
+        "/usr/bin/prlimit",
+        "--cpu=12:13",
+        "--fsize=4096",
+        f"--nofile={nf_arg}",
+        "--core=0",
+        "--",
+    )
+    wrapped_small = wrap_with_prlimit(
+        ("/usr/bin/bwrap", "--", "lean"),
+        prlimit_binary="/usr/bin/prlimit",
+        bounds=_RlimitBounds(cpu_seconds=12, fsize_bytes=4096, nofile=64),
+    )
+    assert "--nofile=64" in wrapped_small
+
+
+def test_wrap_with_prlimit_and_seatbelt_profile(tmp_path: Path) -> None:
     special = tmp_path / 'dir"with\\quote'
     special.mkdir()
     real_bin = special / "real_lean"
@@ -319,6 +342,7 @@ def test_wrap_with_prlimit_and_seatbelt_profile(tmp_path: Path) -> None:
         '(import "system.sb")',
         "(deny network*)",
         "(deny process-fork)",
+        "(deny mach-register)",
         '(deny file-write-create (prefix "/cores/"))',
         '(deny file-read-data (literal "/private/etc/passwd") '
         '(literal "/private/etc/master.passwd"))',
@@ -545,6 +569,95 @@ def test_disk_quota_exceeded_ignores_symlinks_and_caps_entries(tmp_path: Path) -
     (watched / "real.bin").write_bytes(b"a" * 2048)
     assert disk_quota_exceeded((watched,), max_bytes=1024, max_entries=16)
     assert disk_quota_exceeded((watched,), max_bytes=100_000, max_entries=1)
+    assert not disk_quota_exceeded((tmp_path / "nonexistent_dir",), max_bytes=1024, max_entries=16)
+    sym_root = tmp_path / "sym_root"
+    sym_root.symlink_to(watched)
+    assert disk_quota_exceeded((sym_root,), max_bytes=10_000_000, max_entries=1000)
+    if os.geteuid() != 0:
+        hidden = tmp_path / "hidden_watch"
+        sub = hidden / "secret"
+        sub.mkdir(parents=True)
+        (sub / "payload.bin").write_bytes(b"z" * 4096)
+        sub.chmod(0o000)
+        try:
+            assert disk_quota_exceeded((hidden,), max_bytes=10_000_000, max_entries=1000)
+        finally:
+            sub.chmod(0o700)
+
+
+def test_disk_quota_exceeded_streams_without_materializing_scandir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yielded = 0
+
+    class _FakeEntry:
+        name = "f"
+        path = str(tmp_path / "f")
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            assert not follow_symlinks
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            assert not follow_symlinks
+            return False
+
+    class _StreamingScan:
+        def __enter__(self) -> Iterator[_FakeEntry]:
+            return self._gen()
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def _gen(self) -> Iterator[_FakeEntry]:
+            nonlocal yielded
+            for _ in range(100_000):
+                yielded += 1
+                yield _FakeEntry()
+
+    monkeypatch.setattr(os, "scandir", lambda _p: _StreamingScan())
+    assert disk_quota_exceeded((tmp_path,), max_bytes=1024, max_entries=5)
+    assert yielded == 6
+
+
+def test_macos_pgid_rss_bytes_and_per_process_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pgid = 424242
+    exited = subprocess.CompletedProcess(args=(), returncode=1, stdout="", stderr="")
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: exited)
+    with caplog.at_level(logging.WARNING):
+        assert macos_pgid_rss_bytes(pgid) == 0
+    assert caplog.records == []
+
+    def _raise_timeout(*_a: object, **_kw: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=("/bin/ps",), timeout=1.0)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with caplog.at_level(logging.WARNING):
+        assert macos_pgid_rss_bytes(pgid) is None
+    assert len(caplog.records) == 1
+
+    caplog.clear()
+    alive = subprocess.CompletedProcess(args=(), returncode=0, stdout=" 128\n 64\n", stderr="")
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: alive)
+    assert macos_pgid_rss_bytes(pgid) == 192 * 1024
+    bad_ps = subprocess.CompletedProcess(args=(), returncode=1, stdout="", stderr="\x1b[31mbad\n")
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: bad_ps)
+    with caplog.at_level(logging.WARNING):
+        assert macos_pgid_rss_bytes(pgid) is None
+    assert len(caplog.records) == 1 and "\x1b" not in caplog.records[0].message
+
+    monkeypatch.setattr(
+        "discovery_net.verification.lean._exec.macos_pgid_rss_bytes", lambda _p: None
+    )
+    sleep_cmd = (sys.executable, "-c", "import time; time.sleep(5)")
+    out = execute_bounded_process(
+        _HostCommandSpec(sleep_cmd, tmp_path, {}, 5.0, 4096),
+        budget=_budget(),
+        hooks=_ExecutionHooks(macos_rss_limit_bytes=16 * 1024 * 1024),
+    )
+    assert isinstance(out, _ProcessMemoryExceeded)
 
 
 def test_probe_state_machine_does_not_cache_timeout(tmp_path: Path) -> None:
@@ -602,7 +715,7 @@ def test_checker_warm_up_maps_probe_timeout(tmp_path: Path) -> None:
 
 
 def test_select_default_runner_and_linux_cgroup_fail_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     assert isinstance(
         select_default_runner(LeanCheckerConfig(allow_unsandboxed=True)), _BoundedSubprocessRunner
@@ -622,15 +735,22 @@ def test_select_default_runner_and_linux_cgroup_fail_closed(
         limits=_ResourceLimits(timeout_seconds=5.0, max_output_bytes=4096),
         mounts=_SandboxMountSpec(Path("/usr/bin/true"), (ro,), (rw,), (home, tmp)),
     )
-    for cfg in (
-        LeanCheckerConfig(),
-        LeanCheckerConfig(sandbox=SandboxConfig(cgroup_root=tmp_path / "nonexistent-cg")),
-        LeanCheckerConfig(sandbox=SandboxConfig(cgroup_root=tmp_path)),
-    ):
-        selected = select_default_runner(cfg, workspace_base=tmp_path)
-        assert isinstance(selected, _LinuxBwrapRunner)
-        assert isinstance(selected.probe(budget=_budget()), _ProcessSandboxUnavailable)
-        assert isinstance(selected.run(sample, budget=_budget()), _ProcessSandboxUnavailable)
+    with caplog.at_level(logging.WARNING):
+        for cfg in (
+            LeanCheckerConfig(),
+            LeanCheckerConfig(sandbox=SandboxConfig(cgroup_root=tmp_path / "nonexistent-cg")),
+            LeanCheckerConfig(sandbox=SandboxConfig(cgroup_root=tmp_path)),
+        ):
+            selected = select_default_runner(cfg, workspace_base=tmp_path)
+            assert isinstance(selected, _LinuxBwrapRunner)
+            assert isinstance(selected.probe(budget=_budget()), _ProcessSandboxUnavailable)
+            assert isinstance(selected.run(sample, budget=_budget()), _ProcessSandboxUnavailable)
+    assert any("DISCOVERY_NET_CGROUP_ROOT" in r.message for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        chk = LeanArtifactChecker(LeanCheckerConfig(), _workspace_base=tmp_path)
+        assert chk.warm_up(budget=_budget()) == Incomplete("sandbox_unavailable")
+    assert len(caplog.records) == 1 and "DISCOVERY_NET_CGROUP_ROOT" in caplog.records[0].message
 
 
 def test_spy_runner_least_privilege_mounts(tmp_path: Path) -> None:
@@ -642,14 +762,16 @@ def test_spy_runner_least_privilege_mounts(tmp_path: Path) -> None:
         _toolchain_info=_mock_toolchain(tmp_path),
     )
     d_src = Source("Def.lean", b"def x := 1\n")
-    d_req = CheckRequest(
-        Definition(ref=Ref("d"), toolchain=_TOOLCHAIN, entrypoint="Def.lean", sources=(d_src,)),
-        (d_src,),
-        (),
+    d_art = Definition(ref=Ref("d"), toolchain=_TOOLCHAIN, entrypoint="Def.lean", sources=(d_src,))
+    assert isinstance(
+        checker.compile_and_check(CheckRequest(d_art, (d_src,), ()), budget=_budget()),
+        CheckedBundle,
     )
-    assert isinstance(checker.compile_and_check(d_req, budget=_budget()), CheckedBundle)
     comp_m, def_chk_m = spy.seen[0].mounts, spy.seen[1].mounts
     ws_root = comp_m.rw_paths[0].parent
+    assert all(
+        "ELAN_HOME" not in s.env and s.env["HOME"] == str(ws_root / "home") for s in spy.seen
+    )
     assert ws_root not in (*comp_m.ro_paths, *comp_m.rw_paths, *comp_m.tmpfs_paths)
     assert ws_root / "ro_src" in comp_m.ro_paths and ws_root / "ro_self" in comp_m.ro_paths
     assert ws_root / "out" == comp_m.rw_paths[0]
@@ -660,18 +782,13 @@ def test_spy_runner_least_privilege_mounts(tmp_path: Path) -> None:
 
     spy.seen.clear()
     c_src = Source("Clm.lean", b"theorem c : True := by sorry\n")
-    c_req = CheckRequest(
-        Claim(
-            ref=Ref("c"),
-            toolchain=_TOOLCHAIN,
-            entrypoint="Clm.lean",
-            sources=(c_src,),
-            declaration="c",
-        ),
-        (c_src,),
-        (),
+    c_art = Claim(
+        ref=Ref("c"), toolchain=_TOOLCHAIN, entrypoint="Clm.lean", sources=(c_src,), declaration="c"
     )
-    assert isinstance(checker.compile_and_check(c_req, budget=_budget()), CheckedBundle)
+    assert isinstance(
+        checker.compile_and_check(CheckRequest(c_art, (c_src,), ()), budget=_budget()),
+        CheckedBundle,
+    )
     assert spy.seen[1].mounts.rw_paths[1].name == "sealed_staging"
 
 
@@ -950,6 +1067,24 @@ def test_macos_live_ulimit_hard_ceilings_and_signals(tmp_path: Path) -> None:
     )
     assert isinstance(raised, _ProcessExited) and raised.returncode != 0
     assert b"(4096, 4096)" in raised.stdout
+
+
+@requires_macos_live
+def test_macos_live_ulimit_enforces_hard_nofile(tmp_path: Path) -> None:
+    nofile_args = wrap_with_macos_ulimit(
+        (
+            sys.executable,
+            "-c",
+            "import resource; print(resource.getrlimit(resource.RLIMIT_NOFILE)); "
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (512, 512))",
+        ),
+        bounds=_RlimitBounds(10, 1024 * 1024, nofile=128),
+    )
+    nofile_out = execute_bounded_process(
+        _HostCommandSpec(nofile_args, tmp_path, {}, 5.0, 4096), budget=_budget()
+    )
+    assert isinstance(nofile_out, _ProcessExited) and nofile_out.returncode != 0
+    assert b"(128, 128)" in nofile_out.stdout
 
 
 @requires_macos_live

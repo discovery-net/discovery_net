@@ -5,9 +5,10 @@ Composes ``_config``, ``_bundle``, ``_runner``, ``_toolchain``, ``_workspace``,
 ``checking.backends.ArtifactChecker`` contract.
 """
 
+import logging
 from pathlib import Path
 from types import TracebackType
-from typing import Self
+from typing import Final, Self
 
 from ..budget import Budget
 from ..checking.backends import Bundle, CheckRequest, CompileResult, ReplayResult
@@ -17,7 +18,7 @@ from ._closure import _ClosureBuilder, _ClosureError, _ClosurePolicy, _StagedClo
 from ._config import _DEFAULT_CONFIG, LeanCheckerConfig
 from ._kernel import probe_dep_mathlib_availability, run_kernel_checker
 from ._mathlib import check_mathlib_availability
-from ._paths import BundleError, has_reserved_root
+from ._paths import BundleError, has_reserved_root, sanitize_log_detail
 from ._pipeline import (
     _ExecutionContext,
     compile_sources,
@@ -38,6 +39,23 @@ from ._toolchain import (
 )
 from ._workspace import _Workspace
 
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
+
+
+def _warn_diagnostic(cause: str, detail: str) -> None:
+    _LOGGER.warning("Lean checker %s: %s", cause, sanitize_log_detail(detail))
+
+
+def _warn_toolchain_error(err: _ToolchainError) -> Incomplete:
+    if err.cause in {"toolchain_unavailable", "mathlib_unavailable"}:
+        _warn_diagnostic(err.cause, err.detail or err.cause)
+    return Incomplete(err.cause)
+
+
+def _warn_if_mathlib_unavailable(outcome: Rejected | Incomplete | None, detail: str) -> None:
+    if outcome == Incomplete("mathlib_unavailable"):
+        _warn_diagnostic("mathlib_unavailable", detail)
+
 
 def _check_mathlib_preflight(
     validated: _ValidatedRequest,
@@ -47,7 +65,16 @@ def _check_mathlib_preflight(
 ) -> Rejected | Incomplete | None:
     if any(has_reserved_root(mod, toolchain.reserved_roots) for mod in validated.self_order):
         return Rejected("reserved_module_shadow")
-    return check_mathlib_availability(request.compilation_order, toolchain.mathlib, budget=budget)
+    outcome = check_mathlib_availability(
+        request.compilation_order, toolchain.mathlib, budget=budget
+    )
+    detail = (
+        "artifact imports Mathlib but mathlib_root is not configured"
+        if toolchain.mathlib is None
+        else f"artifact imports uncached Mathlib module(s) under {toolchain.mathlib.root}"
+    )
+    _warn_if_mathlib_unavailable(outcome, detail)
+    return outcome
 
 
 class LeanArtifactChecker:
@@ -103,6 +130,15 @@ class LeanArtifactChecker:
         """Returns the static 32-byte digest of semantic checker policy."""
         return self._policy_fingerprint
 
+    def _probe_runner(self, budget: Budget) -> Incomplete | None:
+        probe_err = self._runner.probe(budget=budget)
+        if probe_err is None:
+            return None
+        if isinstance(probe_err, _ProcessTimedOut):
+            return Incomplete("timeout")
+        _warn_diagnostic("sandbox_unavailable", probe_err.detail)
+        return Incomplete("sandbox_unavailable")
+
     def warm_up(self, *, budget: Budget) -> Incomplete | None:
         """Discovers the local Lean toolchain and builds the kernel checker once eagerly.
 
@@ -119,15 +155,13 @@ class LeanArtifactChecker:
             raise RuntimeError("LeanArtifactChecker is closed")
         budget.check()
         budget.charge(1)
-        probe_err = self._runner.probe(budget=budget)
-        if probe_err is not None:
-            return Incomplete(
-                "timeout" if isinstance(probe_err, _ProcessTimedOut) else "sandbox_unavailable"
-            )
+        probe_failed = self._probe_runner(budget)
+        if probe_failed is not None:
+            return probe_failed
         try:
             self._toolchain.ensure(budget)
         except _ToolchainError as err:
-            return Incomplete(err.cause)
+            return _warn_toolchain_error(err)
         return None
 
     def close(self) -> None:
@@ -158,11 +192,9 @@ class LeanArtifactChecker:
         validated = validate_request(request, budget=budget)
         if isinstance(validated, Rejected):
             return validated
-        probe_err = self._runner.probe(budget=budget)
-        if probe_err is not None:
-            return Incomplete(
-                "timeout" if isinstance(probe_err, _ProcessTimedOut) else "sandbox_unavailable"
-            )
+        probe_failed = self._probe_runner(budget)
+        if probe_failed is not None:
+            return probe_failed
         return validated
 
     def _ensure_toolchain(
@@ -171,7 +203,7 @@ class LeanArtifactChecker:
         try:
             toolchain = self._toolchain.ensure(budget)
         except _ToolchainError as err:
-            return Incomplete(err.cause)
+            return _warn_toolchain_error(err)
         if normalize_toolchain_version(artifact_toolchain) != toolchain.lean.version:
             return Incomplete("toolchain_mismatch")
         return toolchain
@@ -217,13 +249,18 @@ class LeanArtifactChecker:
                 and closure.dep_oleans
                 and toolchain.mathlib is not None
             ):
-                return (
-                    probe_dep_mathlib_availability(ctx, closure, self._runner, budget) or compiled
+                probed = probe_dep_mathlib_availability(ctx, closure, self._runner, budget)
+                _warn_if_mathlib_unavailable(
+                    probed, f"dependency requires uncached Mathlib under {toolchain.mathlib.root}"
                 )
+                return probed or compiled
             if isinstance(compiled, Rejected | Incomplete):
                 return compiled
             checked = run_kernel_checker(ctx, closure, compiled.self_oleans, self._runner, budget)
             if isinstance(checked, Rejected | Incomplete):
+                _warn_if_mathlib_unavailable(
+                    checked, "kernel checker could not load cached Mathlib module(s)"
+                )
                 return checked
             return finalize_compile(ctx, closure, compiled, checked[0], budget)
 
@@ -276,5 +313,8 @@ class LeanArtifactChecker:
             self_oleans = stage_decoded_self(decoded, ws)
             checked = run_kernel_checker(ctx, closure, self_oleans, self._runner, budget)
             if isinstance(checked, Rejected | Incomplete):
+                _warn_if_mathlib_unavailable(
+                    checked, "kernel checker could not load cached Mathlib module(s) during replay"
+                )
                 return checked
             return finalize_replay(ctx, decoded, checked[0], bundle, budget)

@@ -93,7 +93,11 @@ def _read_optional_sidecars(
     for (kind, suffix), path in zip(specs, (srv_path, prv_path), strict=True):
         try:
             data = read_untrusted_file_nofollow(
-                path, root_dir=root_dir, max_bytes=rem, budget=budget
+                path,
+                root_dir=root_dir,
+                max_bytes=rem,
+                require_olean_magic=True,
+                budget=budget,
             )
         except _UntrustedFileError as err:
             return err

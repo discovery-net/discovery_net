@@ -1,11 +1,12 @@
 """POSIX resource limits, Linux cgroup v2 scopes, and macOS RSS inspection.
 
 Provides stdlib-only OS limit primitives used by ``_exec`` and ``_sandbox``
-without importing any Lean, filesystem-staging, or verification modules.
+without importing any Lean, filesystem-staging, or runner modules.
 """
 
 import contextlib
 import errno
+import logging
 import os
 import signal
 import subprocess
@@ -16,14 +17,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from ._paths import sanitize_log_detail
+
 if sys.platform != "win32":
     import resource
 
+DEFAULT_MAX_OPEN_FILES: Final[int] = 1024
+
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 _CGROUP_RMDIR_RETRIES: Final[int] = 50
 _CGROUP_RMDIR_SLEEP_SECONDS: Final[float] = 0.02
 _PS_TIMEOUT_SECONDS: Final[float] = 1.0
 _DEFAULT_MAX_WRITE_ENTRIES: Final[int] = 4096
 _O_WRONLY_NO_CREAT: Final[int] = os.O_WRONLY
+_O_DIRECTORY: Final[int] = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
 # Bash 3.2 on macOS uses 1024-byte blocks for `ulimit -f` and requires lowering
 # soft before hard; each limit is clamped so inherited ceilings are never raised.
 _MACOS_ULIMIT_SCRIPT: Final[str] = (
@@ -36,21 +44,23 @@ _MACOS_ULIMIT_SCRIPT: Final[str] = (
     "}; "
     "_set_both c 0; "
     '_set_both f "$1"; '
+    '_set_both n "$4"; '
     '_cs=$(ulimit -St); _ch=$(ulimit -Ht); _st="$2"; _ht="$3"; '
     'if [ "$_ch" != unlimited ] && [ "$_ht" -gt "$_ch" ]; then _ht="$_ch"; fi; '
     'if [ "$_st" -gt "$_ht" ]; then _st="$_ht"; fi; '
     'if [ "$_cs" = unlimited ] || [ "$_st" -lt "$_cs" ]; then ulimit -St "$_st" || exit 1; fi; '
     'if [ "$_ch" = unlimited ] || [ "$_ht" -lt "$_ch" ]; then ulimit -Ht "$_ht" || exit 1; fi; '
-    'shift 3; exec "$@"'
+    'shift 4; exec "$@"'
 )
 
 
 @dataclass(frozen=True, slots=True)
 class _RlimitBounds:
-    """CPU and file-size ceilings applied without raising inherited limits."""
+    """CPU, file-size, and open-file ceilings applied without raising inherited limits."""
 
     cpu_seconds: int
     fsize_bytes: int
+    nofile: int = DEFAULT_MAX_OPEN_FILES
 
 
 class _CgroupV2Scope:
@@ -187,7 +197,7 @@ def _clamp_rlimit_pair(soft: int, hard: int, new_soft: int, new_hard: int) -> tu
 
 
 def apply_linux_prlimits(pid: int, bounds: _RlimitBounds) -> bool:
-    """Lowers soft and hard CPU, file-size, and core limits on ``pid`` from the parent."""
+    """Lowers soft and hard CPU, file-size, open-file, and core limits on ``pid``."""
     if not sys.platform.startswith("linux"):
         return False
     prlimit_fn = getattr(resource, "prlimit", None)
@@ -196,6 +206,7 @@ def apply_linux_prlimits(pid: int, bounds: _RlimitBounds) -> bool:
     caps = (
         (resource.RLIMIT_CPU, bounds.cpu_seconds, bounds.cpu_seconds + 1),
         (resource.RLIMIT_FSIZE, bounds.fsize_bytes, bounds.fsize_bytes),
+        (resource.RLIMIT_NOFILE, bounds.nofile, bounds.nofile),
         (resource.RLIMIT_CORE, 0, 0),
     )
     try:
@@ -207,21 +218,28 @@ def apply_linux_prlimits(pid: int, bounds: _RlimitBounds) -> bool:
     return True
 
 
+def _format_rlimit_arg(soft: int, hard: int) -> str:
+    return f"{soft}" if soft == hard else f"{soft}:{hard}"
+
+
 def wrap_with_prlimit(
     args: tuple[str, ...], *, prlimit_binary: str, bounds: _RlimitBounds
 ) -> tuple[str, ...]:
-    """Prepends ``prlimit`` CPU, file-size, and core-dump ceilings clamped to host limits."""
+    """Prepends ``prlimit`` CPU, file-size, open-file, and core-dump ceilings."""
     cpu_soft, cpu_hard = _clamp_rlimit_pair(
         *resource.getrlimit(resource.RLIMIT_CPU), bounds.cpu_seconds, bounds.cpu_seconds + 1
     )
     fsize_soft, fsize_hard = _clamp_rlimit_pair(
         *resource.getrlimit(resource.RLIMIT_FSIZE), bounds.fsize_bytes, bounds.fsize_bytes
     )
-    fsize_arg = f"{fsize_soft}" if fsize_soft == fsize_hard else f"{fsize_soft}:{fsize_hard}"
+    nofile_soft, nofile_hard = _clamp_rlimit_pair(
+        *resource.getrlimit(resource.RLIMIT_NOFILE), bounds.nofile, bounds.nofile
+    )
     return (
         prlimit_binary,
         f"--cpu={cpu_soft}:{cpu_hard}",
-        f"--fsize={fsize_arg}",
+        f"--fsize={_format_rlimit_arg(fsize_soft, fsize_hard)}",
+        f"--nofile={_format_rlimit_arg(nofile_soft, nofile_hard)}",
         "--core=0",
         "--",
         *args,
@@ -239,6 +257,7 @@ def wrap_with_macos_ulimit(args: tuple[str, ...], *, bounds: _RlimitBounds) -> t
         str(fsize_kib),
         str(bounds.cpu_seconds),
         str(bounds.cpu_seconds + 1),
+        str(bounds.nofile),
         *args,
     )
 
@@ -251,34 +270,54 @@ class _DiskScanState:
     entries: int = 0
 
 
-def _entry_size_or_subdir(entry: os.DirEntry[str]) -> int | Path | None:
+def _entry_size_or_subdir(entry: os.DirEntry[str], parent: Path) -> int | Path | None:
     try:
         if entry.is_dir(follow_symlinks=False):
-            return Path(entry.path)
+            return parent / entry.name
         if entry.is_file(follow_symlinks=False):
             return entry.stat(follow_symlinks=False).st_size
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
     return None
 
 
-def _scan_dir_entries(path: Path, state: _DiskScanState) -> list[Path] | None:
-    try:
+def _accumulate_entry(
+    entry: os.DirEntry[str], parent: Path, state: _DiskScanState, subdirs: list[Path]
+) -> bool:
+    state.entries += 1
+    item = _entry_size_or_subdir(entry, parent)
+    if isinstance(item, Path):
+        subdirs.append(item)
+    elif item is not None:
+        state.bytes_used += item
+    return state.entries <= state.max_entries and state.bytes_used <= state.max_bytes
+
+
+def _scan_dir_fd(path: Path, state: _DiskScanState, subdirs: list[Path]) -> bool:
+    if os.scandir not in os.supports_fd:
         with os.scandir(path) as it:
-            entries = list(it)
-    except OSError:
-        return []
+            return all(_accumulate_entry(entry, path, state, subdirs) for entry in it)
+    fd = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+    try:
+        with os.scandir(fd) as it:
+            return all(_accumulate_entry(entry, path, state, subdirs) for entry in it)
+    finally:
+        os.close(fd)
+
+
+def _scan_dir_entries(path: Path, state: _DiskScanState) -> list[Path] | None:
     subdirs: list[Path] = []
-    for entry in entries:
-        state.entries += 1
-        item = _entry_size_or_subdir(entry)
-        if isinstance(item, Path):
-            subdirs.append(item)
-        elif item is not None:
-            state.bytes_used += item
-        if state.entries > state.max_entries or state.bytes_used > state.max_bytes:
-            return None
-    return subdirs
+    try:
+        ok = _scan_dir_fd(path, state, subdirs)
+    except FileNotFoundError:
+        return subdirs
+    except NotADirectoryError:
+        # On macOS, O_DIRECTORY | O_NOFOLLOW raises ENOTDIR on symlinks; fail closed on symlinks.
+        return None if path.is_symlink() else subdirs
+    except OSError:
+        # Fail closed on PermissionError (e.g. chmod 0o000), ELOOP, or other I/O failures.
+        return None
+    return subdirs if ok else None
 
 
 def disk_quota_exceeded(
@@ -295,8 +334,13 @@ def disk_quota_exceeded(
     return False
 
 
-def macos_pgid_rss_bytes(pgid: int) -> int:
-    """Returns aggregate resident memory in bytes for macOS process group ``pgid``."""
+def macos_pgid_rss_bytes(pgid: int) -> int | None:
+    """Returns aggregate resident memory in bytes for macOS process group ``pgid``.
+
+    Returns ``0`` when the process group has exited cleanly, and ``None`` when
+    ``/bin/ps`` fails or times out so the caller can enforce per-subprocess
+    fail-closed error ceilings without global state.
+    """
     try:
         completed = subprocess.run(
             ("/bin/ps", "-o", "rss=", "-g", str(pgid)),
@@ -306,10 +350,17 @@ def macos_pgid_rss_bytes(pgid: int) -> int:
             check=False,
             timeout=_PS_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.SubprocessError):
-        return 0
+    except (OSError, subprocess.SubprocessError) as err:
+        detail = sanitize_log_detail(str(err) or type(err).__name__)
+        _LOGGER.warning("macOS RSS probe error for pgid %d: %s", pgid, detail)
+        return None
     if completed.returncode != 0:
-        return 0
+        stderr = completed.stderr.strip()
+        if completed.returncode == 1 and not stderr:
+            return 0
+        detail = sanitize_log_detail(f"ps exited {completed.returncode}: {stderr or 'unknown'}")
+        _LOGGER.warning("macOS RSS probe error for pgid %d: %s", pgid, detail)
+        return None
     total_kib = 0
     for line in completed.stdout.splitlines():
         token = line.strip()

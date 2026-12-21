@@ -7,6 +7,7 @@ confinement cannot be configured. In production Linux deployments, place
 write-directory quota watchdog.
 """
 
+import logging
 import math
 import os
 import shutil
@@ -26,6 +27,7 @@ from ._os_limits import (
     wrap_with_macos_ulimit,
     wrap_with_prlimit,
 )
+from ._paths import sanitize_log_detail
 from ._runner import (
     _UNAVAILABLE_RUNNER,
     _HostCommandSpec,
@@ -51,6 +53,7 @@ from ._sandbox_policy import build_seatbelt_profile as build_seatbelt_profile
 from ._sandbox_policy import validate_mounts as validate_mounts
 from ._workspace import cleanup_owned_dir, make_private_tempdir
 
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 _CANONICAL_TRUE_PATHS: Final[tuple[str, ...]] = ("/usr/bin/true", "/bin/true")
 _PROBE_MAX_TIMEOUT_SECONDS: Final[float] = 10.0
 _PROBE_MAX_OUTPUT_BYTES: Final[int] = 64 * 1024
@@ -89,6 +92,14 @@ class _ProbeOptions:
     timeout_seconds: float
     workspace_base: Path | None
     sandbox: SandboxConfig
+
+
+def _warn_sandbox_unavailable(
+    err: _ProcessSandboxUnavailable, *, emit: bool = True
+) -> _ProcessSandboxUnavailable:
+    if emit:
+        _LOGGER.warning("Lean OS sandbox unavailable: %s", sanitize_log_detail(err.detail))
+    return err
 
 
 def _prepare_sandbox_run(
@@ -167,19 +178,28 @@ def _run_probe_once(
 class _CachedProbeRunner:
     """Thread-safe lazy sandbox probe state shared by Linux and macOS runners."""
 
-    __slots__ = ("_lock", "_options", "_state")
+    __slots__ = ("_in_probe", "_lock", "_options", "_state")
 
     def __init__(self, options: _ProbeOptions) -> None:
         self._options = options
         self._lock = threading.Lock()
         self._state: _ProbeState = _PROBE_PENDING
+        self._in_probe = False
+
+    @property
+    def in_probe(self) -> bool:
+        return self._in_probe
 
     def probe(self, runner: _ProcessRunner, *, budget: Budget) -> _ProbeFailure | None:
         budget.check()
         with self._lock:
             if not isinstance(self._state, _ProbePending):
                 return self._state if isinstance(self._state, _ProcessSandboxUnavailable) else None
-            result = _run_probe_once(runner, self._options, budget)
+            self._in_probe = True
+            try:
+                result = _run_probe_once(runner, self._options, budget)
+            finally:
+                self._in_probe = False
             if isinstance(result, _ProcessTimedOut):
                 return result  # Do not negatively cache transient timeouts.
             self._state = result
@@ -247,7 +267,10 @@ class _LinuxBwrapRunner:
 
     def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         """Runs ``spec`` inside ``bwrap`` with hard rlimits and mandatory cgroup v2 limits."""
+        emit = not self._probe.in_probe
         prepared = _prepare_sandbox_run(spec, budget)
+        if isinstance(prepared, _ProcessSandboxUnavailable):
+            return _warn_sandbox_unavailable(prepared, emit=emit)
         if not isinstance(prepared, _PreparedRun):
             return prepared
         args = _build_bwrap_args_resolved(spec, prepared.mounts, bwrap_binary=self._bwrap_binary)
@@ -257,7 +280,7 @@ class _LinuxBwrapRunner:
             )
         scope = self._open_cgroup(spec.limits)
         if isinstance(scope, _ProcessSandboxUnavailable):
-            return scope
+            return _warn_sandbox_unavailable(scope, emit=emit)
         try:
             hooks = _ExecutionHooks(
                 cgroup_scope=scope,
@@ -269,7 +292,10 @@ class _LinuxBwrapRunner:
             cmd = _HostCommandSpec(
                 args, spec.cwd, {}, prepared.effective_timeout, spec.limits.max_output_bytes
             )
-            return execute_bounded_process(cmd, budget=budget, hooks=hooks)
+            outcome = execute_bounded_process(cmd, budget=budget, hooks=hooks)
+            if isinstance(outcome, _ProcessSandboxUnavailable):
+                return _warn_sandbox_unavailable(outcome, emit=emit)
+            return outcome
         finally:
             scope.cleanup()
 
@@ -293,7 +319,10 @@ class _MacOSSeatbeltRunner:
 
     def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         """Runs ``spec`` under a deny-default Seatbelt profile with hard ulimit and RSS caps."""
+        emit = not self._probe.in_probe
         prepared = _prepare_sandbox_run(spec, budget)
+        if isinstance(prepared, _ProcessSandboxUnavailable):
+            return _warn_sandbox_unavailable(prepared, emit=emit)
         if not isinstance(prepared, _PreparedRun):
             return prepared
         profile = _build_seatbelt_profile_resolved(spec.mounts, prepared.mounts)
@@ -309,7 +338,10 @@ class _MacOSSeatbeltRunner:
         cmd = _HostCommandSpec(
             wrapped, spec.cwd, spec.env, prepared.effective_timeout, spec.limits.max_output_bytes
         )
-        return execute_bounded_process(cmd, budget=budget, hooks=hooks)
+        outcome = execute_bounded_process(cmd, budget=budget, hooks=hooks)
+        if isinstance(outcome, _ProcessSandboxUnavailable):
+            return _warn_sandbox_unavailable(outcome, emit=emit)
+        return outcome
 
 
 def _resolve_optional_binary(name: str) -> str | None:

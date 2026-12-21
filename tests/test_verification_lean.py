@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import json
+import logging
 import os
 import random
 import shutil
@@ -10,12 +11,14 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import tracemalloc
 from collections.abc import Iterator
 from dataclasses import dataclass
 from importlib.util import resolve_name
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -50,11 +53,13 @@ from discovery_net.verification.lean._paths import (
     OLEAN_MAGIC,
     ArtifactRole,
     BundleError,
+    BundleFileKind,
     compute_instance_digest,
     folded_module_name,
     is_valid_module_name,
     module_to_rel_path,
     path_to_module,
+    sanitize_log_detail,
     type_digest_prefix,
 )
 from discovery_net.verification.lean._protocol import (
@@ -114,6 +119,10 @@ _FAKE_FP = b"\xab" * 32
 _FAKE_FP_HEX = _FAKE_FP.hex()
 _FAKE_OLEAN = OLEAN_MAGIC + b"\x00" * 27
 _FAKE_SEALED = OLEAN_MAGIC + b"\x01" * 27
+_FAKE_SERVER = OLEAN_MAGIC + b"\x02" * 27
+_FAKE_PRIVATE = OLEAN_MAGIC + b"\x03" * 27
+_FAKE_SEALED_SERVER = OLEAN_MAGIC + b"\x04" * 27
+_FAKE_SEALED_PRIVATE = OLEAN_MAGIC + b"\x05" * 27
 _TOOLCHAIN = "v4.36.0"
 
 _HELGI_CLAIM_SRC = (
@@ -278,8 +287,8 @@ requires_lean_436 = pytest.mark.skipif(
 )
 def test_bundle_roundtrip_all_roles_and_sidecars(role: ArtifactRole, has_target: bool) -> None:
     extra = (
-        BundleFileInput("self_server", "Main", b"srv-bytes"),
-        BundleFileInput("self_private", "Main", b"prv-bytes"),
+        BundleFileInput("self_server", "Main", _FAKE_SERVER),
+        BundleFileInput("self_private", "Main", _FAKE_PRIVATE),
         BundleFileInput("self_olean", "Helper", _FAKE_OLEAN),
     )
     assumps = ("22" * 32,) if role in {"proof", "refutation"} else ()
@@ -304,7 +313,7 @@ def test_bundle_roundtrip_all_roles_and_sidecars(role: ArtifactRole, has_target:
     assert meta.assumption_instances == assumps
     assert (decoded.entry_for("sealed_olean", "Main") is not None) == (role in {"claim", "axiom"})
     srv = decoded.entry_for("self_server", "Main")
-    assert srv is not None and bytes(decoded.payload_view(srv)) == b"srv-bytes"
+    assert srv is not None and bytes(decoded.payload_view(srv)) == _FAKE_SERVER
 
 
 def test_bundle_sealed_sidecars_validation() -> None:
@@ -312,8 +321,8 @@ def test_bundle_sealed_sidecars_validation() -> None:
         _BundleOpts(
             role="claim",
             extra_files=(
-                BundleFileInput("sealed_server", "Main", b"s-srv"),
-                BundleFileInput("sealed_private", "Main", b"s-prv"),
+                BundleFileInput("sealed_server", "Main", _FAKE_SEALED_SERVER),
+                BundleFileInput("sealed_private", "Main", _FAKE_SEALED_PRIVATE),
             ),
         )
     )
@@ -322,22 +331,83 @@ def test_bundle_sealed_sidecars_validation() -> None:
     )
     srv = dec.entry_for("sealed_server", "Main")
     prv = dec.entry_for("sealed_private", "Main")
-    assert srv is not None and bytes(dec.payload_view(srv)) == b"s-srv"
-    assert prv is not None and bytes(dec.payload_view(prv)) == b"s-prv"
+    assert srv is not None and bytes(dec.payload_view(srv)) == _FAKE_SEALED_SERVER
+    assert prv is not None and bytes(dec.payload_view(prv)) == _FAKE_SEALED_PRIVATE
     with pytest.raises(BundleError, match="corrupt_bundle"):
         _make_bundle(
-            _BundleOpts(role="claim", extra_files=(BundleFileInput("sealed_server", "Main", b"x"),))
+            _BundleOpts(
+                role="claim",
+                extra_files=(BundleFileInput("sealed_server", "Main", _FAKE_SEALED_SERVER),),
+            )
         )
     with pytest.raises(BundleError, match="corrupt_bundle"):
         _make_bundle(
             _BundleOpts(
                 role="definition",
                 extra_files=(
-                    BundleFileInput("sealed_server", "Main", b"a"),
-                    BundleFileInput("sealed_private", "Main", b"b"),
+                    BundleFileInput("sealed_server", "Main", _FAKE_SEALED_SERVER),
+                    BundleFileInput("sealed_private", "Main", _FAKE_SEALED_PRIVATE),
                 ),
             )
         )
+
+
+@pytest.mark.parametrize("bad_sidecar", [b"short", b"NOTOLEAN" + b"\x00" * 24])
+def test_bundle_rejects_invalid_sidecar_olean_magic(bad_sidecar: bytes) -> None:
+    with pytest.raises(BundleError, match="corrupt_bundle"):
+        _make_bundle(
+            _BundleOpts(
+                role="definition",
+                extra_files=(
+                    BundleFileInput("self_server", "Main", bad_sidecar),
+                    BundleFileInput("self_private", "Main", _FAKE_PRIVATE),
+                ),
+            )
+        )
+    bad_manifest = _valid_manifest_dict()
+    base_files = bad_manifest["files"]
+    assert isinstance(base_files, list)
+    extras = [
+        {
+            "kind": k,
+            "module": "Main",
+            "path": f"Main.olean.{s}",
+            "size": len(b),
+            "sha256": hashlib.sha256(b).hexdigest(),
+        }
+        for k, s, b in (
+            ("self_private", "private", _FAKE_PRIVATE),
+            ("self_server", "server", bad_sidecar),
+        )
+    ]
+    bad_manifest["files"] = sorted(
+        [*base_files, *extras], key=lambda x: (str(x["kind"]), str(x["module"]))
+    )
+    with pytest.raises(BundleError, match="corrupt_bundle"):
+        decode_bundle(
+            _raw_frame(bad_manifest, _FAKE_OLEAN + _FAKE_PRIVATE + bad_sidecar),
+            max_bundle_bytes=1024 * 1024,
+            max_olean_bytes=512 * 1024,
+            budget=_budget(),
+        )
+
+
+def test_bundle_decoded_entry_for_uses_o1_mapping_index() -> None:
+    mods = tuple(f"M{i}" for i in range(64))
+    extra = tuple(BundleFileInput("self_olean", mod, _FAKE_OLEAN) for mod in mods[1:])
+    raw = _make_bundle(
+        _BundleOpts(role="definition", module=mods[0], extra_files=extra, self_order=mods)
+    )
+    dec = decode_bundle(
+        raw, max_bundle_bytes=4 * 1024 * 1024, max_olean_bytes=512 * 1024, budget=_budget()
+    )
+    assert isinstance(dec._by_kind_and_module, MappingProxyType)
+    assert len(dec._by_kind_and_module) == 64
+    for mod in mods:
+        entry = dec.entry_for("self_olean", mod)
+        assert entry is not None and entry.module == mod
+    assert dec.entry_for("self_server", mods[0]) is None
+    assert dec.entry_for("self_olean", "DoesNotExist") is None
 
 
 def test_bundle_path_helpers_and_digests() -> None:
@@ -553,6 +623,75 @@ def test_nofollow_rejects_symlinks_escape_bad_magic_and_oversized(tmp_path: Path
     assert e3.value.is_limit and e3.value.cause == "olean_size_limit"
 
 
+def test_nofollow_rejects_symlink_parent_traversal_and_zero_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "secret.olean").write_bytes(_FAKE_OLEAN)
+    (root / "escape_dir").symlink_to(outside_dir)
+    real_sub = root / "real_sub"
+    real_sub.mkdir()
+    (real_sub / "ok.olean").write_bytes(_FAKE_OLEAN)
+    (root / "inner_link").symlink_to(real_sub)
+    for bad_path in (
+        root / "escape_dir" / "secret.olean",
+        root / "inner_link" / "ok.olean",
+        root / "real_sub" / ".." / "real_sub" / "ok.olean",
+        root,
+    ):
+        with pytest.raises(_UntrustedFileError) as exc:
+            read_untrusted_file_nofollow(bad_path, root_dir=root, max_bytes=1024, budget=_budget())
+        assert not exc.value.is_limit and exc.value.cause == "invalid_module"
+    assert (
+        read_untrusted_file_nofollow(
+            real_sub / "ok.olean", root_dir=root, max_bytes=1024, budget=_budget()
+        )
+        == _FAKE_OLEAN
+    )
+    monkeypatch.setattr(os, "write", lambda _fd, _buf: 0)
+    with pytest.raises(OSError, match="non-positive"):
+        write_new_file(tmp_path / "zero_write.bin", b"abc")
+
+
+def test_nofollow_rejects_symlink_loops_and_handles_mixed_prefix(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "ok.olean").write_bytes(_FAKE_OLEAN)
+    self_loop = root / "self.olean"
+    self_loop.symlink_to(self_loop)
+    loop_a, loop_b = root / "loop_a.olean", root / "loop_b.olean"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    for bad in (self_loop, loop_a):
+        with pytest.raises(_UntrustedFileError) as exc:
+            read_untrusted_file_nofollow(bad, root_dir=root, max_bytes=1024, budget=_budget())
+        assert not exc.value.is_limit and exc.value.cause == "invalid_module"
+    alias_parent = tmp_path / "alias_parent"
+    alias_parent.symlink_to(root)
+    assert (
+        read_untrusted_file_nofollow(
+            alias_parent / "ok.olean", root_dir=root.resolve(), max_bytes=1024, budget=_budget()
+        )
+        == _FAKE_OLEAN
+    )
+    with pytest.raises(_UntrustedFileError):
+        read_untrusted_file_nofollow(
+            alias_parent / "self.olean", root_dir=root.resolve(), max_bytes=1024, budget=_budget()
+        )
+
+
+def test_sanitize_log_detail_strips_control_and_ansi_chars() -> None:
+    raw = "err:\x1b[31mboom\x1b[0m\x00\x07\x7f\x9b\n\tline2\r\n"
+    cleaned = sanitize_log_detail(raw)
+    assert "\x1b" not in cleaned and "\x00" not in cleaned and "\x7f" not in cleaned
+    assert "\x9b" not in cleaned and "\n" not in cleaned and "\r" not in cleaned
+    assert cleaned == "err:[31mboom[0m line2"
+    assert sanitize_log_detail("a" * 40, max_len=10) == "aaaaaaa..."
+
+
 def _checked_bundle(bundle: Bundle, fp: bytes = _FAKE_FP) -> CheckedBundle:
     inst = compute_instance_digest(fp, bundle, budget=_budget())
     return CheckedBundle(Checked(inst, b"\x01" * 32), bundle)
@@ -716,6 +855,43 @@ def test_closure_builder_rechecks_role_on_done_diamond_visit(tmp_path: Path) -> 
             CheckRequest(art, (src,), inputs, ancestors=(p3,)), ("Top",)
         )
     assert exc.value.outcome == Rejected("input_binding_mismatch")
+
+
+def test_closure_builder_meters_repeated_done_diamond_visits(tmp_path: Path) -> None:
+    nodes: list[CheckedBundle] = []
+    for i in range(14):
+        dep_hexes = tuple(n.checked.instance.hex() for n in nodes)
+        nodes.append(
+            _checked_bundle(
+                _make_bundle(
+                    _BundleOpts(role="definition", module=f"N{i}", dep_instances=dep_hexes)
+                )
+            )
+        )
+    top = nodes[-1]
+    src = Source("Top.lean", b"")
+    art = Definition(
+        ref=Ref("top"),
+        toolchain=_TOOLCHAIN,
+        entrypoint="Top.lean",
+        sources=(src,),
+        dependencies=(Ref("n_top"),),
+    )
+    req = CheckRequest(
+        art,
+        (src,),
+        (Binding(Ref("n_top"), "dependency", top.checked, top.bundle),),
+        ancestors=tuple(nodes[:-1]),
+    )
+    policy = _ClosurePolicy(_FAKE_FP, _TOOLCHAIN, 16 * 1024 * 1024, 8 * 1024 * 1024)
+    full_budget = _budget(work=100_000)
+    with _Workspace(tmp_path) as ws:
+        _ClosureBuilder(policy, ws, full_budget).build(req, ("Top",))
+    total_work = full_budget._scopes[0].work_used
+    assert total_work > 90
+    with _Workspace(tmp_path) as ws, pytest.raises(BudgetExceeded) as exc:
+        _ClosureBuilder(policy, ws, _budget(work=total_work - 1)).build(req, ("Top",))
+    assert exc.value.cause == "work"
 
 
 def test_parse_checker_response_contract(tmp_path: Path) -> None:
@@ -948,6 +1124,129 @@ def test_toolchain_negative_discovery_cache(
         with pytest.raises(_ToolchainError, match="toolchain_unavailable"):
             mgr.ensure(_budget())
     assert len(calls) == 1
+
+
+class _ProbeCaptureRunner:
+    def __init__(self, fake_sysroot: Path, *, fail: bool = False) -> None:
+        self.fake_sysroot = fake_sysroot
+        self.fail = fail
+        self.specs: list[_HostCommandSpec] = []
+        self.modes: list[int] = []
+
+    def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
+        budget.charge(1)
+        self.specs.append(spec)
+        self.modes.append(stat.S_IMODE(spec.cwd.stat().st_mode))
+        if self.fail:
+            return _ProcessSpawnError("missing lean")
+        flag = spec.args[1]
+        if flag == "--version":
+            return _ProcessExited(0, b"Lean (version 4.36.0, test)\n", b"", 27)
+        if flag == "--print-prefix":
+            return _ProcessExited(0, f"{self.fake_sysroot}\n".encode(), b"", 10)
+        return _ProcessExited(0, f"{self.fake_sysroot / 'lib' / 'lean'}\n".encode(), b"", 10)
+
+
+def test_toolchain_discovery_uses_private_cwd_and_preserves_elan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_sysroot = tmp_path / "sysroot"
+    (fake_sysroot / "bin").mkdir(parents=True)
+    (fake_sysroot / "lib" / "lean").mkdir(parents=True)
+    (fake_sysroot / "bin" / "lean").write_bytes(b"")
+    custom_elan = tmp_path / "custom_elan"
+    custom_elan.mkdir()
+    (custom_elan / "settings.toml").write_text(
+        'default_toolchain = "leanprover/lean4:v4.36.0"\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ELAN_TOOLCHAIN", raising=False)
+    monkeypatch.setenv("ELAN_HOME", "custom_elan")
+    mgr = _ToolchainManager(
+        LeanCheckerConfig(lean_binary="lean", allow_unsandboxed=True),
+        checker_source=b"",
+        workspace_base=None,
+    )
+    spy = _ProbeCaptureRunner(fake_sysroot)
+    monkeypatch.setattr(mgr, "_runner", spy)
+    assert mgr._ensure_discovered(_budget()).version == "4.36.0"
+    probe_cwd = spy.specs[0].cwd
+    assert probe_cwd != Path(tempfile.gettempdir()).resolve() and not probe_cwd.exists()
+    assert spy.modes == [0o700, 0o700, 0o700]
+    for spec in spy.specs:
+        assert spec.cwd == probe_cwd and spec.env["HOME"] == str(probe_cwd)
+        assert spec.env["ELAN_HOME"] == str(custom_elan.resolve())
+        assert spec.env["ELAN_TOOLCHAIN"] == "leanprover/lean4:v4.36.0"
+        assert spec.env["ELAN_OFFLINE"] == "1"
+
+
+def test_toolchain_discovery_falls_back_to_home_elan_and_cleans_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "fake_home"
+    (fake_home / ".elan").mkdir(parents=True)
+    (fake_home / ".elan" / "settings.toml").write_text(
+        'default_toolchain = "leanprover/lean4:v4.36.0"\n', encoding="utf-8"
+    )
+    monkeypatch.delenv("ELAN_HOME", raising=False)
+    monkeypatch.setenv("ELAN_TOOLCHAIN", "leanprover/lean4:override")
+    monkeypatch.setenv("HOME", str(fake_home))
+    err_mgr = _ToolchainManager(
+        LeanCheckerConfig(lean_binary="lean", allow_unsandboxed=True),
+        checker_source=b"",
+        workspace_base=tmp_path,
+    )
+    spy = _ProbeCaptureRunner(tmp_path, fail=True)
+    monkeypatch.setattr(err_mgr, "_runner", spy)
+    with pytest.raises(_ToolchainError, match="toolchain_unavailable"):
+        err_mgr._ensure_discovered(_budget())
+    assert len(spy.specs) == 1 and spy.modes == [0o700]
+    assert spy.specs[0].env["ELAN_HOME"] == str((fake_home / ".elan").resolve())
+    assert spy.specs[0].env["ELAN_TOOLCHAIN"] == "leanprover/lean4:override"
+    assert spy.specs[0].env["ELAN_OFFLINE"] == "1"
+    assert not spy.specs[0].cwd.exists()
+
+
+def test_checker_logs_actionable_warnings_with_canonical_causes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unavail = LeanArtifactChecker(
+        LeanCheckerConfig(lean_binary="/nonexistent/lean"),
+        _runner=_UNAVAILABLE_RUNNER,
+        _workspace_base=tmp_path,
+    )
+    with caplog.at_level(logging.WARNING):
+        res_sb = unavail.warm_up(budget=_budget())
+    assert res_sb == Incomplete("sandbox_unavailable")
+    assert any(
+        "sandbox_unavailable" in r.message and "allow_unsandboxed" in r.message
+        for r in caplog.records
+    )
+    caplog.clear()
+    missing_tc = LeanArtifactChecker(
+        LeanCheckerConfig(lean_binary="/nonexistent/lean_bin", allow_unsandboxed=True),
+        _runner=_MockRunner(calls=[]),
+        _workspace_base=tmp_path,
+    )
+    monkeypatch.setattr(
+        missing_tc._toolchain,
+        "_runner",
+        type(
+            "_SpawnFail",
+            (),
+            {
+                "run": staticmethod(
+                    lambda _s, *, budget: (budget.charge(1), _ProcessSpawnError("no such file"))[1]
+                )
+            },
+        )(),
+    )
+    with caplog.at_level(logging.WARNING):
+        res_tc = missing_tc.warm_up(budget=_budget())
+    assert res_tc == Incomplete("toolchain_unavailable")
+    assert any(
+        "toolchain_unavailable" in r.message and "no such file" in r.message for r in caplog.records
+    )
 
 
 def test_toolchain_native_timeout_skips_interpreted_fallback(
@@ -2342,3 +2641,406 @@ def test_live_review_1_attack2_eval_overwrite_ro_deps_blocked(
         tamper_art, (tamper_src,), (Binding(Ref("r1d"), "dependency", dep.checked, dep.bundle),)
     )
     assert live_checker.compile_and_check(req, budget=_budget()) == Rejected("compile_failed")
+
+
+@requires_lean_436
+def test_live_statement_duplicate_constant_shadowing_rejected(
+    live_checker: LeanArtifactChecker,
+) -> None:
+    shadow_src = Source(
+        "ShadowNat.lean",
+        b"prelude\nimport Init.Core\n"
+        b"theorem Nat.add_comm : \xe2\x88\x80 (n m : Nat), n + m = m + n := sorry\n",
+    )
+    shadow_art = Claim(
+        ref=Ref("sn"),
+        toolchain=_TOOLCHAIN,
+        entrypoint=shadow_src.path,
+        sources=(shadow_src,),
+        declaration="Nat.add_comm",
+    )
+    assert live_checker.compile_and_check(
+        CheckRequest(shadow_art, (shadow_src,), ()), budget=_budget()
+    ) == Rejected("duplicate_constant")
+    dep = _compile_def(
+        live_checker, "shd", "SharedDef.lean", b"theorem Shared.t : True := trivial\n"
+    )
+    redecl_src = Source("RedeclClaim.lean", b"theorem Shared.t : True := sorry\n")
+    redecl_art = Claim(
+        ref=Ref("shc"),
+        toolchain=_TOOLCHAIN,
+        entrypoint=redecl_src.path,
+        sources=(redecl_src,),
+        declaration="Shared.t",
+        dependencies=(Ref("shd"),),
+    )
+    redecl_req = CheckRequest(
+        redecl_art, (redecl_src,), (Binding(Ref("shd"), "dependency", dep.checked, dep.bundle),)
+    )
+    assert live_checker.compile_and_check(redecl_req, budget=_budget()) == Rejected(
+        "duplicate_constant"
+    )
+
+
+_FORGE_TRIAD_TEMPLATE = """import Lean
+open Lean
+def main : IO Unit := do
+  let mFile := System.FilePath.mk "{base_olean}"
+  let parts ← readModuleDataParts #[
+    mFile, OLeanLevel.server.adjustFileName mFile, OLeanLevel.private.adjustFileName mFile
+  ]
+  let mds := parts.map (·.1)
+  let evilAx := ConstantInfo.axiomInfo {{
+    name := `{mod_name}.evil, levelParams := [], type := mkConst ``False, isUnsafe := false
+  }}
+  let forged := {{
+    mds[{part_idx}]! with
+    constNames := mds[{part_idx}]!.constNames.push `{mod_name}.evil
+    constants := mds[{part_idx}]!.constants.push evilAx
+  }}
+  let outFile := System.FilePath.mk "{out_base}"
+  saveModuleDataParts `{mod_name} #[
+    (OLeanLevel.exported.adjustFileName outFile, {exp_expr}),
+    (OLeanLevel.server.adjustFileName outFile, {srv_expr}),
+    (OLeanLevel.private.adjustFileName outFile, mds[2]!)
+  ]
+"""
+
+
+def _forge_module_triad(
+    lean_exe: str, work_dir: Path, base_olean: Path, mod_name: str, target_part: str
+) -> tuple[bytes, bytes, bytes]:
+    out_base = work_dir / f"forged_{target_part}.olean"
+    forger = work_dir / f"forge_{target_part}.lean"
+    forger.write_text(
+        _FORGE_TRIAD_TEMPLATE.format(
+            base_olean=base_olean,
+            mod_name=mod_name,
+            part_idx=0 if target_part == "exported" else 1,
+            out_base=out_base,
+            exp_expr="forged" if target_part == "exported" else "mds[0]!",
+            srv_expr="forged" if target_part == "server" else "mds[1]!",
+        ),
+        encoding="utf-8",
+    )
+    res = subprocess.run([lean_exe, "--run", str(forger)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    return (
+        out_base.read_bytes(),
+        out_base.with_name(out_base.name + ".server").read_bytes(),
+        out_base.with_name(out_base.name + ".private").read_bytes(),
+    )
+
+
+def _extract_module_triad(bundle: Bundle, mod_name: str, out_olean: Path) -> BundleMetadata:
+    dec = decode_bundle(
+        bundle, max_bundle_bytes=1024 * 1024, max_olean_bytes=1024 * 1024, budget=_budget()
+    )
+    specs: tuple[tuple[BundleFileKind, str], ...] = (
+        ("self_olean", ""),
+        ("self_server", ".server"),
+        ("self_private", ".private"),
+    )
+    for kind, suffix in specs:
+        entry = dec.entry_for(kind, mod_name)
+        assert entry is not None
+        out_olean.with_name(out_olean.name + suffix).write_bytes(bytes(dec.payload_view(entry)))
+    return dec.manifest.meta
+
+
+@requires_lean_436
+def test_live_module_forged_exported_and_server_parts_rejected(
+    live_checker: LeanArtifactChecker, tmp_path: Path
+) -> None:
+    assert _LEAN_436_BIN is not None
+    req = _live_proof_req(
+        "Clean",
+        "module\n\npublic theorem ok : True := trivial\n",
+        decl="ok",
+        path="ModPart/Clean.lean",
+    )
+    res = live_checker.compile_and_check(req, budget=_budget())
+    assert isinstance(res, CheckedBundle)
+    base_olean = tmp_path / "Clean.olean"
+    meta = _extract_module_triad(res.bundle, "ModPart.Clean", base_olean)
+    for part in ("exported", "server"):
+        exp_b, srv_b, prv_b = _forge_module_triad(
+            _LEAN_436_BIN, tmp_path, base_olean, "ModPart.Clean", part
+        )
+        forged = encode_bundle(
+            meta,
+            (
+                BundleFileInput("self_olean", "ModPart.Clean", exp_b),
+                BundleFileInput("self_server", "ModPart.Clean", srv_b),
+                BundleFileInput("self_private", "ModPart.Clean", prv_b),
+            ),
+            max_bundle_bytes=1024 * 1024,
+            max_olean_bytes=1024 * 1024,
+            budget=_budget(),
+        )
+        assert live_checker.replay(req, forged, budget=_budget()) == Rejected("invalid_module"), (
+            part
+        )
+
+
+@requires_lean_436
+def test_live_non_module_sidecar_smuggling_rejected(live_checker: LeanArtifactChecker) -> None:
+    plain_req = _live_proof_req(
+        "PlainMod", "theorem ok : True := trivial\n", decl="ok", path="PlainMod.lean"
+    )
+    plain_res = live_checker.compile_and_check(plain_req, budget=_budget())
+    assert isinstance(plain_res, CheckedBundle)
+    dec = decode_bundle(
+        plain_res.bundle,
+        max_bundle_bytes=1024 * 1024,
+        max_olean_bytes=1024 * 1024,
+        budget=_budget(),
+    )
+    main_entry = dec.entry_for("self_olean", "PlainMod")
+    assert main_entry is not None
+    smuggled = encode_bundle(
+        dec.manifest.meta,
+        (
+            BundleFileInput("self_olean", "PlainMod", bytes(dec.payload_view(main_entry))),
+            BundleFileInput("self_server", "PlainMod", _FAKE_SERVER),
+            BundleFileInput("self_private", "PlainMod", _FAKE_PRIVATE),
+        ),
+        max_bundle_bytes=1024 * 1024,
+        max_olean_bytes=1024 * 1024,
+        budget=_budget(),
+    )
+    assert live_checker.replay(plain_req, smuggled, budget=_budget()) == Rejected("invalid_module")
+    eval_smuggle = (
+        "def plant : IO Unit := do\n"
+        '  let payload := ("olean".toUTF8) ++ ByteArray.mk (Array.replicate 27 0)\n'
+        '  IO.FS.writeBinFile "../out/SmuggleEval.olean.server" payload\n'
+        '  IO.FS.writeBinFile "../out/SmuggleEval.olean.private" payload\n'
+        "#eval plant\n"
+        "theorem ok : True := trivial\n"
+    )
+    eval_req = _live_proof_req("SmuggleEval", eval_smuggle, decl="ok", path="SmuggleEval.lean")
+    assert live_checker.compile_and_check(eval_req, budget=_budget()) == Rejected("invalid_module")
+
+
+@requires_lean_436
+def test_live_module_non_exposed_recursive_helper_claim_accepted(
+    live_checker: LeanArtifactChecker,
+) -> None:
+    code = (
+        b"module\n\n"
+        b"public def recHelper : Nat -> Nat | 0 => 1 | n + 1 => (n + 1) * recHelper n\n"
+        b"public theorem recClaim : recHelper 0 = recHelper 0 := by sorry\n"
+    )
+    src = Source("ModRec/Claim.lean", code)
+    req = CheckRequest(
+        Claim(
+            ref=Ref("mrc"),
+            toolchain=_TOOLCHAIN,
+            entrypoint=src.path,
+            sources=(src,),
+            declaration="recClaim",
+        ),
+        (src,),
+        (),
+    )
+    res = live_checker.compile_and_check(req, budget=_budget())
+    assert isinstance(res, CheckedBundle)
+    assert live_checker.replay(req, res.bundle, budget=_budget()) == res.checked
+
+
+_FORGE_UNSAFE_REC_TEMPLATE = """import Lean
+open Lean
+def main : IO Unit := do
+  let mFile := System.FilePath.mk "{base_olean}"
+  let parts ← readModuleDataParts #[
+    mFile, OLeanLevel.server.adjustFileName mFile, OLeanLevel.private.adjustFileName mFile
+  ]
+  let mds := parts.map (·.1)
+  let recName := `foo._unsafe_rec
+  let fakePriv := ConstantInfo.defnInfo {{
+    name := recName, levelParams := [], type := mkConst ``False,
+    value := mkApp2 (mkConst ``sorryAx [Level.zero]) (mkConst ``False) (mkConst ``Bool.false),
+    hints := .opaque, safety := .partial, all := [recName]
+  }}
+  let fakePub := ConstantInfo.axiomInfo {{
+    name := recName, levelParams := [], type := mkConst ``False, isUnsafe := {ax_unsafe}
+  }}
+  let addC (md : ModuleData) (c : ConstantInfo) : ModuleData :=
+    {{ md with constNames := md.constNames.push c.name, constants := md.constants.push c }}
+  let outFile := System.FilePath.mk "{out_base}"
+  saveModuleDataParts `{mod_name} #[
+    (OLeanLevel.exported.adjustFileName outFile, addC mds[0]! fakePub),
+    (OLeanLevel.server.adjustFileName outFile, addC mds[1]! fakePub),
+    (OLeanLevel.private.adjustFileName outFile, addC mds[2]! fakePriv)
+  ]
+"""
+
+
+def _forge_unsafe_rec_triad(
+    lean_exe: str, work_dir: Path, base_olean: Path, mod_name: str, *, ax_unsafe: bool
+) -> tuple[bytes, bytes, bytes]:
+    tag = "unsafe" if ax_unsafe else "safe"
+    out_base = work_dir / f"forged_rec_{mod_name}_{tag}.olean"
+    script = work_dir / f"forge_rec_{mod_name}_{tag}.lean"
+    script.write_text(
+        _FORGE_UNSAFE_REC_TEMPLATE.format(
+            base_olean=base_olean,
+            mod_name=mod_name,
+            out_base=out_base,
+            ax_unsafe="true" if ax_unsafe else "false",
+        ),
+        encoding="utf-8",
+    )
+    res = subprocess.run([lean_exe, "--run", str(script)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    return (
+        out_base.read_bytes(),
+        out_base.with_name(out_base.name + ".server").read_bytes(),
+        out_base.with_name(out_base.name + ".private").read_bytes(),
+    )
+
+
+def _replace_bundle_triad(
+    clean: Bundle, mod_name: str, triad: tuple[bytes, bytes, bytes]
+) -> Bundle:
+    dec = decode_bundle(
+        clean, max_bundle_bytes=1024 * 1024, max_olean_bytes=1024 * 1024, budget=_budget()
+    )
+    sealed = tuple(
+        BundleFileInput(e.kind, e.module, bytes(dec.payload_view(e)))
+        for e in dec.manifest.files
+        if e.kind.startswith("sealed_")
+    )
+    files = (
+        BundleFileInput("self_olean", mod_name, triad[0]),
+        BundleFileInput("self_server", mod_name, triad[1]),
+        BundleFileInput("self_private", mod_name, triad[2]),
+        *sealed,
+    )
+    return encode_bundle(
+        dec.manifest.meta,
+        files,
+        max_bundle_bytes=1024 * 1024,
+        max_olean_bytes=1024 * 1024,
+        budget=_budget(),
+    )
+
+
+@requires_lean_436
+@pytest.mark.parametrize("ax_unsafe", [False, True])
+def test_live_forged_unsafe_rec_axiom_rejected_on_def_and_claim(
+    live_checker: LeanArtifactChecker, tmp_path: Path, ax_unsafe: bool
+) -> None:
+    assert _LEAN_436_BIN is not None
+    d_src = Source("ForgeRecDef.lean", b"module\n\npublic def foo : Nat := 0\n")
+    c_src = Source(
+        "ForgeRecClm.lean",
+        b"module\n\npublic def foo : Nat := 0\npublic theorem goal : True := by sorry\n",
+    )
+    d_art = Definition(
+        ref=Ref("frd"), toolchain=_TOOLCHAIN, entrypoint=d_src.path, sources=(d_src,)
+    )
+    c_art = Claim(
+        ref=Ref("frc"),
+        toolchain=_TOOLCHAIN,
+        entrypoint=c_src.path,
+        sources=(c_src,),
+        declaration="goal",
+    )
+    for mod_name, req in (
+        ("ForgeRecDef", CheckRequest(d_art, (d_src,), ())),
+        ("ForgeRecClm", CheckRequest(c_art, (c_src,), ())),
+    ):
+        clean = live_checker.compile_and_check(req, budget=_budget())
+        assert isinstance(clean, CheckedBundle)
+        base_olean = tmp_path / f"{mod_name}.olean"
+        _extract_module_triad(clean.bundle, mod_name, base_olean)
+        triad = _forge_unsafe_rec_triad(
+            _LEAN_436_BIN, tmp_path, base_olean, mod_name, ax_unsafe=ax_unsafe
+        )
+        forged = _replace_bundle_triad(clean.bundle, mod_name, triad)
+        assert live_checker.replay(req, forged, budget=_budget()) == Rejected("invalid_module")
+
+
+_MUTATE_INDUCT_TEMPLATE = """import Lean
+open Lean
+def mutateConst (mode : String) (c : ConstantInfo) : Option ConstantInfo :=
+  match mode, c with
+  | "omit_rec", .recInfo v => if v.name == `Box.rec then none else some c
+  | "numIndices", .inductInfo v =>
+    if v.name == `Box then some (.inductInfo {{ v with numIndices := 1 }}) else some c
+  | "numNested", .inductInfo v =>
+    if v.name == `Box then some (.inductInfo {{ v with numNested := 1 }}) else some c
+  | "isRec", .inductInfo v =>
+    if v.name == `Box then some (.inductInfo {{ v with isRec := true }}) else some c
+  | "isReflexive", .inductInfo v =>
+    if v.name == `Box then some (.inductInfo {{ v with isReflexive := true }}) else some c
+  | "mutual_params", .inductInfo v =>
+    if v.name == `MOdd then some (.inductInfo {{ v with numParams := 1 }}) else some c
+  | "mutual_levels", .inductInfo v =>
+    if v.name == `MOdd then some (.inductInfo {{ v with levelParams := [`u] }}) else some c
+  | _, _ => some c
+def main : IO Unit := do
+  let (md, _) ← readModuleData (System.FilePath.mk "{base_olean}")
+  let cs := md.constants.filterMap (mutateConst "{mode}")
+  let mutated := {{ md with constNames := cs.map (·.name), constants := cs }}
+  saveModuleData (System.FilePath.mk "{out_olean}") `IndMut mutated
+"""
+
+
+def _mutate_induct_olean(lean_exe: str, work_dir: Path, base_olean: Path, mode: str) -> bytes:
+    out_olean, script = work_dir / f"mut_{mode}.olean", work_dir / f"mut_{mode}.lean"
+    script.write_text(
+        _MUTATE_INDUCT_TEMPLATE.format(base_olean=base_olean, out_olean=out_olean, mode=mode),
+        encoding="utf-8",
+    )
+    proc = subprocess.run([lean_exe, "--run", str(script)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return out_olean.read_bytes()
+
+
+@requires_lean_436
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "numIndices",
+        "numNested",
+        "isRec",
+        "isReflexive",
+        "mutual_params",
+        "mutual_levels",
+        "omit_rec",
+    ],
+)
+def test_live_forged_inductive_fields_and_omitted_rec_rejected(
+    live_checker: LeanArtifactChecker, tmp_path: Path, mode: str
+) -> None:
+    assert _LEAN_436_BIN is not None
+    code = (
+        b"inductive Box : Type | mk : Nat -> Box\n"
+        b"mutual\n"
+        b"  inductive MEven : Type | zero : MEven | succ : MOdd -> MEven\n"
+        b"  inductive MOdd : Type | succ : MEven -> MOdd\n"
+        b"end\n"
+    )
+    src = Source("IndMut.lean", code)
+    art = Definition(ref=Ref("im"), toolchain=_TOOLCHAIN, entrypoint="IndMut.lean", sources=(src,))
+    req = CheckRequest(art, (src,), ())
+    clean = live_checker.compile_and_check(req, budget=_budget())
+    assert isinstance(clean, CheckedBundle)
+    dec = decode_bundle(
+        clean.bundle, max_bundle_bytes=1024 * 1024, max_olean_bytes=1024 * 1024, budget=_budget()
+    )
+    entry = dec.entry_for("self_olean", "IndMut")
+    assert entry is not None
+    base_olean = tmp_path / "base.olean"
+    base_olean.write_bytes(bytes(dec.payload_view(entry)))
+    mut_bytes = _mutate_induct_olean(_LEAN_436_BIN, tmp_path, base_olean, mode)
+    forged = encode_bundle(
+        dec.manifest.meta,
+        (BundleFileInput("self_olean", "IndMut", mut_bytes),),
+        max_bundle_bytes=1024 * 1024,
+        max_olean_bytes=1024 * 1024,
+        budget=_budget(),
+    )
+    assert live_checker.replay(req, forged, budget=_budget()) == Rejected("invalid_module")
