@@ -12,7 +12,7 @@ from ..checking.backends import CheckKey, Dispute, Record, verdict_of
 from ._accounting import _LogicalByteEstimator, _SizeEstimator, validate_positive_int
 from ._eviction import _EvictionPolicy, _UnpinnedLruPolicy
 
-_DEFAULT_MAX_BYTES: Final[int] = 64 * 1024 * 1024
+_DEFAULT_MAX_BYTES: Final[int] = 256 * 1024 * 1024
 _DEFAULT_MAX_ENTRIES: Final[int] = 65_536
 
 

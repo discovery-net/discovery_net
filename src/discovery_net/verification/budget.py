@@ -25,7 +25,7 @@ from sys import float_info
 from threading import Lock
 from time import monotonic
 from types import TracebackType
-from typing import Final, Literal
+from typing import Final, Literal, Self
 
 type Scope = Literal["operation", "call", "attempt"]
 type ChildScope = Literal["call", "attempt"]
@@ -64,6 +64,17 @@ class Limits:
         if isinstance(self.seconds, bool) or not 0 < self.seconds <= float_info.max:
             raise ValueError("seconds must be a finite positive number")
         object.__setattr__(self, "seconds", float(self.seconds))
+
+    @classmethod
+    def default(
+        cls,
+        *,
+        seconds: float = 300.0,
+        work: int = 10_000_000,
+        transient_bytes: int = 512 * 1024 * 1024,
+    ) -> Self:
+        """Returns sensible default resource ceilings for a verification scope."""
+        return cls(work=work, transient_bytes=transient_bytes, seconds=seconds)
 
 
 class BudgetExceeded(Exception):

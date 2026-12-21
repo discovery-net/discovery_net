@@ -1,31 +1,37 @@
 """Public contract types and runtime entry points for standalone verification.
 
 Exposes the caller-facing graph models, resource limits, runtime protocols
-(``Engine`` and ``Verifier``), sequential ``LocalEngine`` implementation, and
-mathematical result types. Callers supply the full finite graph in each request;
-internal planning, per-artifact checking, evaluation, Lean execution, and
-storage subsystems stay behind this boundary.
+(``Engine``, ``Verifier``, and ``VerificationObserver``), sequential
+``LocalEngine`` implementation, and mathematical result types. Callers supply
+the full finite graph in each request; internal planning, per-artifact checking,
+evaluation, Lean execution, and storage subsystems stay behind this boundary.
 
 Typical usage example:
-    limits = Limits(work=100_000, transient_bytes=64_000_000, seconds=30.0)
-    engine = LocalEngine(checker=checker, limits=limits)
-    with engine.operation() as verifier:
-        outcome = verifier.verify(VerificationRequest(context=ctx, root=claim_ref))
+    limits = Limits.default(seconds=30.0)
+    with LocalEngine(checker=checker, limits=limits) as engine:
+        with engine.operation() as verifier:
+            outcome = verifier.verify(VerificationRequest(context=ctx, root=claim_ref))
 """
 
-from .budget import Limits
+from .budget import Budget, BudgetExceeded, Limits
 from .evaluation import AssessmentResult, AssessmentStatus, DerivationResult, DerivationStatus
 from .models import (
     Artifact,
     Axiom,
+    Blocked,
+    Checked,
     Claim,
     Definition,
     Derivation,
     Discharge,
+    Incomplete,
+    LocalOutcome,
     Mode,
+    Observation,
     Proof,
     Ref,
     Refutation,
+    Rejected,
     Source,
     VerificationContext,
     VerificationRequest,
@@ -34,8 +40,13 @@ from .runtime import (
     DerivationOutcome,
     Engine,
     InvalidRequest,
+    InvalidRequestCause,
+    LimitCause,
     LimitExceeded,
+    LimitScope,
+    LimitStage,
     LocalEngine,
+    VerificationObserver,
     VerificationOutcome,
     Verifier,
 )
@@ -45,6 +56,10 @@ __all__ = [
     "AssessmentResult",
     "AssessmentStatus",
     "Axiom",
+    "Blocked",
+    "Budget",
+    "BudgetExceeded",
+    "Checked",
     "Claim",
     "Definition",
     "Derivation",
@@ -53,16 +68,25 @@ __all__ = [
     "DerivationStatus",
     "Discharge",
     "Engine",
+    "Incomplete",
     "InvalidRequest",
+    "InvalidRequestCause",
+    "LimitCause",
     "LimitExceeded",
+    "LimitScope",
+    "LimitStage",
     "Limits",
     "LocalEngine",
+    "LocalOutcome",
     "Mode",
+    "Observation",
     "Proof",
     "Ref",
     "Refutation",
+    "Rejected",
     "Source",
     "VerificationContext",
+    "VerificationObserver",
     "VerificationOutcome",
     "VerificationRequest",
     "Verifier",

@@ -38,7 +38,13 @@ from ..models import (
 from ..planning import Plan
 from ._execution import ExecPolicy, TargetOutcome, TargetStatus, _ExecutionUnit
 from ._selector import _PremiseResolver, _SequentialSelector
-from ._validation import LimitExceeded, ValidatedDerivation, ValidatedRequest, limit_from_budget
+from ._validation import (
+    LimitExceeded,
+    ValidatedDerivation,
+    ValidatedRequest,
+    VerificationObserver,
+    limit_from_budget,
+)
 
 
 class _Settled:
@@ -70,6 +76,7 @@ class CallEnv:
     budget: Budget
     mode: Mode
     attempt_limits: Limits | None
+    observer: VerificationObserver | None = None
 
 
 def _init_plan_and_forced(
@@ -123,7 +130,7 @@ class _CallCoordinator:
         self._selector = _SequentialSelector(
             env.validated.by_ref, env.validated.witnesses_by_target
         )
-        policy = ExecPolicy(env.mode, forced, env.attempt_limits)
+        policy = ExecPolicy(env.mode, forced, env.attempt_limits, env.observer)
         self._unit = _ExecutionUnit(plan, session, env.budget, policy, self._observations)
 
     def _record_outcome(

@@ -142,7 +142,7 @@ def test_constructor_defaults_and_keyword_only() -> None:
     params = sig.parameters
     assert params["max_bytes"].kind is inspect.Parameter.KEYWORD_ONLY
     assert params["max_entries"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert params["max_bytes"].default == 64 * 1024 * 1024
+    assert params["max_bytes"].default == 256 * 1024 * 1024
     assert params["max_entries"].default == 65_536
     with pytest.raises(TypeError):
         MemoryCheckStore(1024)  # type: ignore[call-arg]
