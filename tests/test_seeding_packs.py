@@ -1,5 +1,6 @@
 """Contract tests for committed seed packs, loader ordering, and ledger round-trips."""
 
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,7 +39,16 @@ from discovery_net.wire.envelope import SignedEnvelope
 from discovery_net.wire.signing import sign_artifact, sign_transaction
 
 _PACKS_ROOT = Path(__file__).resolve().parent.parent / "seed" / "packs"
-_SEED_ID_PREFIX = "Seed ID: "
+_MSC_ID_RE = re.compile(r"^MSC2020 classification (\d{2}(?:-XX|[A-Z]xx|[A-Z]\d{2}))\b")
+_ARXIV_ID_RE = re.compile(r"Source: arXiv Category Taxonomy \(`(math\.[A-Z]{2})`\), CC0 1\.0\.\Z")
+
+
+def _extract_logical_id(body: str) -> LogicalId | None:
+    if match := _MSC_ID_RE.match(body):
+        return LogicalId(f"msc2020:{match.group(1)}")
+    if match := _ARXIV_ID_RE.search(body):
+        return LogicalId(f"arxiv:{match.group(1)}")
+    return None
 
 
 class _InMemoryLedgerTarget:
@@ -61,11 +71,8 @@ class _InMemoryLedgerTarget:
                 isinstance(artifact, Contribution)
                 and artifact.kind is ContributionKind.MATHEMATICAL_AREA
             ):
-                last_line = artifact.body.rsplit("\n", 1)[-1]
-                if last_line.startswith(_SEED_ID_PREFIX):
-                    nodes[LogicalId(last_line.removeprefix(_SEED_ID_PREFIX))] = Ref(
-                        artifact_ref(env)
-                    )
+                if (logical_id := _extract_logical_id(artifact.body)) is not None:
+                    nodes[logical_id] = Ref(artifact_ref(env))
             elif (
                 isinstance(artifact, ContributionRelation)
                 and artifact.kind is RelationKind.SUBAREA_OF
@@ -133,11 +140,11 @@ def test_committed_packs_counts_and_rich_encodings() -> None:
     assert len(arxiv[0].edges) == 0
     arxiv_by_id = {node.logical_id: node for node in arxiv[0].nodes}
     assert arxiv_by_id[LogicalId("arxiv:math.NA")].title == "Numerical Analysis"
-    assert "- **Classification:** `math.NA`" in arxiv_by_id[LogicalId("arxiv:math.NA")].body
-    assert "- **Cross-archive alias:** `cs.NA`" in arxiv_by_id[LogicalId("arxiv:math.NA")].body
-    assert "- **Cross-archive alias:** `cs.IT`" in arxiv_by_id[LogicalId("arxiv:math.IT")].body
-    assert "- **Cross-archive alias:** `math-ph`" in arxiv_by_id[LogicalId("arxiv:math.MP")].body
-    assert "- **Cross-archive alias:** `stat.TH`" in arxiv_by_id[LogicalId("arxiv:math.ST")].body
+    assert "**Cross-archive alias:** `cs.NA`" in arxiv_by_id[LogicalId("arxiv:math.NA")].body
+    assert "**Cross-archive alias:** `cs.IT`" in arxiv_by_id[LogicalId("arxiv:math.IT")].body
+    assert "**Cross-archive alias:** `math-ph`" in arxiv_by_id[LogicalId("arxiv:math.MP")].body
+    assert "**Cross-archive alias:** `stat.TH`" in arxiv_by_id[LogicalId("arxiv:math.ST")].body
+    assert "Seed ID:" not in arxiv_by_id[LogicalId("arxiv:math.NA")].body
 
     msc = load_seed_packs(_PACKS_ROOT, ("msc2020-l3",))
     assert [pack.manifest.pack_id for pack in msc] == ["msc2020-l1", "msc2020-l2", "msc2020-l3"]
@@ -146,13 +153,15 @@ def test_committed_packs_counts_and_rich_encodings() -> None:
     msc_by_id = {node.logical_id: node for pack in msc for node in pack.nodes}
     assert msc_by_id[LogicalId("msc2020:19-XX")].title == "K-theory"
     assert msc_by_id[LogicalId("msc2020:05Cxx")].title == "Graph theory"
-    assert "- **Classification:** `05Cxx`" in msc_by_id[LogicalId("msc2020:05Cxx")].body
+    assert msc_by_id[LogicalId("msc2020:05Cxx")].body.startswith("MSC2020 classification 05Cxx.")
     assert "### Scope exclusions" in msc_by_id[LogicalId("msc2020:05Cxx")].body
     assert "`68R10` (" in msc_by_id[LogicalId("msc2020:05Cxx")].body
     assert "### See also\n\n- `05D10` — Ramsey theory" in msc_by_id[LogicalId("msc2020:05C55")].body
     assert msc_by_id[LogicalId("msc2020:05C99")].title == "Graph theory (other)"
     assert "### See mainly\n\n- `37Pxx` — " in msc_by_id[LogicalId("msc2020:11S82")].body
-    assert msc_by_id[LogicalId("msc2020:05Cxx")].body.endswith("\nSeed ID: msc2020:05Cxx")
+    assert "Seed ID:" not in msc_by_id[LogicalId("msc2020:05Cxx")].body
+    assert "**Parent:**" not in msc_by_id[LogicalId("msc2020:05Cxx")].body
+    assert "**Level:**" not in msc_by_id[LogicalId("msc2020:05Cxx")].body
     assert all("\\" not in node.title for pack in msc for node in pack.nodes)
 
 

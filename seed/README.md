@@ -20,20 +20,18 @@ Leaving seeding unset starts an empty graph. Choose packs explicitly:
   (e.g. `Graph theory`, `Combinatorics`, `K-theory`). Inline TeX in MSC2020
   titles is converted to Unicode so headings render cleanly, and all 534
   MSC2020 `NNA99` catch-all nodes add ` (other)` (e.g. `Graph theory (other)`).
-- **Bodies** start with plain prose (compatible with the Inspector's Explore
-  preview, which renders paragraph 1 without `markdown-it`), followed by a
-  Markdown metadata list:
-  - `- **Classification:** \`05Cxx\`` (or \`math.NA\`)
-  - `- **Level:** ...` and `- **Parent:** ...` (MSC2020)
-  - `- **Formal title:** ...` (only when the MSC2020 label contains `\(...\)`,
-    preserving KaTeX rendering in the body)
-  - `- **Cross-archive alias:** ...` (arXiv, when present)
-  - `- **Dataset:** ...` and `- **License:** ...`
-- **Directive sections** (`### Scope exclusions`, `### See mainly`,
-  `### See also`, `### Classification notes`) appear as bullet lists only when
-  present in MSC2020, expanding referenced codes to `` `<code>` `` + label.
-- **Footer:** an anchored final `Seed ID: <scheme>:<code>` line so idempotent
-  loaders can match committed areas without protocol changes.
+- **Bodies** avoid repeating graph edges (`Parent`), implied hierarchy (`Level`),
+  or redundant `Seed ID:` footers:
+  - **MSC2020:** starts with `MSC2020 classification <code>.` (or the catch-all
+    note on `NNA99`), adds `**Formal title:** \(...\)` only when the source label
+    contains TeX math, adds `### Scope exclusions` / `### See mainly` /
+    `### See also` / `### Classification notes` bullet lists only when present,
+    and ends with `Source: MSC2020 (Mathematical Reviews / AMS & zbMATH), CC BY-NC-SA 4.0.`
+  - **arXiv:** starts with the verbatim scope description, adds
+    `**Cross-archive alias:**` only when official, and ends with
+    ``Source: arXiv Category Taxonomy (`math.XX`), CC0 1.0.``
+- **Idempotency key:** loaders match existing `mathematical_area` nodes directly
+  from the embedded classification identifier (no separate `Seed ID:` line).
 
 ## License isolation
 

@@ -89,9 +89,8 @@ Changes from the source CSV:
 - Decoded from Windows-1252 to UTF-8.
 - Converted inline TeX in titles to plain Unicode and disambiguated NNA99 catch-all
   titles with " (other)".
-- Formatted classification metadata and parsed {For ..., see ...} / [...] directives
-  as Markdown bullet lists with expanded MSC code labels from the same table.
-- Added "Seed ID:" footer lines.
+- Formatted {For ..., see ...} and [...] directives as Markdown bullet lists with
+  expanded MSC code labels from the same table and added a concise Source attribution line.
 - Excluded the 503 NN-NN publication-form classes (not mathematical areas).
 """
 
@@ -104,14 +103,6 @@ def _parent_msc_code(code: str) -> str | None:
     if re.fullmatch(r"\d{2}[A-Z]\d{2}", code):
         return f"{code[:3]}xx"
     raise ValueError(f"Unrecognized MSC code: {code!r}")
-
-
-def _msc_level_label(code: str) -> str:
-    if re.fullmatch(r"\d{2}-XX", code):
-        return "Top-level area (MSC2020 level 1)"
-    if re.fullmatch(r"\d{2}[A-Z]xx", code):
-        return "Subarea (MSC2020 level 2)"
-    return "Subject (MSC2020 level 3)"
 
 
 def _plain_math(text: str) -> str:
@@ -184,48 +175,34 @@ def _parse_directives(description: str) -> tuple[str, dict[str, list[str]]]:
     return re.sub(r"\s+", " ", stripped).strip(), directives
 
 
-def _msc_lead_prose(code: str, prose: str, title: str, labels: dict[str, str]) -> str:
+def _msc_lead_prose(code: str, prose: str, title: str, plain_labels: dict[str, str]) -> str:
     parent = _parent_msc_code(code)
     if re.fullmatch(r"\d{2}[A-Z]99", code) and parent is not None:
-        return f"None of the above, but in section {parent} ({_plain_math(labels[parent])})."
+        return (
+            f"MSC2020 classification {code} — none of the above, "
+            f"but in section {parent} ({plain_labels[parent]})."
+        )
     plain_prose = _plain_math(prose)
     if plain_prose != title:
-        return plain_prose
-    if parent is None:
-        return f"Top-level section {code} of the Mathematics Subject Classification (MSC2020)."
-    return f"Classification {code} in {parent} ({_plain_math(labels[parent])}) of MSC2020."
+        return f"MSC2020 classification {code}: {plain_prose}"
+    return f"MSC2020 classification {code}."
 
 
 def _format_msc_body(
     code: str,
     title: str,
     description: str,
-    labels: dict[str, str],
     plain_labels: dict[str, str],
 ) -> str:
     prose, directives = _parse_directives(description)
-    parent = _parent_msc_code(code)
-    meta = [
-        f"- **Classification:** `{code}`",
-        f"- **Level:** {_msc_level_label(code)}",
-    ]
-    if parent is not None:
-        meta.append(f"- **Parent:** `{parent}` — {plain_labels[parent]}")
-    meta.extend(
-        (
-            "- **Dataset:** MSC2020 (Mathematical Reviews / AMS & zbMATH)",
-            "- **License:** CC BY-NC-SA 4.0",
-        )
-    )
-    sections = [_msc_lead_prose(code, prose, title, labels)]
+    sections = [_msc_lead_prose(code, prose, title, plain_labels)]
     if "\\(" in prose:
-        meta.insert(0, f"- **Formal title:** {prose}")
-    sections.append("\n".join(meta))
+        sections.append(f"**Formal title:** {prose}")
     for heading, items in directives.items():
         if items:
             bullets = _format_ref_bullets(items, plain_labels, self_code=code)
             sections.append(f"### {heading}\n\n" + "\n".join(bullets))
-    sections.append(f"Seed ID: msc2020:{code}")
+    sections.append("Source: MSC2020 (Mathematical Reviews / AMS & zbMATH), CC BY-NC-SA 4.0.")
     return "\n\n".join(sections)
 
 
@@ -234,7 +211,6 @@ def _build_msc_layer(
     pattern: str,
     depends_on: tuple[str, ...],
     rows: list[dict[str, str]],
-    labels: dict[str, str],
     plain_labels: dict[str, str],
 ) -> SeedPack:
     selected = sorted(
@@ -249,7 +225,7 @@ def _build_msc_layer(
             SeedNode(
                 logical_id=LogicalId(f"msc2020:{code}"),
                 title=title,
-                body=_format_msc_body(code, title, row["description"], labels, plain_labels),
+                body=_format_msc_body(code, title, row["description"], plain_labels),
             )
         )
         if (parent := _parent_msc_code(code)) is not None:
@@ -278,16 +254,11 @@ def _build_msc_packs(csv_path: Path) -> list[SeedPack]:
         for row in csv.DictReader(io.StringIO(raw), delimiter="\t")
         if not re.fullmatch(r"\d{2}-\d{2}", row["code"])
     ]
-    labels = {row["code"]: row["text"] for row in rows}
-    plain_labels = {code: _plain_math(text) for code, text in labels.items()}
+    plain_labels = {row["code"]: _plain_math(row["text"]) for row in rows}
     return [
-        _build_msc_layer("msc2020-l1", r"\d{2}-XX", (), rows, labels, plain_labels),
-        _build_msc_layer(
-            "msc2020-l2", r"\d{2}[A-Z]xx", ("msc2020-l1",), rows, labels, plain_labels
-        ),
-        _build_msc_layer(
-            "msc2020-l3", r"\d{2}[A-Z]\d{2}", ("msc2020-l2",), rows, labels, plain_labels
-        ),
+        _build_msc_layer("msc2020-l1", r"\d{2}-XX", (), rows, plain_labels),
+        _build_msc_layer("msc2020-l2", r"\d{2}[A-Z]xx", ("msc2020-l1",), rows, plain_labels),
+        _build_msc_layer("msc2020-l3", r"\d{2}[A-Z]\d{2}", ("msc2020-l2",), rows, plain_labels),
     ]
 
 
@@ -311,23 +282,17 @@ def _fetch_arxiv_pack() -> SeedPack:
 
     nodes: list[SeedNode] = []
     for code, name, desc in sorted(math_rows):
-        lead = desc if desc.endswith(".") else f"{desc}."
-        meta = [f"- **Classification:** `{code}`"]
+        parts = [desc if desc.endswith(".") else f"{desc}."]
         if alias_list := sorted(aliases.get(code, ())):
-            meta.append(
-                f"- **Cross-archive alias:** {', '.join(f'`{alias}`' for alias in alias_list)}"
+            parts.append(
+                f"**Cross-archive alias:** {', '.join(f'`{alias}`' for alias in alias_list)}"
             )
-        meta.extend(
-            (
-                "- **Dataset:** arXiv Category Taxonomy",
-                "- **License:** CC0 1.0",
-            )
-        )
+        parts.append(f"Source: arXiv Category Taxonomy (`{code}`), CC0 1.0.")
         nodes.append(
             SeedNode(
                 logical_id=LogicalId(f"arxiv:{code}"),
                 title=name,
-                body="\n\n".join((lead, "\n".join(meta), f"Seed ID: arxiv:{code}")),
+                body="\n\n".join(parts),
             )
         )
     return SeedPack(
