@@ -323,7 +323,7 @@ def test_public_exports_and_stubs_deleted() -> None:
     pkg_dir = _SRC_ROOT / "discovery_net" / "verification"
     assert not (pkg_dir / "__init__.pyi").exists()
     assert not (pkg_dir / "runtime" / "__init__.pyi").exists()
-    expected_rt = {
+    assert set(rt.__all__) == {
         "DerivationOutcome",
         "Engine",
         "InvalidRequest",
@@ -337,7 +337,6 @@ def test_public_exports_and_stubs_deleted() -> None:
         "VerificationOutcome",
         "Verifier",
     }
-    assert set(rt.__all__) == expected_rt
     expected_v2_additions = {
         "Blocked",
         "Budget",
@@ -356,12 +355,9 @@ def test_public_exports_and_stubs_deleted() -> None:
         "VerificationObserver",
     }
     assert expected_v2_additions <= set(v2.__all__)
-    assert v2.__all__ == sorted(v2.__all__)
-    assert len(v2.__all__) == 38
-    assert "from __future__ import annotations" not in (pkg_dir / "__init__.py").read_text("utf-8")
-    assert "from __future__ import annotations" not in (
-        pkg_dir / "runtime" / "__init__.py"
-    ).read_text("utf-8")
+    assert v2.__all__ == sorted(v2.__all__) and len(v2.__all__) == 38
+    for rel in ("__init__.py", "runtime/__init__.py"):
+        assert "from __future__ import annotations" not in (pkg_dir / rel).read_text("utf-8")
 
 
 def test_runtime_type_hints_and_literal_contracts() -> None:
@@ -1710,7 +1706,7 @@ def test_local_engine_context_manager_closes_engine_only() -> None:
     st.assert_balanced()
 
 
-def test_verification_observer_planning_cache_and_replay_events() -> None:
+def test_verification_observer_planning_events() -> None:
     obs_plan = _RecordingObserver()
     p_imp = _proof("p_imp", sources=(_src("Imp", content=b"import Lean.Meta\n"),))
     p_miss = _proof("p_miss", deps=("absent",))
@@ -1729,6 +1725,8 @@ def test_verification_observer_planning_cache_and_replay_events() -> None:
         v2.Observation(Ref("p_miss"), v2.Blocked("missing_input", Ref("absent")), ()),
     ]
 
+
+def test_verification_observer_cache_and_replay_events() -> None:
     store = _CountingStore()
     c, p, miss = _claim("C"), _proof("P", target="C"), _claim("M")
     obs_compile, obs_hit = _RecordingObserver(), _RecordingObserver()
@@ -1762,7 +1760,7 @@ def test_verification_observer_planning_cache_and_replay_events() -> None:
     store.assert_balanced()
 
 
-def test_verification_observer_dispute_attempt_and_derivation_events() -> None:
+def test_verification_observer_dispute_events() -> None:
     store = _CountingStore()
     c, p = _claim("C"), _proof("P", target="C")
     with (
@@ -1785,7 +1783,11 @@ def test_verification_observer_dispute_attempt_and_derivation_events() -> None:
             AssessmentStatus.UNVERIFIABLE, (), ()
         )
     assert any(o.ref == Ref("P") and o.result == Incomplete("disputed") for o in obs_disp.events)
+    store.assert_balanced()
 
+
+def test_verification_observer_attempt_and_derivation_events() -> None:
+    c, p = _claim("C"), _proof("P", target="C")
     obs_attempt = _RecordingObserver()
 
     def slow_first(req: CheckRequest, budget: Budget) -> CheckedBundle:
@@ -1811,7 +1813,6 @@ def test_verification_observer_dispute_attempt_and_derivation_events() -> None:
         o.ref == Ref("a_slow") and o.result == Incomplete("work") for o in obs_attempt.events
     )
     assert any(o.ref == Ref("P") and isinstance(o.result, Checked) for o in obs_attempt.events)
-    store.assert_balanced()
 
 
 def test_planning_failure_preserves_prior_rejected_culprit_cause() -> None:
@@ -1832,40 +1833,3 @@ def test_planning_failure_preserves_prior_rejected_culprit_cause() -> None:
     d_events = [o for o in obs.events if o.ref == Ref("d_bad")]
     assert d_events == [v2.Observation(Ref("d_bad"), Rejected("compile_failed"), ())]
     assert any(o.ref == Ref("p2") and o.result == Rejected("rejected_input") for o in obs.events)
-
-
-def test_lean_config_path_coercion_eager_mathlib_validation_and_exports(tmp_path: Path) -> None:
-    from discovery_net.verification.lean import (
-        DEFAULT_MATHLIB_VERSION,
-        LeanCheckerConfig,
-        SandboxConfig,
-    )
-
-    assert DEFAULT_MATHLIB_VERSION == "4.36.0"
-    sb = SandboxConfig(cgroup_root="/sys/fs/cgroup/dn")
-    assert sb.cgroup_root == Path("/sys/fs/cgroup/dn")
-    assert isinstance(sb.cgroup_root, Path)
-    with pytest.raises(ValueError, match="cgroup_root"):
-        SandboxConfig(cgroup_root="")
-    with pytest.raises(ValueError, match="cgroup_root"):
-        SandboxConfig(cgroup_root="   ")
-
-    cfg = LeanCheckerConfig(
-        lean_binary=tmp_path / "lean",
-        mathlib_root=str(tmp_path / "mathlib4"),
-        sandbox=sb,
-    )
-    assert cfg.lean_binary == str(tmp_path / "lean")
-    assert isinstance(cfg.lean_binary, str)
-    assert cfg.mathlib_root == tmp_path / "mathlib4"
-    assert isinstance(cfg.mathlib_root, Path)
-
-    with pytest.raises(ValueError, match="mathlib_root"):
-        LeanCheckerConfig(mathlib_root="")
-    with pytest.raises(ValueError, match="mathlib_root"):
-        LeanCheckerConfig(mathlib_root="   ")
-    with pytest.raises(ValueError, match="unsupported mathlib_version"):
-        LeanCheckerConfig(mathlib_root=tmp_path, mathlib_version="9.9.9")
-    # Without mathlib_root, mathlib_version only requires non-blank syntax.
-    cfg_no_mathlib = LeanCheckerConfig(mathlib_root=None, mathlib_version="9.9.9")
-    assert cfg_no_mathlib.mathlib_root is None

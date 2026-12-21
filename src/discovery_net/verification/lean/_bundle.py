@@ -119,13 +119,12 @@ class DecodedBundle:
     manifest: BundleManifest
     _raw: bytes
     _by_kind_and_module: Mapping[tuple[BundleFileKind, str], BundleFileEntry] = field(
-        default_factory=lambda: MappingProxyType({}), repr=False, compare=False, hash=False
+        init=False, repr=False, compare=False, hash=False
     )
 
     def __post_init__(self) -> None:
-        if not self._by_kind_and_module and self.manifest.files:
-            index = {(entry.kind, entry.module): entry for entry in self.manifest.files}
-            object.__setattr__(self, "_by_kind_and_module", MappingProxyType(index))
+        index = {(entry.kind, entry.module): entry for entry in self.manifest.files}
+        object.__setattr__(self, "_by_kind_and_module", MappingProxyType(index))
 
     def payload_view(self, entry: BundleFileEntry) -> memoryview:
         return memoryview(self._raw)[entry.offset : entry.offset + entry.size]
@@ -352,15 +351,13 @@ def decode_bundle(
             body_offset=body_offset, total_len=len(raw), max_olean_bytes=max_olean_bytes
         ).validate(manifest_obj)
     view = memoryview(raw)
-    index: dict[tuple[BundleFileKind, str], BundleFileEntry] = {}
     for entry in manifest.files:
         chunk = view[entry.offset : entry.offset + entry.size]
         if not is_valid_olean_header(chunk):
             raise BundleError("corrupt_bundle")
         if stream_sha256(chunk, budget) != entry.sha256:
             raise BundleError("corrupt_bundle")
-        index[(entry.kind, entry.module)] = entry
-    return DecodedBundle(manifest=manifest, _raw=raw, _by_kind_and_module=MappingProxyType(index))
+    return DecodedBundle(manifest=manifest, _raw=raw)
 
 
 def _prepare_encode_entries(

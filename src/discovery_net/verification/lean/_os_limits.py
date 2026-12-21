@@ -6,25 +6,22 @@ without importing any Lean, filesystem-staging, or runner modules.
 
 import contextlib
 import errno
-import logging
 import os
 import signal
 import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
-
-from ._paths import sanitize_log_detail
 
 if sys.platform != "win32":
     import resource
 
 DEFAULT_MAX_OPEN_FILES: Final[int] = 1024
 
-_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 _CGROUP_RMDIR_RETRIES: Final[int] = 50
 _CGROUP_RMDIR_SLEEP_SECONDS: Final[float] = 0.02
 _PS_TIMEOUT_SECONDS: Final[float] = 1.0
@@ -237,7 +234,7 @@ def wrap_with_prlimit(
     )
     return (
         prlimit_binary,
-        f"--cpu={cpu_soft}:{cpu_hard}",
+        f"--cpu={_format_rlimit_arg(cpu_soft, cpu_hard)}",
         f"--fsize={_format_rlimit_arg(fsize_soft, fsize_hard)}",
         f"--nofile={_format_rlimit_arg(nofile_soft, nofile_hard)}",
         "--core=0",
@@ -281,43 +278,48 @@ def _entry_size_or_subdir(entry: os.DirEntry[str], parent: Path) -> int | Path |
     return None
 
 
-def _accumulate_entry(
-    entry: os.DirEntry[str], parent: Path, state: _DiskScanState, subdirs: list[Path]
-) -> bool:
-    state.entries += 1
-    item = _entry_size_or_subdir(entry, parent)
-    if isinstance(item, Path):
-        subdirs.append(item)
-    elif item is not None:
-        state.bytes_used += item
-    return state.entries <= state.max_entries and state.bytes_used <= state.max_bytes
-
-
-def _scan_dir_fd(path: Path, state: _DiskScanState, subdirs: list[Path]) -> bool:
+@contextlib.contextmanager
+def _open_scandir(path: Path) -> Iterator[Iterator[os.DirEntry[str]]]:
     if os.scandir not in os.supports_fd:
         with os.scandir(path) as it:
-            return all(_accumulate_entry(entry, path, state, subdirs) for entry in it)
+            yield it
+        return
     fd = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     try:
         with os.scandir(fd) as it:
-            return all(_accumulate_entry(entry, path, state, subdirs) for entry in it)
+            yield it
     finally:
         os.close(fd)
 
 
-def _scan_dir_entries(path: Path, state: _DiskScanState) -> list[Path] | None:
+def _drain_scandir(
+    it: Iterator[os.DirEntry[str]], parent: Path, state: _DiskScanState
+) -> list[Path] | None:
     subdirs: list[Path] = []
+    for entry in it:
+        state.entries += 1
+        item = _entry_size_or_subdir(entry, parent)
+        if isinstance(item, Path):
+            subdirs.append(item)
+        elif item is not None:
+            state.bytes_used += item
+        if state.entries > state.max_entries or state.bytes_used > state.max_bytes:
+            return None
+    return subdirs
+
+
+def _scan_dir_entries(path: Path, state: _DiskScanState) -> list[Path] | None:
     try:
-        ok = _scan_dir_fd(path, state, subdirs)
+        with _open_scandir(path) as it:
+            return _drain_scandir(it, path, state)
     except FileNotFoundError:
-        return subdirs
+        return []
     except NotADirectoryError:
         # On macOS, O_DIRECTORY | O_NOFOLLOW raises ENOTDIR on symlinks; fail closed on symlinks.
-        return None if path.is_symlink() else subdirs
+        return None if path.is_symlink() else []
     except OSError:
         # Fail closed on PermissionError (e.g. chmod 0o000), ELOOP, or other I/O failures.
         return None
-    return subdirs if ok else None
 
 
 def disk_quota_exceeded(
@@ -334,12 +336,19 @@ def disk_quota_exceeded(
     return False
 
 
-def macos_pgid_rss_bytes(pgid: int) -> int | None:
+@dataclass(frozen=True, slots=True)
+class _RssProbeError:
+    """Diagnostic failure returned when macOS ``/bin/ps`` RSS inspection fails."""
+
+    detail: str
+
+
+def macos_pgid_rss_bytes(pgid: int) -> int | _RssProbeError:
     """Returns aggregate resident memory in bytes for macOS process group ``pgid``.
 
-    Returns ``0`` when the process group has exited cleanly, and ``None`` when
-    ``/bin/ps`` fails or times out so the caller can enforce per-subprocess
-    fail-closed error ceilings without global state.
+    Returns ``0`` when the process group has exited cleanly, and
+    ``_RssProbeError`` when ``/bin/ps`` fails or times out so the caller can
+    log and enforce per-subprocess fail-closed error ceilings without global state.
     """
     try:
         completed = subprocess.run(
@@ -351,16 +360,12 @@ def macos_pgid_rss_bytes(pgid: int) -> int | None:
             timeout=_PS_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError) as err:
-        detail = sanitize_log_detail(str(err) or type(err).__name__)
-        _LOGGER.warning("macOS RSS probe error for pgid %d: %s", pgid, detail)
-        return None
+        return _RssProbeError(str(err) or type(err).__name__)
     if completed.returncode != 0:
         stderr = completed.stderr.strip()
         if completed.returncode == 1 and not stderr:
             return 0
-        detail = sanitize_log_detail(f"ps exited {completed.returncode}: {stderr or 'unknown'}")
-        _LOGGER.warning("macOS RSS probe error for pgid %d: %s", pgid, detail)
-        return None
+        return _RssProbeError(f"ps exited {completed.returncode}: {stderr or 'unknown'}")
     total_kib = 0
     for line in completed.stdout.splitlines():
         token = line.strip()

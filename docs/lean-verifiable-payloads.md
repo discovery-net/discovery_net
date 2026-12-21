@@ -152,7 +152,7 @@ discovery-net verify --ledger-path ./ledger.sqlite --require-verified \
   --mathlib-root ./mathlib4 --timeout-seconds 180 <artifact_ref>
 ```
 
-In Python use `with LeanArtifactChecker(LeanCheckerConfig(mathlib_root="mathlib4")) as checker, LocalEngine(checker=checker, limits=Limits.default()) as engine:`. Keep the checkout and
+In Python use `with LeanArtifactChecker(LeanCheckerConfig(mathlib_root=Path("mathlib4"))) as checker, LocalEngine(checker=checker, limits=Limits.default()) as engine:`. Keep the checkout and
 compiled cache under the verifier operator's control and stable for the verifier's
 lifetime. The verifier checks the Git revision and tracked changes for Mathlib and
 the dependency checkouts it loads from the Lake manifest. The compiled cache is

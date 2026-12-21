@@ -16,9 +16,10 @@ from ..models import Incomplete, Rejected
 from ._bundle import DecodedBundle, decode_bundle
 from ._closure import _ClosureBuilder, _ClosureError, _ClosurePolicy, _StagedClosure
 from ._config import _DEFAULT_CONFIG, LeanCheckerConfig
+from ._diagnostics import sanitize_log_detail
 from ._kernel import probe_dep_mathlib_availability, run_kernel_checker
 from ._mathlib import check_mathlib_availability
-from ._paths import BundleError, has_reserved_root, sanitize_log_detail
+from ._paths import BundleError, has_reserved_root
 from ._pipeline import (
     _ExecutionContext,
     compile_sources,

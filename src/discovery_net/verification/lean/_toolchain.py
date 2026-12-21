@@ -14,7 +14,6 @@ import os
 import re
 import struct
 import threading
-import tomllib
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -25,15 +24,10 @@ from typing import Final, Protocol
 from ..budget import Budget
 from ..models import Incomplete
 from ._config import LeanCheckerConfig
+from ._elan import build_discovery_env
 from ._exec import _DEFAULT_HOST_RUNNER
-from ._mathlib import (
-    MATHLIB_SPECS,
-    MathlibInstallation,
-    PinnedMathlibSpec,
-    _MathlibError,
-    load_mathlib,
-    resolve_mathlib_spec,
-)
+from ._mathlib import MathlibInstallation, _MathlibError, load_mathlib
+from ._mathlib_specs import MATHLIB_SPECS, PinnedMathlibSpec, resolve_mathlib_spec
 from ._paths import BUNDLE_MAGIC
 from ._paths import normalize_toolchain_version as normalize_toolchain_version
 from ._runner import (
@@ -183,57 +177,6 @@ def _is_noexec_mount(path: Path) -> bool:
         return False
 
 
-_ELAN_SETTINGS_MAX_BYTES: Final[int] = 64 * 1024
-
-
-def _resolve_elan_home() -> str | None:
-    env_elan = os.environ.get("ELAN_HOME", "").strip()
-    if env_elan:
-        try:
-            candidate = Path(env_elan).resolve()
-        except (OSError, RuntimeError):
-            return None
-        return str(candidate) if candidate.is_dir() else env_elan
-    try:
-        candidate = (Path.home() / ".elan").resolve()
-    except (OSError, RuntimeError):
-        return None
-    return str(candidate) if candidate.is_dir() else None
-
-
-def _resolve_elan_toolchain(elan_home: str | None) -> str | None:
-    env_tc = os.environ.get("ELAN_TOOLCHAIN", "").strip()
-    if env_tc or elan_home is None:
-        return env_tc or None
-    settings = Path(elan_home) / "settings.toml"
-    try:
-        if not settings.is_file() or settings.stat().st_size > _ELAN_SETTINGS_MAX_BYTES:
-            return None
-        parsed = tomllib.loads(settings.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return None
-    default_tc: object = parsed.get("default_toolchain")
-    # lint-reason: untrusted TOML boundary
-    return default_tc.strip() if isinstance(default_tc, str) and default_tc.strip() else None
-
-
-def _build_discovery_env(cwd: Path) -> dict[str, str]:
-    env = build_clean_env(
-        lean_path="",
-        home_dir=cwd,
-        tmp_dir=cwd,
-        path_env=os.environ.get("PATH", "/usr/bin:/bin"),
-    )
-    env["ELAN_OFFLINE"] = "1"
-    elan_home = _resolve_elan_home()
-    if elan_home is not None:
-        env["ELAN_HOME"] = elan_home
-    elan_tc = _resolve_elan_toolchain(elan_home)
-    if elan_tc is not None:
-        env["ELAN_TOOLCHAIN"] = elan_tc
-    return env
-
-
 def _outcome_detail(outcome: _ProcessOutcome, label: str) -> str:
     prefix = f"{label}: " if label else ""
     if isinstance(outcome, _ProcessSpawnError):
@@ -353,7 +296,7 @@ class _ToolchainManager:
         spec = _HostCommandSpec(
             args=(self._config.lean_binary, flag),
             cwd=cwd,
-            env=_build_discovery_env(cwd),
+            env=build_discovery_env(cwd),
             timeout_seconds=min(self._config.timeout_seconds, _QUERY_TIMEOUT_SECONDS),
             max_output_bytes=max(self._config.max_output_bytes, _MIN_BUILD_OUTPUT_BYTES),
         )

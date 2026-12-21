@@ -13,12 +13,14 @@ import os
 import shutil
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 from ..budget import Budget
 from ._config import LeanCheckerConfig, SandboxConfig
+from ._diagnostics import sanitize_log_detail
 from ._exec import _BoundedSubprocessRunner, _ExecutionHooks, execute_bounded_process
 from ._os_limits import (
     _CgroupV2Scope,
@@ -27,7 +29,6 @@ from ._os_limits import (
     wrap_with_macos_ulimit,
     wrap_with_prlimit,
 )
-from ._paths import sanitize_log_detail
 from ._runner import (
     _UNAVAILABLE_RUNNER,
     _HostCommandSpec,
@@ -76,6 +77,7 @@ class _ProbeReady:
 _PROBE_PENDING: Final[_ProbePending] = _ProbePending()
 _PROBE_READY: Final[_ProbeReady] = _ProbeReady()
 type _ProbeState = _ProbePending | _ProbeReady | _ProcessSandboxUnavailable
+type _ProbeRunFn = Callable[[_ProcessSpec, Budget], _ProcessOutcome]
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,14 +94,6 @@ class _ProbeOptions:
     timeout_seconds: float
     workspace_base: Path | None
     sandbox: SandboxConfig
-
-
-def _warn_sandbox_unavailable(
-    err: _ProcessSandboxUnavailable, *, emit: bool = True
-) -> _ProcessSandboxUnavailable:
-    if emit:
-        _LOGGER.warning("Lean OS sandbox unavailable: %s", sanitize_log_detail(err.detail))
-    return err
 
 
 def _prepare_sandbox_run(
@@ -156,14 +150,14 @@ def _build_probe_spec(true_bin: str, probe_root: Path, options: _ProbeOptions) -
 
 
 def _run_probe_once(
-    runner: _ProcessRunner, options: _ProbeOptions, budget: Budget
+    runner_fn: _ProbeRunFn, options: _ProbeOptions, budget: Budget
 ) -> _ProbeReady | _ProbeFailure:
     true_bin = _find_true_binary()
     if true_bin is None:
         return _ProcessSandboxUnavailable("cannot locate 'true' binary for sandbox probe")
     probe_root = make_private_tempdir("dn_v2_probe_", base_dir=options.workspace_base)
     try:
-        outcome = runner.run(_build_probe_spec(true_bin, probe_root, options), budget=budget)
+        outcome = runner_fn(_build_probe_spec(true_bin, probe_root, options), budget)
     finally:
         cleanup_owned_dir(probe_root)
     match outcome:
@@ -178,28 +172,19 @@ def _run_probe_once(
 class _CachedProbeRunner:
     """Thread-safe lazy sandbox probe state shared by Linux and macOS runners."""
 
-    __slots__ = ("_in_probe", "_lock", "_options", "_state")
+    __slots__ = ("_lock", "_options", "_state")
 
     def __init__(self, options: _ProbeOptions) -> None:
         self._options = options
         self._lock = threading.Lock()
         self._state: _ProbeState = _PROBE_PENDING
-        self._in_probe = False
 
-    @property
-    def in_probe(self) -> bool:
-        return self._in_probe
-
-    def probe(self, runner: _ProcessRunner, *, budget: Budget) -> _ProbeFailure | None:
+    def probe(self, runner_fn: _ProbeRunFn, *, budget: Budget) -> _ProbeFailure | None:
         budget.check()
         with self._lock:
             if not isinstance(self._state, _ProbePending):
                 return self._state if isinstance(self._state, _ProcessSandboxUnavailable) else None
-            self._in_probe = True
-            try:
-                result = _run_probe_once(runner, self._options, budget)
-            finally:
-                self._in_probe = False
+            result = _run_probe_once(runner_fn, self._options, budget)
             if isinstance(result, _ProcessTimedOut):
                 return result  # Do not negatively cache transient timeouts.
             self._state = result
@@ -263,14 +248,10 @@ class _LinuxBwrapRunner:
         if isinstance(root, _ProcessSandboxUnavailable):
             budget.check()
             return root
-        return self._probe.probe(self, budget=budget)
+        return self._probe.probe(self._run_unlogged, budget=budget)
 
-    def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
-        """Runs ``spec`` inside ``bwrap`` with hard rlimits and mandatory cgroup v2 limits."""
-        emit = not self._probe.in_probe
+    def _run_unlogged(self, spec: _ProcessSpec, budget: Budget) -> _ProcessOutcome:
         prepared = _prepare_sandbox_run(spec, budget)
-        if isinstance(prepared, _ProcessSandboxUnavailable):
-            return _warn_sandbox_unavailable(prepared, emit=emit)
         if not isinstance(prepared, _PreparedRun):
             return prepared
         args = _build_bwrap_args_resolved(spec, prepared.mounts, bwrap_binary=self._bwrap_binary)
@@ -280,7 +261,7 @@ class _LinuxBwrapRunner:
             )
         scope = self._open_cgroup(spec.limits)
         if isinstance(scope, _ProcessSandboxUnavailable):
-            return _warn_sandbox_unavailable(scope, emit=emit)
+            return scope
         try:
             hooks = _ExecutionHooks(
                 cgroup_scope=scope,
@@ -292,12 +273,16 @@ class _LinuxBwrapRunner:
             cmd = _HostCommandSpec(
                 args, spec.cwd, {}, prepared.effective_timeout, spec.limits.max_output_bytes
             )
-            outcome = execute_bounded_process(cmd, budget=budget, hooks=hooks)
-            if isinstance(outcome, _ProcessSandboxUnavailable):
-                return _warn_sandbox_unavailable(outcome, emit=emit)
-            return outcome
+            return execute_bounded_process(cmd, budget=budget, hooks=hooks)
         finally:
             scope.cleanup()
+
+    def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
+        """Runs ``spec`` inside ``bwrap`` with hard rlimits and mandatory cgroup v2 limits."""
+        outcome = self._run_unlogged(spec, budget)
+        if isinstance(outcome, _ProcessSandboxUnavailable):
+            _LOGGER.warning("Lean OS sandbox unavailable: %s", sanitize_log_detail(outcome.detail))
+        return outcome
 
 
 class _MacOSSeatbeltRunner:
@@ -315,14 +300,10 @@ class _MacOSSeatbeltRunner:
 
     def probe(self, *, budget: Budget) -> _ProbeFailure | None:
         """Probes ``sandbox-exec`` once lazily under ``budget``."""
-        return self._probe.probe(self, budget=budget)
+        return self._probe.probe(self._run_unlogged, budget=budget)
 
-    def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
-        """Runs ``spec`` under a deny-default Seatbelt profile with hard ulimit and RSS caps."""
-        emit = not self._probe.in_probe
+    def _run_unlogged(self, spec: _ProcessSpec, budget: Budget) -> _ProcessOutcome:
         prepared = _prepare_sandbox_run(spec, budget)
-        if isinstance(prepared, _ProcessSandboxUnavailable):
-            return _warn_sandbox_unavailable(prepared, emit=emit)
         if not isinstance(prepared, _PreparedRun):
             return prepared
         profile = _build_seatbelt_profile_resolved(spec.mounts, prepared.mounts)
@@ -338,9 +319,13 @@ class _MacOSSeatbeltRunner:
         cmd = _HostCommandSpec(
             wrapped, spec.cwd, spec.env, prepared.effective_timeout, spec.limits.max_output_bytes
         )
-        outcome = execute_bounded_process(cmd, budget=budget, hooks=hooks)
+        return execute_bounded_process(cmd, budget=budget, hooks=hooks)
+
+    def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
+        """Runs ``spec`` under a deny-default Seatbelt profile with hard ulimit and RSS caps."""
+        outcome = self._run_unlogged(spec, budget)
         if isinstance(outcome, _ProcessSandboxUnavailable):
-            return _warn_sandbox_unavailable(outcome, emit=emit)
+            _LOGGER.warning("Lean OS sandbox unavailable: %s", sanitize_log_detail(outcome.detail))
         return outcome
 
 

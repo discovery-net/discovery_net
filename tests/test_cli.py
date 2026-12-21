@@ -40,6 +40,7 @@ from discovery_net.entrypoints._verification_slice import (
     RootMetadata,
     SliceReady,
     SliceRejected,
+    convert_contribution,
     slice_request,
     slice_verification_context,
 )
@@ -131,8 +132,14 @@ requires_lean_436 = pytest.mark.skipif(
 class _FakeChecker:
     """Deterministic in-memory ``ArtifactChecker`` for offline CLI adapter tests."""
 
-    def __init__(self, *, reject_refs: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self,
+        *,
+        reject_refs: frozenset[str] = frozenset(),
+        outcomes: dict[str, CompileResult] | None = None,
+    ) -> None:
         self._reject_refs = reject_refs
+        self._outcomes = outcomes or {}
 
     @property
     def policy_fingerprint(self) -> bytes:
@@ -140,7 +147,10 @@ class _FakeChecker:
 
     def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CompileResult:
         budget.charge(1)
-        if str(request.artifact.ref) in self._reject_refs:
+        key = str(request.artifact.ref)
+        if key in self._outcomes:
+            return self._outcomes[key]
+        if key in self._reject_refs:
             return Rejected("fake_rejected")
         tag = request.artifact.entrypoint.encode("utf-8")
         return CheckedBundle(Checked(tag, tag), Bundle(tag))
@@ -879,19 +889,31 @@ def test_cli_verify_axiom_readme_and_transitive_assumption_refutation(
     assert main((*base, prf_ref)) == 1 and json.loads(capsys.readouterr().out)["status"] == "failed"
 
 
+def _run_with_checker(
+    root: ArtifactRef,
+    entries: list[ArtifactLedgerEntry],
+    checker: _FakeChecker,
+    store: MemoryCheckStore | None = None,
+) -> VerificationCliResult:
+    built = build_verification_request(root, _index_from_entries(entries))
+    assert not isinstance(built, VerificationCliResult)
+    run_cfg = _EngineRunConfig(VerificationCliOptions(), 512 * 1024 * 1024, 30.0, _Timings())
+    return _run_engine_verify(
+        built[0], built[1], run_cfg, checker, MemoryCheckStore() if store is None else store
+    )
+
+
 def test_cli_cache_hit_refuted_proof_emits_refuted_not_sibling_compile_failed() -> None:
     ax = _single(0, _Single(ContributionKind.AXIOM, "RefHit/Ax.lean", "axiom a : False\n", "a"))
     ax_ref = artifact_ref(ax.transaction.envelopes[0])
-    prf = _single(
-        1,
-        _Single(
-            ContributionKind.PROOF,
-            "RefHit/P.lean",
-            "import RefHit.Ax\ntheorem p : False := a\n",
-            "p",
-            assumptions=(ax_ref,),
-        ),
+    prf_spec = _Single(
+        ContributionKind.PROOF,
+        "RefHit/P.lean",
+        "import RefHit.Ax\ntheorem p : False := a\n",
+        "p",
+        assumptions=(ax_ref,),
     )
+    prf = _single(1, prf_spec)
     prf_ref = artifact_ref(prf.transaction.envelopes[0])
     ref_bad = _single(
         2,
@@ -903,7 +925,6 @@ def test_cli_cache_hit_refuted_proof_emits_refuted_not_sibling_compile_failed() 
             target=ax_ref,
         ),
     )
-    ref_bad_ref = artifact_ref(ref_bad.transaction.envelopes[0])
     ref_ok = _single(
         3,
         _Single(
@@ -915,47 +936,29 @@ def test_cli_cache_hit_refuted_proof_emits_refuted_not_sibling_compile_failed() 
         ),
     )
     store = MemoryCheckStore()
-    warm_idx = _index_from_entries([ax, prf])
-    assert (
-        _run_offline_verify(prf_ref, warm_idx, store=store).status is AssessmentStatus.CONDITIONAL
+    warm = _run_offline_verify(prf_ref, _index_from_entries([ax, prf]), store=store)
+    assert warm.status is AssessmentStatus.CONDITIONAL
+    checker = _FakeChecker(
+        outcomes={str(artifact_ref(ref_bad.transaction.envelopes[0])): Rejected("compile_failed")}
     )
-
-    class _SiblingCompileFailedChecker(_FakeChecker):
-        def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CompileResult:
-            if str(request.artifact.ref) == str(ref_bad_ref):
-                budget.charge(1)
-                return Rejected("compile_failed")
-            return super().compile_and_check(request, budget=budget)
-
-    built = build_verification_request(prf_ref, _index_from_entries([ax, prf, ref_bad, ref_ok]))
-    assert not isinstance(built, VerificationCliResult)
-    run_cfg = _EngineRunConfig(VerificationCliOptions(), 512 * 1024 * 1024, 30.0, _Timings())
-    res = _run_engine_verify(built[0], built[1], run_cfg, _SiblingCompileFailedChecker(), store)
-    assert res.status is AssessmentStatus.FAILED
-    assert res.reason == "refuted"
+    res = _run_with_checker(prf_ref, [ax, prf, ref_bad, ref_ok], checker, store)
+    assert res.status is AssessmentStatus.FAILED and res.reason == "refuted"
 
 
-def test_cli_replay_reasons_and_planning_failure_causes(tmp_path: Path) -> None:
+def test_cli_replay_miss_and_rejected_bundle_reasons(tmp_path: Path) -> None:
     p = _single(
         0, _Single(ContributionKind.PROOF, "Rep/P.lean", "theorem p : True := trivial\n", "p")
     )
     p_ref = artifact_ref(p.transaction.envelopes[0])
-    idx = _index_from_entries([p])
-    built = build_verification_request(p_ref, idx)
+    built = build_verification_request(p_ref, _index_from_entries([p]))
     assert not isinstance(built, VerificationCliResult)
-
-    # --mode replay cache miss emits exact "missing_record".
     opts_replay = VerificationCliOptions(cache_dir=tmp_path / "cache", mode="replay")
+    replay_cfg = _EngineRunConfig(opts_replay, 512 * 1024 * 1024, 30.0, _Timings())
     miss_res = _run_engine_verify(
-        built[0],
-        built[1],
-        _EngineRunConfig(opts_replay, 512 * 1024 * 1024, 30.0, _Timings()),
-        _FakeChecker(),
-        MemoryCheckStore(),
+        built[0], built[1], replay_cfg, _FakeChecker(), MemoryCheckStore()
     )
     assert miss_res.status is AssessmentStatus.UNVERIFIABLE and miss_res.reason == "missing_record"
 
-    # --mode replay on a cached Rejected entry emits exact "missing_bundle".
     rej_store = MemoryCheckStore()
     _run_engine_verify(
         built[0],
@@ -964,19 +967,14 @@ def test_cli_replay_reasons_and_planning_failure_causes(tmp_path: Path) -> None:
         _FakeChecker(reject_refs=frozenset({str(p_ref)})),
         rej_store,
     )
-    bundle_miss = _run_engine_verify(
-        built[0],
-        built[1],
-        _EngineRunConfig(opts_replay, 512 * 1024 * 1024, 30.0, _Timings()),
-        _FakeChecker(),
-        rej_store,
-    )
+    bundle_miss = _run_engine_verify(built[0], built[1], replay_cfg, _FakeChecker(), rej_store)
     assert (
         bundle_miss.status is AssessmentStatus.UNVERIFIABLE
         and bundle_miss.reason == "missing_bundle"
     )
 
-    # Planning failure (unsupported_import) emits exact cause, not opaque "failed".
+
+def test_cli_planning_failure_emits_exact_cause() -> None:
     bad_imp = _single(
         1,
         _Single(
@@ -1076,7 +1074,7 @@ def test_sqlite_ledger_reader_disables_trusted_schema(tmp_path: Path) -> None:
         ledger_path.chmod(0o644)
 
 
-def test_slice_request_bounds_single_root_conversion_lazy_witnesses_and_incoherent_role() -> None:
+def _slice_pair_index() -> tuple[ArtifactRef, KnowledgeGraphIndex]:
     d1 = _single(0, _Single(ContributionKind.DEFINITION, "Sl/D1.lean", "def a := 1\n"))
     d1_ref = artifact_ref(d1.transaction.envelopes[0])
     d2 = _lean_entry(
@@ -1089,9 +1087,11 @@ def test_slice_request_bounds_single_root_conversion_lazy_witnesses_and_incohere
             dependencies=(d1_ref,),
         ),
     )
-    d2_ref = artifact_ref(d2.transaction.envelopes[0])
-    idx = _index_from_entries([d1, d2])
+    return artifact_ref(d2.transaction.envelopes[0]), _index_from_entries([d1, d2])
 
+
+def test_slice_request_skips_witnesses_and_converts_root_once() -> None:
+    d2_ref, idx = _slice_pair_index()
     with (
         patch(
             "discovery_net.entrypoints._verification_slice._index_reverse_witnesses",
@@ -1099,9 +1099,7 @@ def test_slice_request_bounds_single_root_conversion_lazy_witnesses_and_incohere
         ),
         patch(
             "discovery_net.entrypoints._verification_slice.convert_contribution",
-            wraps=__import__(
-                "discovery_net.entrypoints._verification_slice", fromlist=["convert_contribution"]
-            ).convert_contribution,
+            wraps=convert_contribution,
         ) as spy_convert,
     ):
         ready = slice_request(d2_ref, idx)
@@ -1110,22 +1108,25 @@ def test_slice_request_bounds_single_root_conversion_lazy_witnesses_and_incohere
     converted_refs = [call.args[0] for call in spy_convert.call_args_list]
     assert converted_refs.count(d2_ref) == 1
 
-    # max_artifacts bound (via slice_request and slice_verification_context)
+
+def test_slice_request_enforces_artifact_byte_and_deadline_bounds() -> None:
+    d2_ref, idx = _slice_pair_index()
     too_many = slice_request(d2_ref, idx, max_artifacts=1)
     assert isinstance(too_many, SliceRejected) and too_many.reason == "context_too_large"
+    assert too_many.kind == "operational"
     assert too_many.meta is not None and too_many.meta.artifact_ref == d2_ref
     direct_too_many = slice_verification_context(d2_ref, idx, max_artifacts=1)
     assert (
-        isinstance(direct_too_many, SliceRejected) and direct_too_many.reason == "context_too_large"
+        isinstance(direct_too_many, SliceRejected)
+        and direct_too_many.reason == "context_too_large"
+        and direct_too_many.kind == "operational"
     )
-
-    # max_source_bytes bound
     too_big = slice_request(d2_ref, idx, max_source_bytes=5)
     assert isinstance(too_big, SliceRejected) and too_big.reason == "context_too_large"
-
-    # deadline_monotonic bound
+    assert too_big.kind == "operational"
     timed_out = slice_request(d2_ref, idx, deadline_monotonic=0.0)
     assert isinstance(timed_out, SliceRejected) and timed_out.reason == "slice_timeout"
+    assert timed_out.kind == "operational"
     built_timeout = build_verification_request(d2_ref, idx, deadline_monotonic=0.0)
     assert isinstance(built_timeout, VerificationCliResult)
     assert (
@@ -1133,7 +1134,8 @@ def test_slice_request_bounds_single_root_conversion_lazy_witnesses_and_incohere
         and built_timeout.reason == "slice_timeout"
     )
 
-    # incoherent_lean_role (ContributionKind.PROOF mutated onto a LeanRole.STATEMENT record)
+
+def test_slice_request_rejects_incoherent_lean_role() -> None:
     stmt = _single(
         2,
         _Single(ContributionKind.CLAIM, "Sl/Inc.lean", "theorem x : True := by sorry\n", "x"),
@@ -1145,10 +1147,11 @@ def test_slice_request_bounds_single_root_conversion_lazy_witnesses_and_incohere
     object.__setattr__(indexed_stmt.artifact, "kind", ContributionKind.PROOF)
     inc_sliced = slice_request(inc_ref, inc_idx)
     assert isinstance(inc_sliced, SliceRejected) and inc_sliced.reason == "incoherent_lean_role"
+    assert inc_sliced.kind == "invalid"
     assert inc_sliced.meta is not None and inc_sliced.meta.role is LeanRole.STATEMENT
 
 
-def test_open_store_cache_floor_warm_up_failures_and_slice_budget_deduction() -> None:
+def test_open_store_cache_floor_and_warm_up_failures() -> None:
     cfg = LeanCheckerConfig()
     with pytest.raises(ValueError, match="4x max_bundle_bytes"):
         _open_store(VerificationCliOptions(cache_max_bytes=cfg.max_bundle_bytes * 4 - 1), cfg)
@@ -1163,7 +1166,7 @@ def test_open_store_cache_floor_warm_up_failures_and_slice_budget_deduction() ->
     )
 
     checker_exc = MagicMock(spec=LeanArtifactChecker)
-    checker_exc.warm_up.side_effect = BudgetExceeded("operation", "deadline")
+    checker_exc.warm_up.configure_mock(side_effect=BudgetExceeded("operation", "deadline"))
     res_exc = _warm_up_checker(checker_exc, Budget(Limits.default(seconds=10.0)), meta)
     assert isinstance(res_exc, VerificationCliResult)
     assert res_exc.reason == "warm_up:operation:deadline"
@@ -1175,14 +1178,15 @@ def test_open_store_cache_floor_warm_up_failures_and_slice_budget_deduction() ->
         clock_val[0] = 200.0
 
     checker_zero = MagicMock(spec=LeanArtifactChecker)
-    checker_zero.warm_up.side_effect = _advancing_warm
+    checker_zero.warm_up.configure_mock(side_effect=_advancing_warm)
     res_zero = _warm_up_checker(
         checker_zero, Budget(Limits.default(seconds=10.0), _clock=lambda: clock_val[0]), meta
     )
     assert isinstance(res_zero, VerificationCliResult)
     assert res_zero.reason == "warm_up:operation:deadline"
 
-    # verify_ledger_artifact subtracts slicing time and startup store/checker time cleanly.
+
+def test_verify_ledger_artifact_deducts_slice_and_startup_budget() -> None:
     entry = _single(0, _Single(ContributionKind.DEFINITION, "Ded/D.lean", "def x := 1\n"))
     ref = artifact_ref(entry.transaction.envelopes[0])
     idx = _index_from_entries([entry])
@@ -1208,10 +1212,7 @@ def test_open_store_cache_floor_warm_up_failures_and_slice_budget_deduction() ->
     )
 
 
-def test_cli_reason_chain_resolution_for_blocked_prerequisites_and_refutations(
-    tmp_path: Path,
-) -> None:
-    # 1. Proof targeting Claim on --mode replay miss resolves through Blocked -> "missing_record".
+def test_cli_reason_chain_resolves_blocked_replay_miss(tmp_path: Path) -> None:
     claim = _single(
         0, _Single(ContributionKind.CLAIM, "Ch/C.lean", "theorem c : True := by sorry\n", "c")
     )
@@ -1241,7 +1242,8 @@ def test_cli_reason_chain_resolution_for_blocked_prerequisites_and_refutations(
         res_replay.status is AssessmentStatus.UNVERIFIABLE and res_replay.reason == "missing_record"
     )
 
-    # 2. Proof depending on mathlib_unavailable dep resolves through Blocked.
+
+def test_cli_reason_chain_resolves_blocked_mathlib_unavailable() -> None:
     dep = _single(2, _Single(ContributionKind.DEFINITION, "Ch/D.lean", "def d := 1\n"))
     dep_ref = artifact_ref(dep.transaction.envelopes[0])
     p_dep = _lean_entry(
@@ -1276,10 +1278,7 @@ def test_cli_reason_chain_resolution_for_blocked_prerequisites_and_refutations(
     assert res_ml.status is AssessmentStatus.UNVERIFIABLE and res_ml.reason == "mathlib_unavailable"
 
 
-def test_cli_reason_rejected_prerequisite_never_clobbers_timeout_and_refuted_blocked_proof() -> (
-    None
-):
-    # 3. Claim with P1 timeout and P2 Blocked(rejected_prerequisite) keeps "timeout".
+def test_cli_reason_rejected_prerequisite_does_not_clobber_timeout() -> None:
     c = _single(
         0, _Single(ContributionKind.CLAIM, "Clb/C.lean", "theorem c : True := by sorry\n", "c")
     )
@@ -1293,44 +1292,29 @@ def test_cli_reason_rejected_prerequisite_never_clobbers_timeout_and_refuted_blo
         ),
     )
     p1_ref = artifact_ref(p1.transaction.envelopes[0])
+    p2_src = SourceFile(
+        path="Clb/P2.lean", content="import Clb.BadD\ntheorem p2 : True := trivial\n"
+    )
     p2 = _lean_entry(
         3,
         _LeanEntrySpec(
             ContributionKind.PROOF,
             LeanRole.PROOF,
-            (
-                SourceFile(
-                    path="Clb/P2.lean", content="import Clb.BadD\ntheorem p2 : True := trivial\n"
-                ),
-            ),
+            (p2_src,),
             "Clb/P2.lean",
-            declaration="p2",
-            target=c_ref,
-            dependencies=(bad_d_ref,),
+            "p2",
+            c_ref,
+            (bad_d_ref,),
         ),
     )
-
-    class _MixedChecker(_FakeChecker):
-        def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CompileResult:
-            budget.charge(1)
-            if str(request.artifact.ref) == str(p1_ref):
-                return Incomplete("timeout")
-            if str(request.artifact.ref) == str(bad_d_ref):
-                return Rejected("compile_failed")
-            return super().compile_and_check(request, budget=budget)
-
-    built_c = build_verification_request(c_ref, _index_from_entries([c, bad_d, p1, p2]))
-    assert not isinstance(built_c, VerificationCliResult)
-    res_c = _run_engine_verify(
-        built_c[0],
-        built_c[1],
-        _EngineRunConfig(VerificationCliOptions(), 512 * 1024 * 1024, 30.0, _Timings()),
-        _MixedChecker(),
-        MemoryCheckStore(),
+    checker = _FakeChecker(
+        outcomes={str(p1_ref): Incomplete("timeout"), str(bad_d_ref): Rejected("compile_failed")}
     )
+    res_c = _run_with_checker(c_ref, [c, bad_d, p1, p2], checker)
     assert res_c.status is AssessmentStatus.UNVERIFIABLE and res_c.reason == "timeout"
 
-    # 4. Proof with Blocked(incomplete_prerequisite) whose assumption A is refuted -> "refuted".
+
+def test_cli_reason_refuted_blocked_proof_reports_refuted() -> None:
     ax = _single(4, _Single(ContributionKind.AXIOM, "Clb/Ax.lean", "axiom a : False\n", "a"))
     ax_ref = artifact_ref(ax.transaction.envelopes[0])
     ref_ax = _single(
@@ -1345,20 +1329,18 @@ def test_cli_reason_rejected_prerequisite_never_clobbers_timeout_and_refuted_blo
     )
     inc_d = _single(6, _Single(ContributionKind.DEFINITION, "Clb/IncD.lean", "def y := 1\n"))
     inc_d_ref = artifact_ref(inc_d.transaction.envelopes[0])
+    p_src = SourceFile(path="Clb/PBlk.lean", content="import Clb.IncD\ntheorem pb : False := a\n")
     p_blk = _lean_entry(
         7,
         _LeanEntrySpec(
             ContributionKind.PROOF,
             LeanRole.PROOF,
-            (
-                SourceFile(
-                    path="Clb/PBlk.lean", content="import Clb.IncD\ntheorem pb : False := a\n"
-                ),
-            ),
+            (p_src,),
             "Clb/PBlk.lean",
-            declaration="pb",
-            dependencies=(inc_d_ref,),
-            assumptions=(ax_ref,),
+            "pb",
+            None,
+            (inc_d_ref,),
+            (ax_ref,),
         ),
     )
     p_blk_ref = artifact_ref(p_blk.transaction.envelopes[0])
@@ -1370,24 +1352,13 @@ def test_cli_reason_rejected_prerequisite_never_clobbers_timeout_and_refuted_blo
                 return Incomplete("timeout")
             return super().compile_and_check(request, budget=budget)
 
-    built_blk = build_verification_request(
-        p_blk_ref, _index_from_entries([ax, ref_ax, inc_d, p_blk])
-    )
-    assert not isinstance(built_blk, VerificationCliResult)
-    res_blk = _run_engine_verify(
-        built_blk[0],
-        built_blk[1],
-        _EngineRunConfig(VerificationCliOptions(), 512 * 1024 * 1024, 30.0, _Timings()),
-        _IncDepChecker(),
-        MemoryCheckStore(),
-    )
+    res_blk = _run_with_checker(p_blk_ref, [ax, ref_ax, inc_d, p_blk], _IncDepChecker())
     assert res_blk.status is AssessmentStatus.FAILED and res_blk.reason == "refuted"
 
 
 def test_slice_fanout_cap_and_cli_failfast_and_non_empty_path_flags(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # Neighbor fan-out with missing refs is bounded by max_artifacts immediately.
     fanout = _lean_entry(
         0,
         _LeanEntrySpec(
@@ -1402,15 +1373,23 @@ def test_slice_fanout_cap_and_cli_failfast_and_non_empty_path_flags(
     capped = slice_request(fan_ref, _index_from_entries([fanout]), max_artifacts=2)
     assert isinstance(capped, SliceRejected) and capped.reason == "context_too_large"
 
-    # --mode replay without --cache-dir fails BEFORE attempting to load a missing ledger.
     missing_ledger = tmp_path / "does_not_exist.sqlite"
     assert main(("verify", "--ledger-path", str(missing_ledger), "--mode", "replay", fan_ref)) == 1
     assert "--mode replay requires --cache-dir" in capsys.readouterr().err
 
-    # Empty path flags (--cgroup-root "", --cache-dir "", --mathlib-root "") are rejected upfront.
-    for flag in ("--cgroup-root", "--cache-dir", "--mathlib-root"):
+    bad_invocations = (
+        ("verify", "--ledger-path", "", fan_ref),
+        ("query", "--ledger-path", "   ", "contributions"),
+        ("graphql", "--ledger-path", "", "{ __typename }"),
+        ("submit", "contribution", "--private-key", "", "--kind", "claim", "--title", "t"),
+        *(
+            ("verify", "--ledger-path", str(missing_ledger), flag, "", fan_ref)
+            for flag in ("--cgroup-root", "--cache-dir", "--mathlib-root")
+        ),
+    )
+    for argv in bad_invocations:
         with pytest.raises(SystemExit) as exc:
-            main(("verify", "--ledger-path", str(missing_ledger), flag, "", fan_ref))
+            main(argv)
         assert exc.value.code == 2
         capsys.readouterr()
 

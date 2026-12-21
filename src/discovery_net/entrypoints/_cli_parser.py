@@ -170,7 +170,7 @@ def _add_query_command(
     query.add_argument(
         "--ledger-path",
         required=True,
-        type=Path,
+        type=_non_empty_path,
         help="path to the local SQLite artifact ledger",
     )
     queries = query.add_subparsers(dest="query", required=True)
@@ -212,7 +212,7 @@ def _add_graphql_command(
     graphql.add_argument(
         "--ledger-path",
         required=True,
-        type=Path,
+        type=_non_empty_path,
         help="path to the local SQLite artifact ledger",
     )
     graphql.add_argument("--variables", help="GraphQL variables as a JSON object")
@@ -231,7 +231,9 @@ def _add_verify_command(
         help="verify a Lean 4 contribution in a local ledger",
         description="Deterministically verify a committed Lean 4 contribution and its assumptions.",
     )
-    verify.add_argument("--ledger-path", required=True, type=Path, help="local SQLite ledger path")
+    verify.add_argument(
+        "--ledger-path", required=True, type=_non_empty_path, help="local SQLite ledger path"
+    )
     verify.add_argument(
         "--lean-binary", default="lean", help="path to the local Lean 4 executable (default: lean)"
     )
@@ -289,7 +291,7 @@ def _add_submission_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--private-key",
         required=True,
-        type=Path,
+        type=_non_empty_path,
         help="path to an unencrypted Ed25519 PEM private key",
     )
     parser.add_argument(

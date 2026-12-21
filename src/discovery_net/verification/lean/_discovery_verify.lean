@@ -44,6 +44,10 @@ private def parseName (s : String) : Name :=
 private def defaultMaxHeartbeats : Nat := 200000000
 private def defaultMaxRecDepth : Nat := 1024
 
+private structure CheckLimits where
+  maxHeartbeats : Nat := defaultMaxHeartbeats
+  maxRecDepth : Nat := defaultMaxRecDepth
+
 private partial def freshKernelCheckNameAux (env : Environment) (base : Name) (idx : Nat) : Name :=
   let candidate := Name.mkNum base idx
   if env.contains candidate then
@@ -69,8 +73,7 @@ private def kernelDeclCheckResult (contextLabel : String) :
 
 private def verifyPartialHelperType
     (env : Environment)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat)
+    (limits : CheckLimits)
     (baseVal : DefinitionVal)
     (helperVal : DefinitionVal)
     (modName : Name) : Except VerifyErr Unit := do
@@ -88,7 +91,7 @@ private def verifyPartialHelperType
     safety := .safe
   }
   match kernelDeclCheckResult s!"partial helper '{helperVal.name}' type check"
-      (env.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize checkDecl none) with
+      (env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize checkDecl none) with
   | .error err => throw err
   | .ok true => return ()
   | .ok false =>
@@ -795,53 +798,65 @@ private def validateInductiveStructure
             s!"malformed recursor '{name}' in '{modName}': target inductive '{indName}' missing")
     | _ => pure ()
 
-private def validateModulePartConstants
+private def matchesAxiomStub (expectUnsafe : Bool) (partC refC : ConstantInfo) : Bool :=
+  match partC with
+  | .axiomInfo ax =>
+    ax.isUnsafe == expectUnsafe && ax.levelParams == refC.levelParams && ax.type == refC.type
+  | _ => false
+
+private def validatePartHeader
     (partMd : ModuleData)
     (partLabel : String)
-    (modName : Name)
-    (localMap : Std.HashMap Name ConstantInfo)
-    (newConsts : Std.HashMap Name ConstantInfo)
-    (verifiedPartialHelpers : Std.HashSet Name)
-    (pairedCtorImpls : Std.HashSet Name)
-    (skipDecl? : Option Name)
-    (skipped? : Option ConstantInfo) : Except VerifyErr Unit := do
+    (modName : Name) : Except VerifyErr Unit := do
   if partMd.constNames != partMd.constants.map (·.name) then
     throw (mkErr "invalid_module"
       s!"{partLabel} part of '{modName}' has mismatched constNames table")
   let mut seen : Std.HashSet Name := {}
-  for partC in partMd.constants do
-    if seen.contains partC.name then
+  for c in partMd.constants do
+    if seen.contains c.name then
       throw (mkErr "duplicate_constant"
-        s!"duplicate constant '{partC.name}' in {partLabel} part of '{modName}'")
-    seen := seen.insert partC.name
+        s!"duplicate constant '{c.name}' in {partLabel} part of '{modName}'")
+    seen := seen.insert c.name
+
+private def validatePartConstants
+    (partMd : ModuleData)
+    (partLabel : String)
+    (modName : Name)
+    (localMap : Std.HashMap Name ConstantInfo)
+    (verifiedMap : Std.HashMap Name ConstantInfo)
+    (verifiedPartialHelpers : Std.HashSet Name)
+    (pairedCtorImpls : Std.HashSet Name)
+    (skipDecl? : Option Name)
+    (skipped? : Option ConstantInfo) : Except VerifyErr (Std.HashMap Name ConstantInfo) := do
+  validatePartHeader partMd partLabel modName
+  let mut pubMap : Std.HashMap Name ConstantInfo := {}
+  for partC in partMd.constants do
     if skipDecl? == some partC.name then
       match skipped? with
       | none =>
         throw (mkErr "invalid_module"
           s!"{partLabel} part of '{modName}' declares '{partC.name}' missing from private module")
       | some privC =>
-        if partC != privC then
-          match partC with
-          | .axiomInfo ax =>
-            unless !ax.isUnsafe && ax.levelParams == privC.levelParams && ax.type == privC.type do
-              throw (mkErr "invalid_module"
-                s!"{partLabel} part axiom stub '{partC.name}' in '{modName}' mismatches private signature")
-          | _ =>
-            throw (mkErr "invalid_module"
-              s!"{partLabel} part constant '{partC.name}' in '{modName}' mismatches private module")
+        unless partC == privC || matchesAxiomStub false partC privC do
+          throw (mkErr "invalid_module"
+            s!"{partLabel} part constant '{partC.name}' in '{modName}' mismatches private module")
+        pubMap := pubMap.insert partC.name partC
     else
-      match newConsts[partC.name]? with
+      match verifiedMap[partC.name]? with
       | some verifiedC =>
-        if partC != verifiedC then
-          match partC with
-          | .axiomInfo ax =>
-            unless !ax.isUnsafe && ax.levelParams == verifiedC.levelParams &&
-                ax.type == verifiedC.type do
-              throw (mkErr "invalid_module"
-                s!"{partLabel} part axiom stub '{partC.name}' in '{modName}' mismatches verified signature")
-          | _ =>
-            throw (mkErr "invalid_module"
-              s!"{partLabel} part constant '{partC.name}' in '{modName}' mismatches verified definition")
+        if partC == verifiedC then
+          pubMap := pubMap.insert partC.name verifiedC
+        else if matchesAxiomStub false partC verifiedC then
+          let stub := ConstantInfo.axiomInfo {
+            name := verifiedC.name
+            levelParams := verifiedC.levelParams
+            type := verifiedC.type
+            isUnsafe := false
+          }
+          pubMap := pubMap.insert partC.name stub
+        else
+          throw (mkErr "invalid_module"
+            s!"{partLabel} part constant '{partC.name}' in '{modName}' mismatches verified definition")
       | none =>
         match localMap[partC.name]? with
         | some privC =>
@@ -850,13 +865,7 @@ private def validateModulePartConstants
               throw (mkErr "invalid_module"
                 s!"{partLabel} part helper '{partC.name}' in '{modName}' mismatches private helper")
           else if verifiedPartialHelpers.contains partC.name then
-            let okPartial :=
-              partC == privC ||
-                match partC with
-                | .axiomInfo ax =>
-                  ax.isUnsafe && ax.levelParams == privC.levelParams && ax.type == privC.type
-                | _ => false
-            unless okPartial do
+            unless partC == privC || matchesAxiomStub true partC privC do
               throw (mkErr "invalid_module"
                 s!"{partLabel} part partial helper '{partC.name}' in '{modName}' mismatches private helper")
           else
@@ -865,28 +874,31 @@ private def validateModulePartConstants
         | none =>
           throw (mkErr "invalid_module"
             s!"{partLabel} part constant '{partC.name}' in '{modName}' missing from private module")
+  return pubMap
+
+private structure ReplayResult where
+  env : Environment
+  added : Array ConstantInfo
+  skipped? : Option ConstantInfo
+  pairedCtorImpls : Std.HashSet Name
+  verifiedPartialHelpers : Std.HashSet Name
 
 private def replayOleanIntoEnv
     (env : Environment)
     (entry : OleanEntry)
     (allowedImports : Std.HashSet Name)
-    (enforceUserRules : Bool)
-    (maxHeartbeats : Nat := defaultMaxHeartbeats)
-    (maxRecDepth : Nat := defaultMaxRecDepth)
+    (limits : CheckLimits := {})
     (skipDecl? : Option Name := none) :
-    IO (Except VerifyErr (Environment × Array ConstantInfo × Option ConstantInfo)) := do
+    IO (Except VerifyErr ReplayResult) := do
   let (md, allMds) ←
     match ← readFullModuleData entry.path with
     | .error err => return .error err
     | .ok res => pure res
-  if md.constNames != md.constants.map (·.name) then
-    return .error (mkErr "invalid_module"
-      s!"module '{entry.moduleName}' has mismatched constNames table")
+  let mainLabel := if md.isModule then "private" else "main"
+  if let .error err := validatePartHeader md mainLabel entry.moduleName then
+    return .error err
   let mut localMap : Std.HashMap Name ConstantInfo := {}
   for c in md.constants do
-    if localMap.contains c.name then
-      return .error (mkErr "duplicate_constant"
-        s!"duplicate constant '{c.name}' when replaying '{entry.moduleName}'")
     localMap := localMap.insert c.name c
   let mut pairedCtorImpls : Std.HashSet Name := {}
   for partMd in allMds do
@@ -939,15 +951,14 @@ private def replayOleanIntoEnv
         return .error (mkErr "partial_constant"
           s!"constant '{c.name}' in '{entry.moduleName}' is partial")
     else
-      if enforceUserRules then
-        match c with
-        | .opaqueInfo _ =>
-          return .error (mkErr "opaque_or_quot"
-            s!"constant '{c.name}' in '{entry.moduleName}' is opaque/partial")
-        | .quotInfo _ =>
-          return .error (mkErr "opaque_or_quot"
-            s!"constant '{c.name}' in '{entry.moduleName}' is a quotient primitive")
-        | _ => pure ()
+      match c with
+      | .opaqueInfo _ =>
+        return .error (mkErr "opaque_or_quot"
+          s!"constant '{c.name}' in '{entry.moduleName}' is opaque/partial")
+      | .quotInfo _ =>
+        return .error (mkErr "opaque_or_quot"
+          s!"constant '{c.name}' in '{entry.moduleName}' is a quotient primitive")
+      | _ => pure ()
       if env.contains c.name || newConsts.contains c.name then
         return .error (mkErr "duplicate_constant"
           s!"duplicate constant '{c.name}' when replaying '{entry.moduleName}'")
@@ -973,11 +984,11 @@ private def replayOleanIntoEnv
   if let .error err := validateInductiveStructure newConsts entry.moduleName then
     return .error err
   if allMds.size > 1 then
-    if let .error err := validateModulePartConstants
+    if let .error err := validatePartConstants
         allMds[0]! "exported" entry.moduleName localMap newConsts verifiedPartialHelpers
         pairedCtorImpls skipDecl? skipped? then
       return .error err
-    if let .error err := validateModulePartConstants
+    if let .error err := validatePartConstants
         allMds[1]! "server" entry.moduleName localMap newConsts verifiedPartialHelpers
         pairedCtorImpls skipDecl? skipped? then
       return .error err
@@ -996,9 +1007,29 @@ private def replayOleanIntoEnv
     | _ => pure ()
   for (baseVal, helperVal) in deferredPartialHelpers do
     if let .error err :=
-        verifyPartialHelperType env' maxHeartbeats maxRecDepth baseVal helperVal entry.moduleName then
+        verifyPartialHelperType env' limits baseVal helperVal entry.moduleName then
       return .error err
-  return .ok (env', added, skipped?)
+  return .ok {
+    env := env'
+    added := added
+    skipped? := skipped?
+    pairedCtorImpls := pairedCtorImpls
+    verifiedPartialHelpers := verifiedPartialHelpers
+  }
+
+private def constantRefs (ci : ConstantInfo) : List Name :=
+  match ci with
+  | .axiomInfo v => v.type.getUsedConstants.toList
+  | .thmInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
+  | .defnInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
+  | .opaqueInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
+  | .inductInfo v => v.type.getUsedConstants.toList ++ v.all ++ v.ctors
+  | .ctorInfo v => v.type.getUsedConstants.toList ++ [v.induct]
+  | .recInfo v =>
+    let ruleNames := v.rules.foldl (fun acc r =>
+      r.rhs.foldConsts (r.ctor :: acc) (fun c lst => c :: lst)) []
+    v.type.getUsedConstants.toList ++ v.all ++ ruleNames
+  | .quotInfo v => v.type.getUsedConstants.toList
 
 private partial def collectKernelAxiomsAux
     (env : Environment)
@@ -1020,27 +1051,8 @@ private partial def collectKernelAxiomsAux
         if ci.isUnsafe then
           throw (mkErr "unsafe_constant" s!"unsafe constant '{n}' referenced in dependency closure")
         else
-          let (axioms', nextNames) :=
-            match ci with
-            | .axiomInfo v =>
-              (axioms.insert n, v.type.getUsedConstants.toList)
-            | .thmInfo v =>
-              (axioms, v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList)
-            | .defnInfo v =>
-              (axioms, v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList)
-            | .opaqueInfo v =>
-              (axioms, v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList)
-            | .inductInfo v =>
-              (axioms, v.type.getUsedConstants.toList ++ v.all ++ v.ctors)
-            | .ctorInfo v =>
-              (axioms, v.type.getUsedConstants.toList ++ [v.induct])
-            | .recInfo v =>
-              let ruleNames := v.rules.foldl (fun acc r =>
-                r.rhs.foldConsts (r.ctor :: acc) (fun c lst => c :: lst)) []
-              (axioms, v.type.getUsedConstants.toList ++ v.all ++ ruleNames)
-            | .quotInfo v =>
-              (axioms, v.type.getUsedConstants.toList)
-          collectKernelAxiomsAux env (nextNames ++ rest) visited' axioms'
+          let axioms' := match ci with | .axiomInfo _ => axioms.insert n | _ => axioms
+          collectKernelAxiomsAux env (constantRefs ci ++ rest) visited' axioms'
 
 private def parseMaxHeartbeats (req : Json) : Nat :=
   match req.getObjValAs? Nat "max_heartbeats" with
@@ -1051,6 +1063,9 @@ private def parseMaxRecDepth (req : Json) : Nat :=
   match req.getObjValAs? Nat "max_rec_depth" with
   | .ok n => if n < 64 then defaultMaxRecDepth else n
   | .error _ => defaultMaxRecDepth
+
+private def parseCheckLimits (req : Json) : CheckLimits :=
+  { maxHeartbeats := parseMaxHeartbeats req, maxRecDepth := parseMaxRecDepth req }
 
 private def collectKernelAxioms (env : Environment) (roots : List Name) :
     Except VerifyErr (Array Name) := do
@@ -1104,8 +1119,7 @@ private def runMetaCheck {α : Type}
 
 private def checkIsProp
     (env : Environment)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat)
+    (limits : CheckLimits)
     (levelParams : List Name)
     (e : Expr) :
     Except VerifyErr Bool :=
@@ -1121,7 +1135,7 @@ private def checkIsProp
       safety := .safe
     }
     kernelDeclCheckResult "Prop check"
-      (env.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize checkDecl none)
+      (env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize checkDecl none)
 
 private partial def permutations {α : Type} : List α → List (List α)
   | [] => [[]]
@@ -1143,8 +1157,7 @@ private partial def replaceLevelMVarsWithZero : Level → Level
 
 private def kernelVerifyProves
     (envCheck : Environment)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat)
+    (limits : CheckLimits)
     (targetLevelParams : List Name)
     (targetType : Expr)
     (renamedProofType : Expr) : Except VerifyErr Bool :=
@@ -1160,19 +1173,18 @@ private def kernelVerifyProves
     type := Expr.forallE `p targetType renamedProofType .default
     value := Expr.lam `p targetType (Expr.bvar 0) .default
   }
-  let halfHb := Nat.max 1 (maxHeartbeats / 2)
+  let halfHb := Nat.max 1 (limits.maxHeartbeats / 2)
   match kernelDeclCheckResult "proof equivalence check"
-      (envCheck.addDeclCore halfHb.toUSize maxRecDepth.toUSize fwdDecl none) with
+      (envCheck.addDeclCore halfHb.toUSize limits.maxRecDepth.toUSize fwdDecl none) with
   | .error err => .error err
   | .ok false => .ok false
   | .ok true =>
     kernelDeclCheckResult "proof equivalence check"
-      (envCheck.addDeclCore halfHb.toUSize maxRecDepth.toUSize bwdDecl none)
+      (envCheck.addDeclCore halfHb.toUSize limits.maxRecDepth.toUSize bwdDecl none)
 
 private def kernelVerifyRefutes
     (envCheck : Environment)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat)
+    (limits : CheckLimits)
     (proofLevelParams : List Name)
     (proofType : Expr)
     (concreteTarget : Expr) : Except VerifyErr Bool :=
@@ -1196,12 +1208,11 @@ private def kernelVerifyRefutes
       value := checkVal
     }
     kernelDeclCheckResult "refutation check"
-      (envCheck.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize checkDecl none)
+      (envCheck.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize checkDecl none)
 
 private def checkProvesDefEq
     (envCheck : Environment)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat)
+    (limits : CheckLimits)
     (targetInfo : ConstantInfo)
     (proofInfo : ConstantInfo) : IO (Except VerifyErr Bool) := do
   if targetInfo.type.hasMVar || targetInfo.type.hasLevelMVar then
@@ -1216,11 +1227,12 @@ private def checkProvesDefEq
       permutations targetInfo.levelParams
     else
       [targetInfo.levelParams]
-  let perCandHb := Nat.max 1 (maxHeartbeats / Nat.max 1 candidates.length)
+  let perCandLimits : CheckLimits :=
+    { limits with maxHeartbeats := Nat.max 1 (limits.maxHeartbeats / Nat.max 1 candidates.length) }
   for perm in candidates do
     let levels := perm.map Level.param
     let renamedProofType := proofInfo.type.instantiateLevelParams proofInfo.levelParams levels
-    match kernelVerifyProves envCheck perCandHb maxRecDepth targetInfo.levelParams targetInfo.type renamedProofType with
+    match kernelVerifyProves envCheck perCandLimits targetInfo.levelParams targetInfo.type renamedProofType with
     | .error err => return .error err
     | .ok true => return .ok true
     | .ok false => pure ()
@@ -1228,8 +1240,7 @@ private def checkProvesDefEq
 
 private def checkRefutesDefEq
     (envCheck : Environment)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat)
+    (limits : CheckLimits)
     (targetInfo : ConstantInfo)
     (proofInfo : ConstantInfo) : IO (Except VerifyErr Bool) := do
   if targetInfo.type.hasMVar || targetInfo.type.hasLevelMVar then
@@ -1237,12 +1248,13 @@ private def checkRefutesDefEq
   if proofInfo.type.hasMVar || proofInfo.type.hasLevelMVar then
     return .error (mkErr "unresolved_metavariables" "refutation type contains metavariables")
   if targetInfo.levelParams.isEmpty then
-    return kernelVerifyRefutes envCheck maxHeartbeats maxRecDepth proofInfo.levelParams proofInfo.type targetInfo.type
+    return kernelVerifyRefutes envCheck limits proofInfo.levelParams proofInfo.type targetInfo.type
   -- Try direct kernel checks for common universe instantiations before invoking MetaM.
-  let directHb := Nat.max 1 (maxHeartbeats / 4)
+  let directHb := Nat.max 1 (limits.maxHeartbeats / 4)
+  let directLimits : CheckLimits := { limits with maxHeartbeats := directHb }
   let zeroLevels := targetInfo.levelParams.map (fun _ => Level.zero)
   let zeroTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams zeroLevels
-  match kernelVerifyRefutes envCheck directHb maxRecDepth proofInfo.levelParams proofInfo.type zeroTarget with
+  match kernelVerifyRefutes envCheck directLimits proofInfo.levelParams proofInfo.type zeroTarget with
   | .error err => return .error err
   | .ok true => return .ok true
   | .ok false => pure ()
@@ -1250,18 +1262,19 @@ private def checkRefutesDefEq
     let p0 := proofInfo.levelParams.head!
     let uniformLevels := targetInfo.levelParams.map (fun _ => Level.param p0)
     let uniformTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams uniformLevels
-    match kernelVerifyRefutes envCheck directHb maxRecDepth proofInfo.levelParams proofInfo.type uniformTarget with
+    match kernelVerifyRefutes envCheck directLimits proofInfo.levelParams proofInfo.type uniformTarget with
     | .error err => return .error err
     | .ok true => return .ok true
     | .ok false => pure ()
   if proofInfo.levelParams.length == targetInfo.levelParams.length &&
       proofInfo.levelParams.length <= 4 then
     let perms := permutations proofInfo.levelParams
-    let perPermHb := Nat.max 1 (directHb / Nat.max 1 perms.length)
+    let perPermLimits : CheckLimits :=
+      { limits with maxHeartbeats := Nat.max 1 (directHb / Nat.max 1 perms.length) }
     for perm in perms do
       let permLevels := perm.map Level.param
       let permTarget := targetInfo.type.instantiateLevelParams targetInfo.levelParams permLevels
-      match kernelVerifyRefutes envCheck perPermHb maxRecDepth proofInfo.levelParams proofInfo.type permTarget with
+      match kernelVerifyRefutes envCheck perPermLimits proofInfo.levelParams proofInfo.type permTarget with
       | .error err => return .error err
       | .ok true => return .ok true
       | .ok false => pure ()
@@ -1283,21 +1296,7 @@ private def checkRefutesDefEq
   | .ok (some concreteLevels) =>
     let concreteTarget :=
       targetInfo.type.instantiateLevelParams targetInfo.levelParams concreteLevels
-    return kernelVerifyRefutes envCheck directHb maxRecDepth proofInfo.levelParams proofInfo.type concreteTarget
-
-private def constantRefs (ci : ConstantInfo) : List Name :=
-  match ci with
-  | .axiomInfo v => v.type.getUsedConstants.toList
-  | .thmInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
-  | .defnInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
-  | .opaqueInfo v => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList
-  | .inductInfo v => v.type.getUsedConstants.toList ++ v.all ++ v.ctors
-  | .ctorInfo v => v.type.getUsedConstants.toList ++ [v.induct]
-  | .recInfo v =>
-    let ruleNames := v.rules.foldl (fun acc r =>
-      r.rhs.foldConsts (r.ctor :: acc) (fun c lst => c :: lst)) []
-    v.type.getUsedConstants.toList ++ v.all ++ ruleNames
-  | .quotInfo v => v.type.getUsedConstants.toList
+    return kernelVerifyRefutes envCheck directLimits proofInfo.levelParams proofInfo.type concreteTarget
 
 private partial def collectLocalNeededAux
     (localMap : Std.HashMap Name ConstantInfo)
@@ -1352,9 +1351,7 @@ private def replaySequence
     (baseEnv : Environment)
     (entries : Array OleanEntry)
     (initialAllowed : Std.HashSet Name)
-    (enforceUserRules : Bool)
-    (maxHeartbeats : Nat := defaultMaxHeartbeats)
-    (maxRecDepth : Nat := defaultMaxRecDepth) :
+    (limits : CheckLimits := {}) :
     IO (Except VerifyErr (Environment × Std.HashSet Name × Array ConstantInfo)) := do
   let mut env := baseEnv
   let mut allowed := initialAllowed
@@ -1365,12 +1362,12 @@ private def replaySequence
       return .error (mkErr "conflicting_module"
         s!"duplicate module '{entry.moduleName}' in module sequence")
     seenMods := seenMods.insert entry.moduleName
-    match ← replayOleanIntoEnv env entry allowed enforceUserRules maxHeartbeats maxRecDepth with
+    match ← replayOleanIntoEnv env entry allowed limits with
     | .error err => return .error err
-    | .ok (env', added, _) =>
-      env := env'
+    | .ok res =>
+      env := res.env
       allowed := allowed.insert entry.moduleName
-      allAdded := allAdded ++ added
+      allAdded := allAdded ++ res.added
   return .ok (env, allowed, allAdded)
 
 private def oleanEntriesSamePaths (a : Array OleanEntry) (b : Array OleanEntry) : Bool :=
@@ -1409,8 +1406,7 @@ private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit :
       return
     | .ok p => pure p
 
-  let maxHeartbeats := parseMaxHeartbeats req
-  let maxRecDepth := parseMaxRecDepth req
+  let limits := parseCheckLimits req
 
   initSearchPath (System.FilePath.mk sysroot)
   let (baseEnv, trusted) ←
@@ -1419,10 +1415,10 @@ private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit :
       failErr resp? err
       return
     | .ok imps => pure imps
-  match ← replaySequence baseEnv depOleans trusted true maxHeartbeats maxRecDepth with
+  match ← replaySequence baseEnv depOleans trusted limits with
   | .error err => failErr resp? err
   | .ok (depEnv, allowedMods, _) =>
-    match ← replaySequence depEnv selfOleans allowedMods true maxHeartbeats maxRecDepth with
+    match ← replaySequence depEnv selfOleans allowedMods limits with
     | .error err => failErr resp? err
     | .ok (finalEnv, _, added) =>
       let mut allowedAx := standardAxioms
@@ -1502,94 +1498,20 @@ private def parseStatementSelfOleans (req : Json) :
         s!"duplicate module '{entrypointOlean.moduleName}' in statement helpers and entrypoint")
     return (helperOleans, entrypointOlean, #[])
 
-private def verifyPublicPartialHelper
-    (sealedEnv : Environment)
-    (privMap : Std.HashMap Name ConstantInfo)
-    (targetName : Name)
-    (modName : Name)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat)
-    (helperVal : DefinitionVal) : Except VerifyErr Unit := do
-  match helperVal.name with
-  | .str base "_unsafe_rec" =>
-    if helperVal.safety != .partial || base == targetName then
-      throw (mkErr "partial_constant"
-        s!"public part contains disallowed partial constant '{helperVal.name}'")
-    match privMap[base]? with
-    | some (.defnInfo baseVal) =>
-      if baseVal.safety != .safe then
-        throw (mkErr "partial_constant"
-          s!"public part partial helper '{helperVal.name}' lacks safe base definition")
-      verifyPartialHelperType sealedEnv maxHeartbeats maxRecDepth baseVal helperVal modName
-    | _ =>
-      throw (mkErr "partial_constant"
-        s!"public part partial helper '{helperVal.name}' lacks verified base definition")
-  | _ =>
-    throw (mkErr "partial_constant" s!"public part contains partial constant '{helperVal.name}'")
-
 private def buildVerifiedPublicPart
-    (sealedEnv : Environment)
     (origMd : ModuleData)
+    (partLabel : String)
     (cleanPriv : ModuleData)
     (privMap : Std.HashMap Name ConstantInfo)
     (localOrigMap : Std.HashMap Name ConstantInfo)
+    (verifiedPartialHelpers : Std.HashSet Name)
+    (pairedCtorImpls : Std.HashSet Name)
     (modName : Name)
     (targetName : Name)
-    (axInfo : ConstantInfo)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat) : Except VerifyErr ModuleData := do
-  let mut origPubMap : Std.HashMap Name ConstantInfo := {}
-  for origC in origMd.constants do
-    if origC.name == targetName then
-      origPubMap := origPubMap.insert origC.name origC
-    else if origC.isUnsafe then
-      match origC with
-      | .defnInfo _ =>
-        unless isAllowedCtorIdxImpl localOrigMap origC.name do
-          throw (mkErr "unsafe_constant" s!"public part contains unsafe constant '{origC.name}'")
-      | .axiomInfo ax =>
-        match localOrigMap[origC.name]? with
-        | some (.defnInfo privV) =>
-          unless ax.isUnsafe && ax.levelParams == privV.levelParams && ax.type == privV.type do
-            throw (mkErr "invalid_module"
-              s!"public part partial helper stub '{origC.name}' mismatches private helper")
-          verifyPublicPartialHelper
-            sealedEnv privMap targetName modName maxHeartbeats maxRecDepth privV
-        | _ =>
-          throw (mkErr "unsafe_constant" s!"public part contains unsafe constant '{origC.name}'")
-      | _ =>
-        throw (mkErr "unsafe_constant" s!"public part contains unsafe constant '{origC.name}'")
-    else if origC.isPartial then
-      match origC with
-      | .defnInfo v =>
-        verifyPublicPartialHelper sealedEnv privMap targetName modName maxHeartbeats maxRecDepth v
-      | _ =>
-        throw (mkErr "partial_constant" s!"public part contains partial constant '{origC.name}'")
-    else
-      match privMap[origC.name]? with
-      | none =>
-        throw (mkErr "invalid_module"
-          s!"public part references constant '{origC.name}' missing from verified module")
-      | some verifiedC =>
-        if origC == verifiedC then
-          origPubMap := origPubMap.insert origC.name verifiedC
-        else
-          match origC with
-          | .axiomInfo origAx =>
-            unless !origAx.isUnsafe && origAx.levelParams == verifiedC.levelParams &&
-                origAx.type == verifiedC.type do
-              throw (mkErr "invalid_module"
-                s!"public part axiom stub '{origC.name}' does not match verified signature")
-            let stub := ConstantInfo.axiomInfo {
-              name := verifiedC.name
-              levelParams := verifiedC.levelParams
-              type := verifiedC.type
-              isUnsafe := false
-            }
-            origPubMap := origPubMap.insert origC.name stub
-          | _ =>
-            throw (mkErr "invalid_module"
-              s!"public part constant '{origC.name}' does not match verified definition")
+    (axInfo : ConstantInfo) : Except VerifyErr ModuleData := do
+  let origPubMap ←
+    validatePartConstants origMd partLabel modName localOrigMap privMap
+      verifiedPartialHelpers pairedCtorImpls (some targetName) localOrigMap[targetName]?
   let cs := cleanPriv.constants.filterMap (fun c =>
     if c.name == targetName then
       if origPubMap.contains targetName then some axInfo else none
@@ -1610,9 +1532,10 @@ private def writeSealedStatementModule
     (oleanDirs : Array String)
     (entrypointOlean : OleanEntry)
     (entryHelpers : Array ConstantInfo)
+    (verifiedPartialHelpers : Std.HashSet Name)
+    (pairedCtorImpls : Std.HashSet Name)
     (targetInfo : ConstantInfo)
-    (maxHeartbeats : Nat)
-    (maxRecDepth : Nat)
+    (limits : CheckLimits)
     (sealedOutPath : String) : IO (Except VerifyErr Unit) := do
   let extraPaths := oleanDirs.toList.map System.FilePath.mk
   initSearchPath (System.FilePath.mk sysroot) extraPaths
@@ -1650,7 +1573,7 @@ private def writeSealedStatementModule
       catch e =>
         return .error (mkErr "kernel_replay_failed"
           s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}")
-    match sealEnv.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize axDecl none with
+    match sealEnv.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize axDecl none with
     | .error _ =>
       return .error (mkErr "kernel_replay_failed" s!"failed to add sealed axiom '{targetInfo.name}'")
     | .ok sealedEnv =>
@@ -1694,7 +1617,7 @@ private def writeSealedStatementModule
         return .error (mkErr "kernel_replay_failed"
           s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}")
     let sealedEnv ←
-      match sealEnv.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize axDecl none with
+      match sealEnv.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize axDecl none with
       | .error _ =>
         return .error (mkErr "kernel_replay_failed" s!"failed to add sealed axiom '{targetInfo.name}'")
       | .ok s => pure s
@@ -1724,13 +1647,15 @@ private def writeSealedStatementModule
       isUnsafe := false
     }
     let expOut ←
-      match buildVerifiedPublicPart sealedEnv pubMd cleanPriv privMap localOrigMap
-          entrypointOlean.moduleName targetInfo.name axInfo maxHeartbeats maxRecDepth with
+      match buildVerifiedPublicPart pubMd "exported" cleanPriv privMap localOrigMap
+          verifiedPartialHelpers pairedCtorImpls entrypointOlean.moduleName
+          targetInfo.name axInfo with
       | .error err => return .error err
       | .ok m => pure m
     let srvOut ←
-      match buildVerifiedPublicPart sealedEnv srvMd cleanPriv privMap localOrigMap
-          entrypointOlean.moduleName targetInfo.name axInfo maxHeartbeats maxRecDepth with
+      match buildVerifiedPublicPart srvMd "server" cleanPriv privMap localOrigMap
+          verifiedPartialHelpers pairedCtorImpls entrypointOlean.moduleName
+          targetInfo.name axInfo with
       | .error err => return .error err
       | .ok m => pure m
     let outFile := System.FilePath.mk sealedOutPath
@@ -1775,8 +1700,7 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
       return
     | .ok p => pure p
   let declName := parseName declStr
-  let maxHeartbeats := parseMaxHeartbeats req
-  let maxRecDepth := parseMaxRecDepth req
+  let limits := parseCheckLimits req
 
   initSearchPath (System.FilePath.mk sysroot)
   let allOle := depOleans ++ preHelpers ++ #[entrypointOlean] ++ postHelpers
@@ -1786,10 +1710,10 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
       failErr resp? err
       return
     | .ok imps => pure imps
-  match ← replaySequence baseEnv depOleans trusted true maxHeartbeats maxRecDepth with
+  match ← replaySequence baseEnv depOleans trusted limits with
   | .error err => failErr resp? err
   | .ok (depEnv, allowedAfterDeps, _) =>
-    match ← replaySequence depEnv preHelpers allowedAfterDeps true maxHeartbeats maxRecDepth with
+    match ← replaySequence depEnv preHelpers allowedAfterDeps limits with
     | .error err => failErr resp? err
     | .ok (helperEnv, allowedAfterHelpers, helperAdded) =>
       let mut allowedPureAx := standardAxioms
@@ -1815,10 +1739,12 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
           helperVisited := v'
           helperAxioms := a'
 
-      match ← replayOleanIntoEnv helperEnv entrypointOlean allowedAfterHelpers true
-          maxHeartbeats maxRecDepth (some declName) with
+      match ← replayOleanIntoEnv helperEnv entrypointOlean allowedAfterHelpers limits (some declName) with
       | .error err => failErr resp? err
-      | .ok (envNoTarget, entryHelpers, targetInfo?) =>
+      | .ok entryRes =>
+        let envNoTarget := entryRes.env
+        let entryHelpers := entryRes.added
+        let targetInfo? := entryRes.skipped?
         let mut entryVisited : Std.HashSet Name := helperVisited
         let mut entryAxioms : Std.HashSet Name := helperAxioms
         for c in entryHelpers do
@@ -1883,7 +1809,7 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
               "kernel_replay_failed"
             return
 
-        match checkIsProp envNoTarget maxHeartbeats maxRecDepth targetInfo.levelParams targetInfo.type with
+        match checkIsProp envNoTarget limits targetInfo.levelParams targetInfo.type with
         | .error err =>
           failJson resp? s!"statement '{declName}' type check failed: {err.msg}" err.code
           return
@@ -1920,15 +1846,14 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
               isUnsafe := false
             }
             let envPostBase ←
-              match envNoTarget.addDeclCore maxHeartbeats.toUSize maxRecDepth.toUSize postAxDecl none with
+              match envNoTarget.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize postAxDecl none with
               | .error _ =>
                 failJson resp? s!"failed to prepare post-entrypoint env for '{declName}'"
                   "kernel_replay_failed"
                 return
               | .ok e => pure e
             let allowedAfterEntry := allowedAfterHelpers.insert entrypointOlean.moduleName
-            match ← replaySequence envPostBase postHelpers allowedAfterEntry true
-                maxHeartbeats maxRecDepth with
+            match ← replaySequence envPostBase postHelpers allowedAfterEntry limits with
             | .error err =>
               failErr resp? err
               return
@@ -1966,7 +1891,8 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
                 failErr resp? err
                 return
           match ← writeSealedStatementModule sysroot oleanDirs entrypointOlean entryHelpers
-              targetInfo maxHeartbeats maxRecDepth sealedOutPath with
+              entryRes.verifiedPartialHelpers entryRes.pairedCtorImpls
+              targetInfo limits sealedOutPath with
           | .error err => failErr resp? err
           | .ok () =>
             okJson resp? [
@@ -2000,8 +1926,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
       return
     | .ok p => pure p
   let declName := parseName declStr
-  let maxHeartbeats := parseMaxHeartbeats req
-  let maxRecDepth := parseMaxRecDepth req
+  let limits := parseCheckLimits req
 
   if mode != "standalone" && mode != "proves" && mode != "refutes" then
     failJson resp? s!"unknown verification mode '{mode}'" "invalid_request"
@@ -2037,10 +1962,10 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
       return
     | .ok imps => pure imps
   -- Step 1: Verify Proof artifact in complete isolation
-  match ← replaySequence baseEnv depOleans trusted true maxHeartbeats maxRecDepth with
+  match ← replaySequence baseEnv depOleans trusted limits with
   | .error err => failErr resp? err
   | .ok (depEnv, allowedAfterDeps, _) =>
-    match ← replaySequence depEnv selfOleans allowedAfterDeps true maxHeartbeats maxRecDepth with
+    match ← replaySequence depEnv selfOleans allowedAfterDeps limits with
     | .error err => failErr resp? err
     | .ok (proofEnv, _, proofAdded) =>
       let mut allowedAx := standardAxioms
@@ -2104,7 +2029,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
           "invalid_declaration_kind"
         return
 
-      match checkIsProp proofEnv maxHeartbeats maxRecDepth proofInfo.levelParams proofInfo.type with
+      match checkIsProp proofEnv limits proofInfo.levelParams proofInfo.type with
       | .error err =>
         failJson resp? s!"proof declaration '{declName}' type check failed: {err.msg}" err.code
         return
@@ -2157,12 +2082,11 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
         if oleanEntriesSamePaths targetDepOleans depOleans then
           pure (.ok (depEnv, allowedAfterDeps, #[]))
         else
-          replaySequence baseEnv targetDepOleans trusted true maxHeartbeats maxRecDepth
+          replaySequence baseEnv targetDepOleans trusted limits
       match tDepRes with
       | .error err => failJson resp? s!"target dependency replay failed: {err.msg}" err.code
       | .ok (tDepEnv, tAllowedAfterDeps, _) =>
-        match ← replaySequence tDepEnv targetSelfOleans tAllowedAfterDeps true
-            maxHeartbeats maxRecDepth with
+        match ← replaySequence tDepEnv targetSelfOleans tAllowedAfterDeps limits with
         | .error err => failJson resp? s!"target statement replay failed: {err.msg}" err.code
         | .ok (targetEnv, _, _) =>
           let some targetInfo := targetEnv.find? targetDeclName
@@ -2199,9 +2123,9 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
               pure (.ok (tDepEnv, tAllowedAfterDeps, #[]))
             else if oleanEntriesHavePrefix mergedDeps targetDepOleans then
               replaySequence tDepEnv (mergedDeps.extract targetDepOleans.size mergedDeps.size)
-                tAllowedAfterDeps true maxHeartbeats maxRecDepth
+                tAllowedAfterDeps limits
             else
-              replaySequence baseEnv mergedDeps trusted true maxHeartbeats maxRecDepth
+              replaySequence baseEnv mergedDeps trusted limits
           match checkEnv0Res with
           | .error err =>
             failJson resp? s!"check environment dependency replay failed: {err.msg}" err.code
@@ -2267,9 +2191,9 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
 
             let checkResult ←
               if mode == "proves" then
-                checkProvesDefEq checkEnv maxHeartbeats maxRecDepth targetInfo proofInfo
+                checkProvesDefEq checkEnv limits targetInfo proofInfo
               else
-                checkRefutesDefEq checkEnv maxHeartbeats maxRecDepth targetInfo proofInfo
+                checkRefutesDefEq checkEnv limits targetInfo proofInfo
 
             match checkResult with
             | .error err =>

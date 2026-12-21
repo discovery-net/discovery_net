@@ -12,7 +12,7 @@ import math
 from collections import deque
 from dataclasses import dataclass
 from time import monotonic
-from typing import Final
+from typing import Final, Literal
 
 from discovery_net.indexing import KnowledgeGraphIndex
 from discovery_net.knowledge_graph import (
@@ -58,12 +58,16 @@ class SliceReady:
     meta: RootMetadata
 
 
+type SliceFailureKind = Literal["invalid", "operational"]
+
+
 @dataclass(frozen=True, slots=True)
 class SliceRejected:
     """Pre-engine rejection reason and optional root ledger metadata."""
 
     reason: str
     meta: RootMetadata | None = None
+    kind: SliceFailureKind = "invalid"
 
 
 type SliceResult = SliceReady | SliceRejected
@@ -188,7 +192,7 @@ def _index_reverse_witnesses(
     witnesses: dict[ArtifactRef, list[ArtifactRef]] = {}
     for item in index.contributions():
         if _deadline_expired(deadline_monotonic):
-            return SliceRejected("slice_timeout")
+            return SliceRejected("slice_timeout", kind="operational")
         spec = item.contribution_detail.lean
         if spec is None or spec.target is None:
             continue
@@ -210,7 +214,7 @@ class _SliceState:
     total_source_bytes: int = 0
 
     def _load_from_index(
-        self, ref: ArtifactRef, current_count: int
+        self, ref: ArtifactRef
     ) -> tuple[Artifact, LeanSpec] | SliceRejected | None:
         indexed = self.index.get(ref)
         if indexed is None or not isinstance(indexed.artifact, Contribution):
@@ -219,33 +223,24 @@ class _SliceState:
         loaded_spec = contrib.lean
         if loaded_spec is None:
             return None
-        if (
-            current_count >= self.bounds.max_artifacts
-            or self.total_source_bytes + _lean_char_lower_bound(contrib)
-            > self.bounds.max_source_bytes
-        ):
-            return SliceRejected("context_too_large")
+        if self.total_source_bytes + _lean_char_lower_bound(contrib) > self.bounds.max_source_bytes:
+            return SliceRejected("context_too_large", kind="operational")
         loaded_art = convert_contribution(ref, contrib)
         if loaded_art is None:
             return None
         return loaded_art, loaded_spec
 
-    def resolve_node(
-        self, ref: ArtifactRef, current_count: int
-    ) -> tuple[Artifact, LeanSpec] | SliceRejected | None:
+    def resolve_node(self, ref: ArtifactRef) -> tuple[Artifact, LeanSpec] | SliceRejected | None:
         if self.preconverted is not None and ref == self.preconverted[0]:
             art, spec = self.preconverted[1], self.preconverted[2]
         else:
-            loaded = self._load_from_index(ref, current_count)
+            loaded = self._load_from_index(ref)
             if loaded is None or isinstance(loaded, SliceRejected):
                 return loaded
             art, spec = loaded
         art_bytes = sum(len(src.content) for src in art.sources)
-        if (
-            current_count >= self.bounds.max_artifacts
-            or self.total_source_bytes + art_bytes > self.bounds.max_source_bytes
-        ):
-            return SliceRejected("context_too_large")
+        if self.total_source_bytes + art_bytes > self.bounds.max_source_bytes:
+            return SliceRejected("context_too_large", kind="operational")
         self.total_source_bytes += art_bytes
         return art, spec
 
@@ -282,11 +277,11 @@ def _enqueue_neighbors(
 ) -> SliceRejected | None:
     for nxt in neighbors:
         if _deadline_expired(bounds.deadline_monotonic):
-            return SliceRejected("slice_timeout")
+            return SliceRejected("slice_timeout", kind="operational")
         if nxt in visited:
             continue
         if len(visited) >= bounds.max_artifacts:
-            return SliceRejected("context_too_large")
+            return SliceRejected("context_too_large", kind="operational")
         visited.add(nxt)
         queue.append(nxt)
     return None
@@ -298,9 +293,9 @@ def _run_slice_bfs(root: ArtifactRef, state: _SliceState) -> VerificationContext
     converted: list[Artifact] = []
     while queue:
         if _deadline_expired(state.bounds.deadline_monotonic):
-            return SliceRejected("slice_timeout")
+            return SliceRejected("slice_timeout", kind="operational")
         ref = queue.popleft()
-        resolved = state.resolve_node(ref, len(converted))
+        resolved = state.resolve_node(ref)
         if isinstance(resolved, SliceRejected):
             return resolved
         if resolved is None:
@@ -351,14 +346,14 @@ def slice_request(
         return SliceRejected("artifact_not_lean")
     meta = RootMetadata(root, spec.role, spec.declaration, spec.target)
     if _deadline_expired(bounds.deadline_monotonic):
-        return SliceRejected("slice_timeout", meta)
+        return SliceRejected("slice_timeout", meta, kind="operational")
     if _lean_char_lower_bound(indexed.artifact) > bounds.max_source_bytes:
-        return SliceRejected("context_too_large", meta)
+        return SliceRejected("context_too_large", meta, kind="operational")
     root_art = convert_contribution(root, indexed.artifact)
     if root_art is None:
         return SliceRejected("incoherent_lean_role", meta)
     state = _SliceState(index=index, bounds=bounds, preconverted=(root, root_art, spec))
     sliced = _run_slice_bfs(root, state)
     if isinstance(sliced, SliceRejected):
-        return SliceRejected(sliced.reason, meta)
+        return SliceRejected(sliced.reason, meta, kind=sliced.kind)
     return SliceReady(VerificationRequest(context=sliced, root=Ref(root)), meta)

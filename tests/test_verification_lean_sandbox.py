@@ -33,6 +33,7 @@ from discovery_net.verification.lean._os_limits import (
     _CgroupV2Scope,
     _clamp_rlimit_pair,
     _RlimitBounds,
+    _RssProbeError,
     disk_quota_exceeded,
     macos_pgid_rss_bytes,
     resolve_cgroup_root,
@@ -627,68 +628,59 @@ def test_macos_pgid_rss_bytes_and_per_process_fail_closed(
     exited = subprocess.CompletedProcess(args=(), returncode=1, stdout="", stderr="")
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: exited)
     with caplog.at_level(logging.WARNING):
-        assert macos_pgid_rss_bytes(pgid) == 0
-    assert caplog.records == []
+        assert macos_pgid_rss_bytes(pgid) == 0 and caplog.records == []
 
     def _raise_timeout(*_a: object, **_kw: object) -> object:
         raise subprocess.TimeoutExpired(cmd=("/bin/ps",), timeout=1.0)
 
     monkeypatch.setattr(subprocess, "run", _raise_timeout)
     with caplog.at_level(logging.WARNING):
-        assert macos_pgid_rss_bytes(pgid) is None
-    assert len(caplog.records) == 1
+        assert isinstance(macos_pgid_rss_bytes(pgid), _RssProbeError) and caplog.records == []
 
-    caplog.clear()
     alive = subprocess.CompletedProcess(args=(), returncode=0, stdout=" 128\n 64\n", stderr="")
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: alive)
     assert macos_pgid_rss_bytes(pgid) == 192 * 1024
     bad_ps = subprocess.CompletedProcess(args=(), returncode=1, stdout="", stderr="\x1b[31mbad\n")
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: bad_ps)
     with caplog.at_level(logging.WARNING):
-        assert macos_pgid_rss_bytes(pgid) is None
-    assert len(caplog.records) == 1 and "\x1b" not in caplog.records[0].message
+        ps_err = macos_pgid_rss_bytes(pgid)
+    assert isinstance(ps_err, _RssProbeError) and "ps exited 1" in ps_err.detail
+    assert caplog.records == []
 
     monkeypatch.setattr(
-        "discovery_net.verification.lean._exec.macos_pgid_rss_bytes", lambda _p: None
+        "discovery_net.verification.lean._exec.macos_pgid_rss_bytes",
+        lambda _p: _RssProbeError("ps exited 1: \x1b[31mbad\n"),
     )
     sleep_cmd = (sys.executable, "-c", "import time; time.sleep(5)")
-    out = execute_bounded_process(
-        _HostCommandSpec(sleep_cmd, tmp_path, {}, 5.0, 4096),
-        budget=_budget(),
-        hooks=_ExecutionHooks(macos_rss_limit_bytes=16 * 1024 * 1024),
-    )
+    with caplog.at_level(logging.WARNING):
+        out = execute_bounded_process(
+            _HostCommandSpec(sleep_cmd, tmp_path, {}, 5.0, 4096),
+            budget=_budget(),
+            hooks=_ExecutionHooks(macos_rss_limit_bytes=16 * 1024 * 1024),
+        )
     assert isinstance(out, _ProcessMemoryExceeded)
+    assert len(caplog.records) >= 4 and all("\x1b" not in r.message for r in caplog.records)
 
 
 def test_probe_state_machine_does_not_cache_timeout(tmp_path: Path) -> None:
     calls = 0
 
-    class _FlakyRunner:
-        @property
-        def policy_tag(self) -> bytes:
-            return b"flaky-v1"
-
-        def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | _ProcessTimedOut | None:
-            budget.check()
-            return None
-
-        def run(self, _spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise BudgetExceeded(scope="call", cause="deadline")
-            if calls == 2:
-                return _ProcessTimedOut(1.0)
-            budget.check()
-            return _ProcessExited(0, b"", b"", 0)
+    def _flaky_run(_spec: _ProcessSpec, budget: Budget) -> _ProcessOutcome:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise BudgetExceeded(scope="call", cause="deadline")
+        if calls == 2:
+            return _ProcessTimedOut(1.0)
+        budget.check()
+        return _ProcessExited(0, b"", b"", 0)
 
     cached = _CachedProbeRunner(_ProbeOptions(5.0, tmp_path, SandboxConfig()))
-    flaky = _FlakyRunner()
     with pytest.raises(BudgetExceeded):
-        cached.probe(flaky, budget=_budget())
-    assert isinstance(cached.probe(flaky, budget=_budget()), _ProcessTimedOut)
-    assert cached.probe(flaky, budget=_budget()) is None
-    assert cached.probe(flaky, budget=_budget()) is None
+        cached.probe(_flaky_run, budget=_budget())
+    assert isinstance(cached.probe(_flaky_run, budget=_budget()), _ProcessTimedOut)
+    assert cached.probe(_flaky_run, budget=_budget()) is None
+    assert cached.probe(_flaky_run, budget=_budget()) is None
     assert calls == 3
 
 

@@ -32,6 +32,7 @@ from discovery_net.verification.checking.backends import (
     CheckRequest,
 )
 from discovery_net.verification.lean import (
+    DEFAULT_MATHLIB_VERSION,
     LeanArtifactChecker,
     LeanCheckerConfig,
     SandboxConfig,
@@ -47,6 +48,7 @@ from discovery_net.verification.lean._closure import (
     _ClosureError,
     _ClosurePolicy,
 )
+from discovery_net.verification.lean._diagnostics import sanitize_log_detail
 from discovery_net.verification.lean._exec import _BoundedSubprocessRunner
 from discovery_net.verification.lean._paths import (
     BUNDLE_MAGIC,
@@ -59,7 +61,6 @@ from discovery_net.verification.lean._paths import (
     is_valid_module_name,
     module_to_rel_path,
     path_to_module,
-    sanitize_log_detail,
     type_digest_prefix,
 )
 from discovery_net.verification.lean._protocol import (
@@ -690,6 +691,33 @@ def test_sanitize_log_detail_strips_control_and_ansi_chars() -> None:
     assert "\x9b" not in cleaned and "\n" not in cleaned and "\r" not in cleaned
     assert cleaned == "err:[31mboom[0m line2"
     assert sanitize_log_detail("a" * 40, max_len=10) == "aaaaaaa..."
+    assert sanitize_log_detail("abcdef", max_len=3) == "abc"
+    assert sanitize_log_detail("abcdef", max_len=2) == "ab"
+    assert sanitize_log_detail("abcdef", max_len=0) == ""
+
+
+def test_lean_config_canonical_paths_and_eager_mathlib_validation(tmp_path: Path) -> None:
+    assert DEFAULT_MATHLIB_VERSION == "4.36.0"
+    sb = SandboxConfig(cgroup_root=Path("/sys/fs/cgroup/dn"))
+    assert sb.cgroup_root == Path("/sys/fs/cgroup/dn")
+    with pytest.raises(ValueError, match="cgroup_root"):
+        SandboxConfig(cgroup_root=Path("   "))
+    with pytest.raises(ValueError, match="cgroup_root"):
+        SandboxConfig(cgroup_root=Path("/cg\x00bad"))
+
+    cfg = LeanCheckerConfig(
+        lean_binary=str(tmp_path / "lean"),
+        mathlib_root=tmp_path / "mathlib4",
+        sandbox=sb,
+    )
+    assert cfg.lean_binary == str(tmp_path / "lean")
+    assert cfg.mathlib_root == tmp_path / "mathlib4"
+    with pytest.raises(ValueError, match="mathlib_root"):
+        LeanCheckerConfig(mathlib_root=Path("   "))
+    with pytest.raises(ValueError, match="unsupported mathlib_version"):
+        LeanCheckerConfig(mathlib_root=tmp_path, mathlib_version="9.9.9")
+    cfg_no_mathlib = LeanCheckerConfig(mathlib_root=None, mathlib_version="9.9.9")
+    assert cfg_no_mathlib.mathlib_root is None
 
 
 def _checked_bundle(bundle: Bundle, fp: bytes = _FAKE_FP) -> CheckedBundle:
@@ -1520,6 +1548,18 @@ def _assert_file_imports_allowed(py_file: Path, allowed: tuple[str, ...]) -> Non
             assert any(res == p or res.startswith(p + ".") for p in allowed)
 
 
+def _assert_os_limits_pure_leaf(os_limits_path: Path) -> None:
+    tree = ast.parse(os_limits_path.read_text(encoding="utf-8"), filename=str(os_limits_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(
+                a.name != "logging" and not a.name.startswith("logging.") for a in node.names
+            )
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module != "logging"
+            assert node.module is None or not node.module.startswith("discovery_net")
+
+
 def test_lean_import_allowlist_and_stdlib_only_isolation() -> None:
     lean_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification/lean"
     allowed = (
@@ -1531,6 +1571,7 @@ def test_lean_import_allowlist_and_stdlib_only_isolation() -> None:
     )
     for py_file in sorted(lean_dir.glob("*.py")):
         _assert_file_imports_allowed(py_file, allowed)
+    _assert_os_limits_pure_leaf(lean_dir / "_os_limits.py")
     src_root = Path(__file__).resolve().parents[1] / "src"
     script = (
         "import sys\n"
@@ -2926,12 +2967,11 @@ def _replace_bundle_triad(
     )
 
 
-@requires_lean_436
-@pytest.mark.parametrize("ax_unsafe", [False, True])
-def test_live_forged_unsafe_rec_axiom_rejected_on_def_and_claim(
-    live_checker: LeanArtifactChecker, tmp_path: Path, ax_unsafe: bool
-) -> None:
-    assert _LEAN_436_BIN is not None
+@pytest.fixture(scope="module")
+def _forge_rec_compiled(
+    live_checker: LeanArtifactChecker, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[tuple[str, CheckRequest, Bundle, Path], ...]:
+    base_dir = tmp_path_factory.mktemp("forge_rec_base")
     d_src = Source("ForgeRecDef.lean", b"module\n\npublic def foo : Nat := 0\n")
     c_src = Source(
         "ForgeRecClm.lean",
@@ -2947,18 +2987,33 @@ def test_live_forged_unsafe_rec_axiom_rejected_on_def_and_claim(
         sources=(c_src,),
         declaration="goal",
     )
+    compiled: list[tuple[str, CheckRequest, Bundle, Path]] = []
     for mod_name, req in (
         ("ForgeRecDef", CheckRequest(d_art, (d_src,), ())),
         ("ForgeRecClm", CheckRequest(c_art, (c_src,), ())),
     ):
         clean = live_checker.compile_and_check(req, budget=_budget())
         assert isinstance(clean, CheckedBundle)
-        base_olean = tmp_path / f"{mod_name}.olean"
+        base_olean = base_dir / f"{mod_name}.olean"
         _extract_module_triad(clean.bundle, mod_name, base_olean)
+        compiled.append((mod_name, req, clean.bundle, base_olean))
+    return tuple(compiled)
+
+
+@requires_lean_436
+@pytest.mark.parametrize("ax_unsafe", [False, True])
+def test_live_forged_unsafe_rec_axiom_rejected_on_def_and_claim(
+    live_checker: LeanArtifactChecker,
+    _forge_rec_compiled: tuple[tuple[str, CheckRequest, Bundle, Path], ...],
+    tmp_path: Path,
+    ax_unsafe: bool,
+) -> None:
+    assert _LEAN_436_BIN is not None
+    for mod_name, req, clean_bundle, base_olean in _forge_rec_compiled:
         triad = _forge_unsafe_rec_triad(
             _LEAN_436_BIN, tmp_path, base_olean, mod_name, ax_unsafe=ax_unsafe
         )
-        forged = _replace_bundle_triad(clean.bundle, mod_name, triad)
+        forged = _replace_bundle_triad(clean_bundle, mod_name, triad)
         assert live_checker.replay(req, forged, budget=_budget()) == Rejected("invalid_module")
 
 
@@ -2999,23 +3054,10 @@ def _mutate_induct_olean(lean_exe: str, work_dir: Path, base_olean: Path, mode: 
     return out_olean.read_bytes()
 
 
-@requires_lean_436
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "numIndices",
-        "numNested",
-        "isRec",
-        "isReflexive",
-        "mutual_params",
-        "mutual_levels",
-        "omit_rec",
-    ],
-)
-def test_live_forged_inductive_fields_and_omitted_rec_rejected(
-    live_checker: LeanArtifactChecker, tmp_path: Path, mode: str
-) -> None:
-    assert _LEAN_436_BIN is not None
+@pytest.fixture(scope="module")
+def _ind_mut_compiled(
+    live_checker: LeanArtifactChecker, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[CheckRequest, BundleMetadata, Path]:
     code = (
         b"inductive Box : Type | mk : Nat -> Box\n"
         b"mutual\n"
@@ -3033,11 +3075,35 @@ def test_live_forged_inductive_fields_and_omitted_rec_rejected(
     )
     entry = dec.entry_for("self_olean", "IndMut")
     assert entry is not None
-    base_olean = tmp_path / "base.olean"
+    base_olean = tmp_path_factory.mktemp("ind_mut_base") / "base.olean"
     base_olean.write_bytes(bytes(dec.payload_view(entry)))
+    return req, dec.manifest.meta, base_olean
+
+
+@requires_lean_436
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "numIndices",
+        "numNested",
+        "isRec",
+        "isReflexive",
+        "mutual_params",
+        "mutual_levels",
+        "omit_rec",
+    ],
+)
+def test_live_forged_inductive_fields_and_omitted_rec_rejected(
+    live_checker: LeanArtifactChecker,
+    _ind_mut_compiled: tuple[CheckRequest, BundleMetadata, Path],
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    assert _LEAN_436_BIN is not None
+    req, meta, base_olean = _ind_mut_compiled
     mut_bytes = _mutate_induct_olean(_LEAN_436_BIN, tmp_path, base_olean, mode)
     forged = encode_bundle(
-        dec.manifest.meta,
+        meta,
         (BundleFileInput("self_olean", "IndMut", mut_bytes),),
         max_bundle_bytes=1024 * 1024,
         max_olean_bytes=1024 * 1024,

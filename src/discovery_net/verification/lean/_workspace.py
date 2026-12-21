@@ -190,43 +190,30 @@ def cleanup_owned_dir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _samefile_ok(candidate: Path, target: Path) -> bool:
-    try:
-        return os.path.samefile(candidate, target)
-    except OSError:
-        return False
-
-
-def _match_samefile_prefix(abs_path: Path, root_real: Path) -> tuple[str, ...] | None:
-    parts = abs_path.parts
-    for idx in range(1, len(parts)):
-        if _samefile_ok(Path(*parts[:idx]), root_real):
-            return parts[idx:]
+def _strip_root_prefix(abs_path: Path, abs_root: Path, root_real: Path) -> tuple[str, ...] | None:
+    if abs_path.is_relative_to(abs_root):
+        return abs_path.relative_to(abs_root).parts
+    if abs_path.is_relative_to(root_real):
+        return abs_path.relative_to(root_real).parts
+    for parent in reversed(abs_path.parents):
+        try:
+            matched = os.path.samefile(parent, root_real)
+        except OSError:
+            continue
+        if matched:
+            return abs_path.relative_to(parent).parts
     return None
 
 
-def _strip_prefix_parts(path: Path, root_dir: Path, root_real: Path) -> tuple[str, ...]:
+def _validated_rel_parts(path: Path, root_dir: Path) -> tuple[Path, tuple[str, ...]]:
     if ".." in path.parts:
         raise _UntrustedFileError("invalid_module", is_limit=False)
-    for base in (root_dir, root_real):
-        if path.is_relative_to(base):
-            return path.relative_to(base).parts
-    abs_path = Path(os.path.abspath(path))
-    for base in (Path(os.path.abspath(root_dir)), root_real):
-        if abs_path.is_relative_to(base):
-            return abs_path.relative_to(base).parts
-    matched = _match_samefile_prefix(abs_path, root_real)
-    if matched is not None:
-        return matched
-    raise _UntrustedFileError("invalid_module", is_limit=False)
-
-
-def _validated_rel_parts(path: Path, root_dir: Path) -> tuple[Path, tuple[str, ...]]:
     try:
         root_real = root_dir.resolve(strict=True)
     except (OSError, RuntimeError) as err:
         raise _UntrustedFileError("invalid_module", is_limit=False) from err
-    parts = _strip_prefix_parts(path, root_dir, root_real)
+    abs_path = Path(os.path.abspath(path))
+    parts = _strip_root_prefix(abs_path, Path(os.path.abspath(root_dir)), root_real)
     if not parts or any(part in {"", ".", ".."} for part in parts):
         raise _UntrustedFileError("invalid_module", is_limit=False)
     return root_real, parts

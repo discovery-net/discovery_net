@@ -20,9 +20,11 @@ from pathlib import Path
 from typing import Final
 
 from ..budget import Budget
+from ._diagnostics import sanitize_log_detail
 from ._os_limits import (
     _CgroupV2Scope,
     _RlimitBounds,
+    _RssProbeError,
     apply_linux_prlimits,
     disk_quota_exceeded,
     macos_pgid_rss_bytes,
@@ -221,18 +223,25 @@ def _check_macos_rss(ctx: _RunContext) -> bool:
         return False
     ctx.state.last_rss_check = now
     rss = macos_pgid_rss_bytes(ctx.proc.pid)
-    if rss is None:
-        ctx.state.ps_error_count += 1
-        if ctx.state.ps_error_count >= _MAX_PS_CONSECUTIVE_ERRORS:
+    match rss:
+        case _RssProbeError(detail=detail):
             _LOGGER.warning(
-                "macOS RSS probe failed %d consecutive times for pgid %d; failing closed",
-                ctx.state.ps_error_count,
+                "macOS RSS probe error for pgid %d: %s",
                 ctx.proc.pid,
+                sanitize_log_detail(detail),
             )
-            return True
-        return False
-    ctx.state.ps_error_count = 0
-    return rss > limit
+            ctx.state.ps_error_count += 1
+            if ctx.state.ps_error_count >= _MAX_PS_CONSECUTIVE_ERRORS:
+                _LOGGER.warning(
+                    "macOS RSS probe failed %d consecutive times for pgid %d; failing closed",
+                    ctx.state.ps_error_count,
+                    ctx.proc.pid,
+                )
+                return True
+            return False
+        case int():
+            ctx.state.ps_error_count = 0
+            return rss > limit
 
 
 def _check_disk_quota(ctx: _RunContext) -> bool:
