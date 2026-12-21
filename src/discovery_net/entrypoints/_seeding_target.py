@@ -22,14 +22,19 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 from discovery_net.seeding import (
     ExistingArtifacts,
     LogicalId,
     Ref,
     SeedEdge,
+    SeedEdgeKind,
     SeedNode,
+    SeedNodeKind,
     SeedPack,
     SubmitCommitted,
     SubmitRejected,
@@ -80,10 +85,27 @@ class SeedDelta:
     skipped_edges: int
 
 
+_NODE_KIND_MAP: dict[SeedNodeKind, ContributionKind] = {
+    "mathematical_area": ContributionKind.MATHEMATICAL_AREA,
+    "definition": ContributionKind.DEFINITION,
+    "claim": ContributionKind.CLAIM,
+}
+_CONTRIBUTION_KIND_MAP: dict[ContributionKind, SeedNodeKind] = {
+    value: key for key, value in _NODE_KIND_MAP.items()
+}
+_EDGE_KIND_MAP: dict[SeedEdgeKind, RelationKind] = {
+    "subarea_of": RelationKind.SUBAREA_OF,
+    "about": RelationKind.ABOUT,
+}
+_RELATION_KIND_MAP: dict[RelationKind, SeedEdgeKind] = {
+    value: key for key, value in _EDGE_KIND_MAP.items()
+}
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _LedgerScan:
-    area_refs_by_text: Mapping[tuple[str, str], Ref]
-    subarea_edges: frozenset[tuple[Ref, Ref]]
+    node_refs_by_key: Mapping[tuple[SeedNodeKind, str, str], Ref]
+    edges: frozenset[tuple[Ref, Ref, SeedEdgeKind]]
     chain_ids: frozenset[str]
 
 
@@ -109,32 +131,32 @@ def check_seed_licenses(packs: Sequence[SeedPack], accepted: frozenset[str]) -> 
 def _delta_from_scan(packs: Sequence[SeedPack], scan: _LedgerScan) -> SeedDelta:
     resolved: dict[LogicalId, Ref] = {}
     for node in (node for pack in packs for node in pack.nodes):
-        if (ref := scan.area_refs_by_text.get((node.title, node.body))) is not None:
+        if (ref := scan.node_refs_by_key.get((node.kind, node.title, node.body))) is not None:
             resolved[node.logical_id] = ref
     skipped_nodes = len(resolved)
     nodes_to_submit = sum(len(pack.nodes) for pack in packs) - skipped_nodes
-    seen_existing = set(scan.subarea_edges)
-    seen_ref_pairs: set[tuple[Ref, Ref]] = set()
-    seen_logical_pairs: set[tuple[LogicalId, LogicalId]] = set()
+    seen_existing = set(scan.edges)
+    seen_ref_keys: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
+    seen_logical_keys: set[tuple[LogicalId, LogicalId, SeedEdgeKind]] = set()
     edges_to_submit = 0
     skipped_edges = 0
     for edge in (edge for pack in packs for edge in pack.edges):
         from_ref = resolved.get(edge.from_id)
         to_ref = resolved.get(edge.to_id)
         if from_ref is None or to_ref is None:
-            logical_pair = (edge.from_id, edge.to_id)
-            if logical_pair in seen_logical_pairs:
+            logical_key = (edge.from_id, edge.to_id, edge.kind)
+            if logical_key in seen_logical_keys:
                 continue
-            seen_logical_pairs.add(logical_pair)
+            seen_logical_keys.add(logical_key)
             edges_to_submit += 1
             continue
-        ref_pair = (from_ref, to_ref)
-        if ref_pair in seen_existing:
+        ref_key = (from_ref, to_ref, edge.kind)
+        if ref_key in seen_existing:
             skipped_edges += 1
             continue
-        if ref_pair in seen_ref_pairs:
+        if ref_key in seen_ref_keys:
             continue
-        seen_ref_pairs.add(ref_pair)
+        seen_ref_keys.add(ref_key)
         edges_to_submit += 1
     return SeedDelta(
         nodes_to_submit=nodes_to_submit,
@@ -160,28 +182,31 @@ def _scan_ledger(
     trusted_signers: frozenset[bytes] | None = None,
 ) -> _LedgerScan:
     if ledger_path is None or not ledger_path.is_file():
-        return _LedgerScan(area_refs_by_text={}, subarea_edges=frozenset(), chain_ids=frozenset())
+        return _LedgerScan(node_refs_by_key={}, edges=frozenset(), chain_ids=frozenset())
 
     update = SQLiteArtifactLedgerReader(path=ledger_path).updates_after(0)
-    area_refs: dict[tuple[str, str], Ref] = {}
-    edges: set[tuple[Ref, Ref]] = set()
+    node_refs: dict[tuple[SeedNodeKind, str, str], Ref] = {}
+    edges: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
     chain_ids = {entry.transaction.chain_id for entry in update.entries}
     envelopes = (env for entry in update.entries for env in entry.transaction.envelopes)
     for envelope in envelopes:
         artifact = decode_payload(envelope.payload_type, envelope.payload)
         if (
             isinstance(artifact, Contribution)
-            and artifact.kind is ContributionKind.MATHEMATICAL_AREA
+            and (seed_kind := _CONTRIBUTION_KIND_MAP.get(artifact.kind)) is not None
             and (trusted_signers is None or envelope.signer_public_key in trusted_signers)
         ):
-            area_refs.setdefault((artifact.title, artifact.body), Ref(artifact_ref(envelope)))
+            node_refs.setdefault(
+                (seed_kind, artifact.title, artifact.body), Ref(artifact_ref(envelope))
+            )
         elif (
-            isinstance(artifact, ContributionRelation) and artifact.kind is RelationKind.SUBAREA_OF
+            isinstance(artifact, ContributionRelation)
+            and (edge_kind := _RELATION_KIND_MAP.get(artifact.kind)) is not None
         ):
-            edges.add((Ref(artifact.from_contribution), Ref(artifact.to_contribution)))
+            edges.add((Ref(artifact.from_contribution), Ref(artifact.to_contribution), edge_kind))
     return _LedgerScan(
-        area_refs_by_text=area_refs,
-        subarea_edges=frozenset(edges),
+        node_refs_by_key=node_refs,
+        edges=frozenset(edges),
         chain_ids=frozenset(chain_ids),
     )
 
@@ -201,9 +226,9 @@ class CometBFTSeedTarget:
         nodes = {
             node.logical_id: ref
             for node in pack.nodes
-            if (ref := scan.area_refs_by_text.get((node.title, node.body))) is not None
+            if (ref := scan.node_refs_by_key.get((node.kind, node.title, node.body))) is not None
         }
-        return ExistingArtifacts(nodes=nodes, edges=scan.subarea_edges)
+        return ExistingArtifacts(nodes=nodes, edges=scan.edges)
 
     def preview_delta(self, packs: Sequence[SeedPack]) -> SeedDelta:
         """Compute net-new and skipped counts using this target's cached ledger scan."""
@@ -279,13 +304,28 @@ class CometBFTSeedTarget:
         envelopes: list[SignedEnvelope] = []
         created: dict[LogicalId, Ref] = {}
         for node in nodes:
+            files = tuple(SourceFile(path=f.path, content=f.content) for f in node.files)
+            lean: LeanSpec | None = None
+            if node.lean is not None:
+                dep_refs = tuple(
+                    sorted({ArtifactRef(known[dep]) for dep in node.lean.dependencies})
+                )
+                lean = LeanSpec(
+                    toolchain=node.lean.toolchain,
+                    role=LeanRole.CONTEXT if node.lean.role == "context" else LeanRole.STATEMENT,
+                    entrypoint=node.lean.entrypoint,
+                    declaration=node.lean.declaration,
+                    dependencies=dep_refs,
+                )
             envelope = sign_artifact(
                 chain_id=chain_id,
                 artifact=Contribution(
-                    kind=ContributionKind.MATHEMATICAL_AREA,
+                    kind=_NODE_KIND_MAP[node.kind],
                     title=node.title,
                     body=node.body,
                     created_at=created_at,
+                    files=files,
+                    lean=lean,
                 ),
                 private_key=self._options.private_key,
             )
@@ -300,7 +340,7 @@ class CometBFTSeedTarget:
                     artifact=ContributionRelation(
                         from_contribution=ArtifactRef(known[edge.from_id]),
                         to_contribution=ArtifactRef(known[edge.to_id]),
-                        kind=RelationKind.SUBAREA_OF,
+                        kind=_EDGE_KIND_MAP[edge.kind],
                         created_at=created_at,
                     ),
                     private_key=self._options.private_key,

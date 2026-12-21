@@ -22,6 +22,7 @@ from discovery_net.seeding import (
     LogicalId,
     Ref,
     SeedEdge,
+    SeedEdgeKind,
     SeedManifest,
     SeedNode,
     SeedPack,
@@ -65,7 +66,7 @@ class _InMemoryLedgerTarget:
     def resolve_existing(self, pack: SeedPack) -> ExistingArtifacts:
         del pack
         nodes: dict[LogicalId, Ref] = {}
-        edges: set[tuple[Ref, Ref]] = set()
+        edges: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
         envelopes = [env for entry in self._ledger.entries() for env in entry.transaction.envelopes]
         for env in envelopes:
             artifact = decode_payload(env.payload_type, env.payload)
@@ -79,7 +80,9 @@ class _InMemoryLedgerTarget:
                 isinstance(artifact, ContributionRelation)
                 and artifact.kind is RelationKind.SUBAREA_OF
             ):
-                edges.add((Ref(artifact.from_contribution), Ref(artifact.to_contribution)))
+                edges.add(
+                    (Ref(artifact.from_contribution), Ref(artifact.to_contribution), "subarea_of")
+                )
         return ExistingArtifacts(nodes=nodes, edges=frozenset(edges))
 
     def submit(
@@ -248,7 +251,7 @@ class _FakeTarget:
     def __init__(self, hook: _SubmitHook | None = None) -> None:
         self.hook = hook
         self.nodes: dict[LogicalId, Ref] = {}
-        self.edges: set[tuple[Ref, Ref]] = set()
+        self.edges: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
         self.submitted_edges: list[tuple[SeedEdge, ...]] = []
         self.submit_calls = 0
 
@@ -270,7 +273,9 @@ class _FakeTarget:
             return self.hook(nodes, edges, resolved, self.submit_calls)
         created = {node.logical_id: Ref(f"ref:{node.logical_id}") for node in nodes}
         self.nodes.update(created)
-        self.edges.update((resolved[edge.from_id], resolved[edge.to_id]) for edge in edges)
+        self.edges.update(
+            (resolved[edge.from_id], resolved[edge.to_id], edge.kind) for edge in edges
+        )
         return SubmitCommitted(tx_hash=f"{self.submit_calls:064x}", node_refs=created)
 
 

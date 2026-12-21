@@ -1,7 +1,7 @@
 # Seed Packs
 
-Opt-in, versioned taxonomy seed packs for bootstrapping a fresh or existing
-Discovery Net knowledge graph (Issue #71).
+Opt-in, versioned taxonomy, statement, and mapping seed packs for bootstrapping
+a fresh or existing Discovery Net knowledge graph (Issue #71).
 
 ## Available packs (no default)
 
@@ -9,44 +9,103 @@ Leaving seeding unset starts an empty graph. Choose packs explicitly:
 
 | Pack | License | Nodes | Edges | `depends_on` |
 |---|---|---:|---:|---|
-| `arxiv-math` | CC0 1.0 | 32 | 0 | `[]` |
-| `msc2020-l1` | CC BY-NC-SA 4.0 | 63 | 0 | `[]` |
-| `msc2020-l2` | CC BY-NC-SA 4.0 | 534 | 534 | `["msc2020-l1"]` |
-| `msc2020-l3` | CC BY-NC-SA 4.0 | 5,503 | 5,503 | `["msc2020-l2"]` |
+| `arxiv-math` | `CC0-1.0` | 32 | 0 | `[]` |
+| `msc2020-l1` | `CC-BY-NC-SA-4.0` | 63 | 0 | `[]` |
+| `msc2020-l2` | `CC-BY-NC-SA-4.0` | 534 | 534 | `["msc2020-l1"]` |
+| `msc2020-l3` | `CC-BY-NC-SA-4.0` | 5,503 | 5,503 | `["msc2020-l2"]` |
+| `formal-conjectures` | `Apache-2.0 AND CC-BY-4.0` | 3,317 | 0 | `[]` |
+| `formal-conjectures-cc-by-sa` | `Apache-2.0 AND CC-BY-SA-4.0` | 1,380 | 0 | `[]` |
+| `formal-conjectures-arxiv` | `Apache-2.0 AND CC-BY-4.0` | 19 | 0 | `[]` |
+| `map-fc-msc2020-l1` | `Apache-2.0 AND CC-BY-4.0` | 0 | 4,351 | `["formal-conjectures", "msc2020-l1"]` |
+| `map-fc-sa-msc2020-l1` | `Apache-2.0 AND CC-BY-SA-4.0` | 0 | 1,647 | `["formal-conjectures-cc-by-sa", "msc2020-l1"]` |
+| `map-fc-arxiv-msc2020-l1` | `Apache-2.0 AND CC-BY-4.0` | 0 | 38 | `["formal-conjectures-arxiv", "msc2020-l1"]` |
+
+*(Formal Conjectures packs are extracted from `google-deepmind/formal-conjectures`
+commit `3858303ed9cd3f4860976abdb24055fbfd8fadd3`, retrieved `2026-12-21`.)*
 
 ## Title and body encoding
 
-- **Titles** are plain human-readable names without classification prefixes
-  (e.g. `Graph theory`, `Combinatorics`, `K-theory`). Inline TeX in MSC2020
-  titles is converted to Unicode so headings render cleanly, and all 534
-  MSC2020 `NNA99` catch-all nodes add ` (other)` (e.g. `Graph theory (other)`).
-- **Bodies** avoid repeating graph edges (`Parent`), implied hierarchy (`Level`),
-  or redundant `Seed ID:` footers:
-  - **MSC2020:** starts with `MSC2020 classification <code>.` (or the catch-all
-    note on `NNA99`), adds `**Formal title:** \(...\)` only when the source label
-    contains TeX math, adds `### Scope exclusions` / `### See mainly` /
-    `### See also` / `### Classification notes` bullet lists only when present,
-    and ends with `Source: MSC2020 (Mathematical Reviews / AMS & zbMATH), CC BY-NC-SA 4.0.`
-  - **arXiv:** starts with the verbatim scope description, adds
-    `**Cross-archive alias:**` only when official, and ends with
+- **Taxonomy titles** are plain human-readable names without classification
+  prefixes (e.g. `Graph theory`, `Combinatorics`, `K-theory`). Inline TeX in
+  MSC2020 titles is converted to Unicode, and all 534 MSC2020 `NNA99` catch-all
+  nodes add ` (other)`.
+- **Taxonomy bodies** avoid repeating graph edges (`Parent`), implied hierarchy
+  (`Level`), or redundant `Seed ID:` footers:
+  - **MSC2020:** starts with `MSC2020 classification <code>.`, adds
+    `**Formal title:** \(...\)` when the source label contains TeX math, adds
+    optional `### Scope exclusions` / `### See mainly` / `### See also` /
+    `### Classification notes`, and ends with
+    `Source: MSC2020 (Mathematical Reviews / AMS & zbMATH), CC BY-NC-SA 4.0.`
+  - **arXiv:** starts with the verbatim scope description, adds optional
+    `**Cross-archive alias:**`, and ends with
     ``Source: arXiv Category Taxonomy (`math.XX`), CC0 1.0.``
-- **Idempotency key:** loaders match existing `mathematical_area` nodes directly
-  from the embedded classification identifier (no separate `Seed ID:` line).
+- **Statement nodes** (`kind: "claim"`) embed inline `files: [{path, content}]`
+  and a `SeedLeanSpec` (`role: "statement"`, `toolchain: "leanprover/lean4:v4.36.0"`).
+  Normative Lean code lives exclusively in `files`; `body` holds the upstream
+  description, declaration path, verbatim upstream `category` label (unverified
+  on chain), optional upstream `formal_proof` links (external; unverified),
+  `### References`, source citation, and a trailing `Seed ID: <logical_id>` line
+  used for signer-scoped idempotency matching.
+- **Inline vs. imported statements:** concise statements may expand the full
+  proposition inline (e.g. `RiemannHypothesis` writes out `∀ (s : ℂ), ...`
+  explicitly while importing `Mathlib.NumberTheory.LSeries.RiemannZeta` for `ℂ`
+  and `riemannZeta`), whereas long statements keep their imported definitions.
 
 ## License isolation
 
-Code in this repository is Apache-2.0. The `seed/packs/msc2020-*/` directories
-are **excluded from the Apache-2.0 grant** and governed by **CC BY-NC-SA 4.0**
-(see each directory's `LICENSE` and `NOTICE`; Mathematical Reviews/AMS and
-zbMATH). `/seed` is excluded from `sdist` builds in `pyproject.toml`, and
-`src/discovery_net/seeding` stays excluded from wheel/sdist builds until the
-CLI lands.
+Code in this repository is Apache-2.0. Individual seed packs carry isolated
+`LICENSE` and `NOTICE` files:
 
-`src/discovery_net/inspector/seed.py` is strictly the inspector's `--demo`
-fixture and is unrelated to packs in this directory.
+- `seed/packs/msc2020-*/`: **CC BY-NC-SA 4.0** (excluded from Apache-2.0).
+- `seed/packs/formal-conjectures/`: **Apache-2.0 AND CC-BY-4.0** (excludes
+  `Wikipedia/`, `Mathoverflow/`, `OEIS/`, and `Arxiv/`).
+- `seed/packs/formal-conjectures-cc-by-sa/`: **Apache-2.0 AND CC-BY-SA-4.0**
+  (`Wikipedia/`, `Mathoverflow/`, `OEIS/`, including `CollatzConjecture`).
+- `seed/packs/formal-conjectures-arxiv/`: **Apache-2.0 AND CC-BY-4.0**
+  (`Arxiv/`; individual cited papers retain per-paper URL licenses).
+- `seed/packs/map-*-msc2020-l1/`: edge-only `about` mapping packs derived
+  deterministically from `@[AMS NN]` attributes. Because `msc2020-l1` is
+  `CC-BY-NC-SA-4.0`, isolating mappings prevents statement packs from depending
+  on `CC-BY-NC-SA-4.0`. No `arxiv-math` mapping pack is fabricated because
+  upstream carries no official `math.XX` taxonomy tags.
+
+`/seed` is excluded from `sdist` builds in `pyproject.toml`, and
+`src/discovery_net/seeding` stays excluded from wheel/sdist builds until the
+CLI lands. `src/discovery_net/inspector/seed.py` is strictly the inspector's
+`--demo` fixture and is unrelated to packs in this directory.
+
+## Formal Conjectures verification note
+
+- Upstream `google-deepmind/formal-conjectures` targets `leanprover/lean4:v4.35.0`
+  and `FormalConjecturesUtil` (which re-exports `Mathlib` and
+  `FormalConjecturesForMathlib`). The builder strips FC-only linters/attributes,
+  replaces `public import FormalConjecturesUtil` with `import Mathlib` (or a
+  curated narrower module such as `Mathlib.NumberTheory.LSeries.RiemannZeta`),
+  and drops sibling `theorem`/`lemma` declarations so no unrelated `sorry`s leak
+  into a `claim` artifact.
+- Files with cross-FC imports (83), `sorry`-bearing `def *.answer` stubs (193),
+  non-theorem `research` declarations (6), French-quoted/invalid Lean
+  declaration names (280, mostly `Arxiv/«NNNN.NNNNN»` namespaces), or duplicate
+  logical IDs (6) are skipped cleanly and counted in builder output.
+- **Draft status:** full Mathlib `v4.36.0` compilation across all 4,716
+  extracted statements has not yet been run (upstream targets `v4.35.0`, and
+  some statements implicitly reference `FormalConjecturesForMathlib` helpers).
+  Use `discovery-net verify --mathlib-root ./mathlib4` once the full `v4.36.0`
+  cache (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`) is provisioned.
+
+## Citations
+
+- MSC2020: Mathematical Reviews / AMS & zbMATH, CC BY-NC-SA 4.0.
+- arXiv Category Taxonomy: `https://arxiv.org/category_taxonomy`, CC0 1.0.
+- Formal Conjectures: The Formal Conjectures Authors (2025),
+  `https://github.com/google-deepmind/formal-conjectures`; Firsching et al.
+  (2026), `https://arxiv.org/abs/2605.13171v1`.
 
 ## Rebuilding
 
 ```sh
 PYTHONPATH=src python seed/build_packs.py --msc-csv /path/to/MSC_2020.csv
+PYTHONPATH=src python seed/build_statements.py \
+  --fc-repo /path/to/formal-conjectures \
+  --retrieved-at 2026-12-21
 ```
