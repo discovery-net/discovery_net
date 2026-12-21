@@ -847,3 +847,116 @@ def test_dn016_and_dn017_are_advisory_and_do_not_block_lint(
     output = capfd.readouterr().out
     assert "warning DN016 Blob" in output
     assert "warning DN017 module" in output
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        (
+            "entrypoints/_seeding_target.py",
+            "from discovery_net.submission._cometbft_rpc_client import Client",
+        ),
+        ("entrypoints/cli.py", "import discovery_net.submission._cometbft_rpc_client"),
+        ("entrypoints/cli.py", "from discovery_net.submission import _helper"),
+        ("entrypoints/cli.py", "from ..submission import _helper"),
+    ],
+)
+def test_dn018_blocks_cross_package_private_imports(path: str, source: str) -> None:
+    findings = list(diagnostics(source, path=Path("src/discovery_net") / path))
+    assert len(findings) == 1
+    assert findings[0][1].startswith("DN018")
+    assert "# lint-reason:" in findings[0][1]
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("src/discovery_net/entrypoints/cli.py", "from ._cli_parser import build_argument_parser"),
+        (
+            "src/discovery_net/entrypoints/cli.py",
+            "from discovery_net.entrypoints._cli_parser import build_argument_parser",
+        ),
+        ("src/discovery_net/entrypoints/cli.py", "from discovery_net.submission import Client"),
+        ("src/discovery_net/entrypoints/cli.py", "from discovery_net.submission import __all__"),
+        (
+            "src/discovery_net/entrypoints/cli.py",
+            "# lint-reason: temporary migration bridge\n"
+            "from discovery_net.submission._cometbft_rpc_client import Client",
+        ),
+        (
+            "src/discovery_net/_cometbft/gen.py",
+            "from discovery_net.submission._cometbft_rpc_client import Client",
+        ),
+        (
+            "tests/test_sample.py",
+            "from discovery_net.submission._cometbft_rpc_client import Client",
+        ),
+    ],
+)
+def test_dn018_allows_same_package_public_dunder_justified_and_tests(
+    path: str, source: str
+) -> None:
+    assert not list(diagnostics(source, path=Path(path)))
+
+
+@pytest.mark.usefixtures("checkout")
+def test_dn018_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
+    path = Path("src/discovery_net/entrypoints/sample.py")
+    path.parent.mkdir(parents=True)
+    path.write_text('"""Sample."""\n\nfrom discovery_net.submission._client import Client\n')
+    assert lint([path]) == 1
+    assert "DN018" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("source", "arity"),
+    [
+        ("def f() -> tuple[int, int, int]: return (1, 2, 3)\n", 3),
+        ("def f() -> tuple[str, int, bool, bytes]: return ('a', 1, True, b'')\n", 4),
+        ("def f() -> tuple[int, int, int] | None: return None\n", 3),
+        ('def f() -> "tuple[int, int, int]": return (1, 2, 3)\n', 3),
+        ("def f() -> typing.Tuple[int, int, int]: return (1, 2, 3)\n", 3),
+    ],
+)
+def test_dn019_warns_on_wide_fixed_tuple_returns(source: str, arity: int) -> None:
+    [(line, msg)] = diagnostics(source, path=Path("src/discovery_net/sample.py"))
+    assert line == 1
+    assert msg.startswith(f"warning DN019 f returns a {arity}-tuple")
+    assert "@dataclass(slots=True)" in msg
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("src/discovery_net/sample.py", "def f() -> tuple[int, int]: return (1, 2)\n"),
+        ("src/discovery_net/sample.py", "def f() -> tuple[str, ...]: return ()\n"),
+        (
+            "src/discovery_net/sample.py",
+            "# lint-reason: matches external wire tuple\n"
+            "def f() -> tuple[int, int, int]: return (1, 2, 3)\n",
+        ),
+        ("tests/test_sample.py", "def f() -> tuple[int, int, int]: return (1, 2, 3)\n"),
+        ("benchmarks/sample_bench.py", "def f() -> tuple[int, int, int]: return (1, 2, 3)\n"),
+        ("tools/sample.py", "def f() -> tuple[int, int, int]: return (1, 2, 3)\n"),
+        (
+            "src/discovery_net/_cometbft/gen.py",
+            "def f() -> tuple[int, int, int]: return (1, 2, 3)\n",
+        ),
+        ("src/discovery_net/sample.pyi", "def f() -> tuple[int, int, int]: ...\n"),
+    ],
+)
+def test_dn019_skips_narrow_variadic_justified_and_out_of_scope_paths(
+    path: str, source: str
+) -> None:
+    assert not list(diagnostics(source, path=Path(path)))
+
+
+@pytest.mark.usefixtures("checkout")
+def test_dn019_is_advisory_and_does_not_block_lint(capfd: pytest.CaptureFixture[str]) -> None:
+    path = Path("src/discovery_net/wide.py")
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '"""Wide tuple."""\n\n\ndef counts() -> tuple[int, int, int]:\n    return 1, 2, 3\n'
+    )
+    assert lint([path]) == 0
+    assert "warning DN019 counts returns a 3-tuple" in capfd.readouterr().out
