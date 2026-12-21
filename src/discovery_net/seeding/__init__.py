@@ -1,14 +1,14 @@
-"""Draft protocol-agnostic models and target interface for network seeding.
+"""Draft protocol-agnostic models, loader, and target interface for network seeding.
 
-Defines immutable seed-pack records, existing-artifact lookup data, submission
-outcomes, and the ``SeedTarget`` I/O seam for Issue #71.
+Defines immutable seed-pack records, loader/applier helpers backed by
+``graphlib.TopologicalSorter``, and the ``SeedTarget`` I/O seam for Issue #71.
 
 This package stays decoupled from internal graph, wire, and node layers and is
-excluded from wheel/sdist builds until a concrete loader and CLI land in
-follow-up work.
+excluded from wheel/sdist builds until a concrete CLI lands in follow-up work.
 """
 
 from discovery_net.seeding.interfaces import SeedTarget
+from discovery_net.seeding.loader import apply_seed_packs, load_seed_pack, load_seed_packs
 from discovery_net.seeding.models import (
     ExistingArtifacts,
     LogicalId,
@@ -34,4 +34,7 @@ __all__ = [
     "SubmitCommitted",
     "SubmitRejected",
     "SubmitResult",
+    "apply_seed_packs",
+    "load_seed_pack",
+    "load_seed_packs",
 ]

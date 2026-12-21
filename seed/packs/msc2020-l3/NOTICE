@@ -1,0 +1,12 @@
+Mathematics Subject Classification 2020 (MSC2020)
+Source: https://msc2020.org/MSC_2020.csv
+Publishers: Mathematical Reviews (American Mathematical Society) and zbMATH
+License: CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/)
+
+Changes from the source CSV:
+- Decoded from Windows-1252 to UTF-8.
+- Converted inline TeX in titles to plain Unicode and disambiguated NNA99 catch-all
+  titles with " (other)".
+- Formatted {For ..., see ...} and [...] directives as Markdown bullet lists with
+  expanded MSC code labels from the same table and added a concise Source attribution line.
+- Excluded the 503 NN-NN publication-form classes (not mathematical areas).
