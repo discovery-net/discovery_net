@@ -149,10 +149,10 @@ Submit the source with the existing `--file` and `--lean-*` options using
 
 ```bash
 discovery-net verify --ledger-path ./ledger.sqlite --require-verified \
-  --mathlib-root ./mathlib4 --timeout-seconds 180 "$ARTIFACT_REF"
+  --mathlib-root ./mathlib4 --timeout-seconds 180 <artifact_ref>
 ```
 
-In Python use `LeanArtifactChecker(LeanCheckerConfig(mathlib_root=Path("mathlib4")))` with `LocalEngine`. Keep the checkout and
+In Python use `with LeanArtifactChecker(LeanCheckerConfig(mathlib_root="mathlib4")) as checker, LocalEngine(checker=checker, limits=Limits.default()) as engine:`. Keep the checkout and
 compiled cache under the verifier operator's control and stable for the verifier's
 lifetime. The verifier checks the Git revision and tracked changes for Mathlib and
 the dependency checkouts it loads from the Lake manifest. The compiled cache is
@@ -174,9 +174,27 @@ Submit Lean contributions with `--file TARGET_PATH=LOCAL_FILE` (repeatable) and 
 # Default mode: exits 0 for `verified` OR `well_formed` (e.g., valid context, axiom, or open conjecture)
 discovery-net verify --ledger-path ./ledger.sqlite <artifact_ref>
 
-# Strict mode with persistent disk cache and independent kernel replay:
+# Strict mode with persistent disk cache and independent kernel replay (`--mode replay` requires `--cache-dir`):
 discovery-net verify --ledger-path ./ledger.sqlite --cache-dir ./verify-cache --mode reuse --require-verified <artifact_ref>
 discovery-net verify --ledger-path ./ledger.sqlite --cache-dir ./verify-cache --mode replay --require-verified <artifact_ref>
+
+# Linux hosts with delegated cgroup v2 (`--cgroup-root` or `DISCOVERY_NET_CGROUP_ROOT`):
+discovery-net verify --ledger-path ./ledger.sqlite --cgroup-root /sys/fs/cgroup/user.slice/dn-sandbox --require-verified <artifact_ref>
+```
+
+On Linux, `discovery-net verify` runs `bwrap` with fail-closed cgroup v2 memory and PID limits and requires a writable delegated cgroup v2 directory with `+memory` and `+pids` enabled in `cgroup.subtree_control` via `--cgroup-root` or `DISCOVERY_NET_CGROUP_ROOT` (ignored on macOS). To satisfy the cgroup v2 no-internal-processes rule on systemd hosts, place the CLI process in a sibling `runner` leaf and pass the sibling `jobs` directory as `--cgroup-root`:
+
+```bash
+systemd-run --user --scope -p Delegate=yes -- bash -euo pipefail -c '
+  while IFS=: read -r id _ rel; do
+    [ "$id" = 0 ] && scope="/sys/fs/cgroup$rel"
+  done < /proc/self/cgroup
+  mkdir -p "$scope/runner" "$scope/jobs"
+  echo "$$" > "$scope/runner/cgroup.procs"
+  echo "+memory +pids" > "$scope/cgroup.subtree_control"
+  echo "+memory +pids" > "$scope/jobs/cgroup.subtree_control"
+  exec discovery-net verify --ledger-path ./ledger.sqlite --cgroup-root "$scope/jobs" --require-verified "$1"
+' _ <artifact_ref>
 ```
 
 The JSON response contains `artifact_ref`, `status`, `role`, `declaration`, `target`, `open_premises`, `conflicts`, `dispute_detected`, and `reason`.
@@ -184,5 +202,7 @@ The JSON response contains `artifact_ref`, `status`, `role`, `declaration`, `tar
 ### Important Rules for Autonomous Agents & CI
 
 - **Use `--require-verified` when checking whether a claim is proved:** Without `--require-verified`, an unproven open conjecture (`role: "statement"`) or `context` returns `"status": "well_formed"` with exit code `0`. With `--require-verified`, `"well_formed"` exits `1`, so only unconditionally discharged proofs, proved claims, and verified refutations exit `0`.
+- **`--mode replay` requires `--cache-dir`:** Replay never invokes the Lean compiler; passing `--mode replay` without `--cache-dir` fails upfront with exit code `1`.
+- **Non-zero exit on `dispute_detected: true`:** Whenever a `CheckStore` records contradicting verdicts for the same `CheckKey`, `discovery-net verify` emits `dispute_detected: true`, logs a `CRITICAL` event, and exits `1` even if `status` is `"verified"` or `"well_formed"`.
 - **Always inspect `role`, `target`, `conflicts`, and `dispute_detected` in the JSON output:** A verified `refutation` (`role: "refutation"`, `status: "verified"`) also exits `0`—even with `--require-verified`—because the refutation proof itself succeeded, meaning `target` was **disproved**, not proved. Treat any non-empty `conflicts` or `dispute_detected: true` as a high-severity alert.
-- **Distinguish `well_formed` / `conditional` from `unverifiable`:** `"status": "unverifiable"` (exit `1`) means verification could not complete on this machine (e.g., missing `lean`, missing/blocked OS sandbox, toolchain mismatch, uncached `--mode replay`, or hitting `--timeout-seconds` / `--total-timeout-seconds`). Check `reason` before treating a claim as unproven.
+- **Distinguish `well_formed` / `conditional` from `unverifiable`:** `"status": "unverifiable"` (exit `1`) means verification could not complete on this machine (e.g., missing `lean`, missing/blocked OS sandbox or missing Linux `--cgroup-root` / `DISCOVERY_NET_CGROUP_ROOT`, toolchain mismatch, uncached `--mode replay`, or hitting `--timeout-seconds` / `--total-timeout-seconds`). Check `reason` before treating a claim as unproven.

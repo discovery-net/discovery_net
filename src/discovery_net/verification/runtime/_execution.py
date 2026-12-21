@@ -22,7 +22,7 @@ from ..models import (
     Rejected,
 )
 from ..planning import Plan, PlannedJob, PlanningFailure
-from ._validation import LimitExceeded, limit_from_budget, policy_for
+from ._validation import LimitExceeded, VerificationObserver, limit_from_budget, policy_for
 
 
 class TargetStatus(StrEnum):
@@ -35,11 +35,12 @@ class TargetStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ExecPolicy:
-    """Execution mode, forced rebuild targets, and optional probe ceiling."""
+    """Execution mode, forced rebuild targets, optional probe ceiling, and observer."""
 
     mode: Mode
     forced: frozenset[Ref]
     attempt_limits: Limits | None
+    observer: VerificationObserver | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,11 +109,21 @@ class _ExecutionUnit:
             return policy_for(self._policy.mode)
         return "reuse"
 
+    def _notify(self, observation: Observation) -> None:
+        if self._policy.observer is not None:
+            self._policy.observer.on_observation(observation)
+
     def _record_non_checked(
         self, ref: Ref, outcome: LocalOutcome, premises: tuple[Ref, ...]
     ) -> None:
-        if not _is_checked(self._observations.get(ref)):
-            self._observations[ref] = Observation(ref, outcome, premises)
+        existing = self._observations.get(ref)
+        if _is_checked(existing):
+            return
+        obs = Observation(ref, outcome, premises)
+        if existing == obs:
+            return
+        self._observations[ref] = obs
+        self._notify(obs)
 
     def _handle_planning_failure(self, target: Ref, failure: PlanningFailure) -> TargetOutcome:
         if failure.kind == "missing":
@@ -122,8 +133,13 @@ class _ExecutionUnit:
             return TargetOutcome(TargetStatus.UNCERTAIN, failure.known_premises)
         culprit = failure.culprit
         rejected = Rejected(failure.cause)
-        if culprit != target and not _is_checked(self._observations.get(culprit)):
-            self._observations[culprit] = Observation(culprit, rejected, ())
+        culprit_obs = self._observations.get(culprit)
+        if (
+            culprit != target
+            and failure.cause != "rejected_input"
+            and (culprit_obs is None or not isinstance(culprit_obs.result, Rejected))
+        ):
+            self._record_non_checked(culprit, rejected, ())
         self._record_non_checked(target, rejected, ())
         return TargetOutcome(TargetStatus.REJECTED, ())
 
@@ -138,6 +154,7 @@ class _ExecutionUnit:
         outcome: Rejected | Blocked | Incomplete,
     ) -> TargetOutcome | LimitExceeded:
         if isinstance(outcome, Incomplete) and outcome.cause == "sandbox_unavailable":
+            self._notify(Observation(job.artifact.ref, outcome, job.premises))
             return LimitExceeded(stage="checking", scope="operation", cause="sandbox_unavailable")
         job_ref = job.artifact.ref
         is_rej = isinstance(outcome, Rejected)
@@ -173,7 +190,9 @@ class _ExecutionUnit:
                 return self._handle_attempt_budget(batch, exc)
             return limit_from_budget("checking", exc)
         if isinstance(outcome, Checked):
-            self._observations[job_ref] = Observation(job_ref, outcome, job.premises)
+            obs = Observation(job_ref, outcome, job.premises)
+            self._observations[job_ref] = obs
+            self._notify(obs)
             return None
         return self._finish_failed_job(batch, job, outcome)
 

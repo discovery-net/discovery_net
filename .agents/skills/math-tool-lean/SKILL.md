@@ -51,13 +51,15 @@ discovery-net verify \
   <artifact_ref>
 ```
 
+For zero-compile independent kernel replay, pass `--mode replay` together with `--cache-dir` (`--mode replay` requires `--cache-dir` and fails upfront if omitted). On Linux hosts, pass a delegated cgroup v2 directory via `--cgroup-root` or `DISCOVERY_NET_CGROUP_ROOT` (ignored on macOS): under `systemd-run --user --scope -p Delegate=yes`, move the CLI process into a sibling leaf (`runner/cgroup.procs`), enable `+memory +pids` on both the scope and a sibling `jobs/cgroup.subtree_control`, and pass `--cgroup-root "$scope/jobs"` (see `docs/lean-verifiable-payloads.md`).
+
 Inspect the JSON result's `status`, `role`, `target`, `open_premises`, `conflicts`, `dispute_detected`, and `reason`:
 
 - `verified` — unconditionally discharged proof/refutation, or a `claim` proved by a `verified` proof. Check `role` so a `verified` `refutation` is not mistaken for a proof of `target`.
 - `well_formed` — kernel-checked `context`, `axiom`, or unproven `statement` (exits `0` without `--require-verified`, exits `1` with `--require-verified`).
 - `conditional` — sound proof/refutation with remaining `open_premises`.
 - `failed` — compilation, kernel replay, soundness, definitional type equality, or refuted-assumption failure.
-- `unverifiable` — operational/environment inability (missing `lean`, missing/unpinned `--mathlib-root`, toolchain mismatch, sandbox error, uncached `--mode replay`, or timeout). Treat any non-empty `conflicts` or `dispute_detected: true` as a critical anomaly.
+- `unverifiable` — operational/environment inability (missing `lean`, missing/unpinned `--mathlib-root`, toolchain mismatch, sandbox error or missing Linux `--cgroup-root` / `DISCOVERY_NET_CGROUP_ROOT`, uncached `--mode replay`, or timeout). Any `dispute_detected: true` also forces exit code `1` (even when `status` is `verified` or `well_formed`); treat non-empty `conflicts` or `dispute_detected: true` as a critical anomaly.
 
 ## External computation
 

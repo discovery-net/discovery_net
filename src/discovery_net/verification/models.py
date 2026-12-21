@@ -13,7 +13,7 @@ belong outside this module.
 """
 
 from dataclasses import dataclass
-from typing import Literal, NewType
+from typing import Literal, NewType, Self
 
 Ref = NewType("Ref", str)
 """Opaque artifact identifier scoped to a single verification context."""
@@ -30,6 +30,11 @@ class Source:
 
     path: str
     content: bytes
+
+    @classmethod
+    def from_text(cls, path: str, text: str) -> Self:
+        """Constructs a ``Source`` by encoding ``text`` verbatim as UTF-8 bytes."""
+        return cls(path=path, content=text.encode("utf-8"))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

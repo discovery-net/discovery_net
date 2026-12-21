@@ -8,7 +8,7 @@ evaluation run.
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Literal, assert_never
+from typing import Final, Literal, Protocol, assert_never
 
 from ..budget import Budget, BudgetExceeded
 from ..checking import CheckPolicy
@@ -20,6 +20,7 @@ from ..models import (
     Definition,
     Derivation,
     Mode,
+    Observation,
     Proof,
     Ref,
     Refutation,
@@ -72,6 +73,22 @@ class LimitExceeded:
 
 type VerificationOutcome = AssessmentResult | InvalidRequest | LimitExceeded
 type DerivationOutcome = DerivationResult | InvalidRequest | LimitExceeded
+
+
+class VerificationObserver(Protocol):
+    """Read-only callback interface for per-artifact verification observations.
+
+    Implementations receive every recorded ``Observation`` produced during
+    planning, checking (cache hit, compile, replay, or dispute), and isolated
+    attempt-budget exhaustion, as well as the ``Incomplete("sandbox_unavailable")``
+    observation immediately before fail-closed ``LimitExceeded`` termination.
+    Callbacks run synchronously on the active verifier call thread outside
+    engine locks.
+    """
+
+    def on_observation(self, observation: Observation, /) -> None:
+        """Records a per-artifact ``Observation`` (with target ``observation.ref``)."""
+        ...
 
 
 class _VisitState(StrEnum):

@@ -99,6 +99,18 @@ def test_limits_accepts_extreme_finite_seconds() -> None:
     assert huge_int.seconds == sys.float_info.max
 
 
+def test_limits_default_and_overrides() -> None:
+    default = Limits.default()
+    assert default == Limits(work=10_000_000, transient_bytes=512 * 1024 * 1024, seconds=300.0)
+    custom = Limits.default(seconds=45, work=50_000, transient_bytes=16 * 1024 * 1024)
+    assert custom == Limits(work=50_000, transient_bytes=16 * 1024 * 1024, seconds=45.0)
+    assert type(custom.seconds) is float
+    with pytest.raises(ValueError, match="seconds"):
+        Limits.default(seconds=0.0)
+    with pytest.raises(ValueError, match="work"):
+        Limits.default(work=-5)
+
+
 def test_budget_exceeded_contract_and_chaining() -> None:
     assert issubclass(BudgetExceeded, Exception)
     assert not issubclass(BudgetExceeded, RuntimeError)

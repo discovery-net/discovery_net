@@ -1,3 +1,5 @@
+"""Regression tests validating CLI and GraphQL examples in docs and skills."""
+
 from __future__ import annotations
 
 import json
@@ -24,6 +26,7 @@ _DOC_PATHS = (
     _REPO_ROOT / ".agents" / "skills" / "discovery-net" / "references" / "submissions.md",
     _REPO_ROOT / ".agents" / "skills" / "math-tool-lean" / "SKILL.md",
     _REPO_ROOT / "deploy" / "gcp" / "single-node" / "README.md",
+    _REPO_ROOT / "docs" / "lean-verifiable-payloads.md",
 )
 _BASH_BLOCK_RE = re.compile(r"```bash\n(.*?)```", re.DOTALL)
 _PLACEHOLDER_REF_RE = re.compile(r"bafk\.\.\.[a-z0-9_-]*")
@@ -78,20 +81,61 @@ def _sample_ref_and_queries() -> tuple[str, KnowledgeGraphQueries]:
     return str(artifact_ref(envelope)), KnowledgeGraphQueries(index=index)
 
 
+def _split_shell_commands(block: str) -> list[list[str]]:
+    joined = re.sub(r"\\\n\s*", " ", block)
+    lexer = shlex.shlex(joined, posix=True, punctuation_chars="\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    commands: list[list[str]] = []
+    current: list[str] = []
+    for token in lexer:
+        if "\n" not in token or token.strip():
+            current.append(token)
+            continue
+        if current:
+            commands.append(current)
+            current = []
+    if current:
+        commands.append(current)
+    return commands
+
+
 def _extract_cli_invocations(markdown: str) -> list[list[str]]:
     invocations: list[list[str]] = []
     for block in _BASH_BLOCK_RE.findall(markdown):
-        joined = re.sub(r"\\\n\s*", " ", block).strip()
-        if not joined.startswith("discovery-net "):
+        if "discovery-net " not in block:
             continue
-        tokens = shlex.split(joined)
-        if tokens and tokens[0] == "discovery-net":
-            invocations.append(tokens[1:])
+        invocations.extend(
+            tokens[1:]
+            for tokens in _split_shell_commands(block)
+            if tokens and tokens[0] == "discovery-net"
+        )
     return invocations
 
 
 def _substitute_placeholder_refs(tokens: list[str], sample_ref: str) -> list[str]:
-    return [_PLACEHOLDER_REF_RE.sub(sample_ref, token) for token in tokens]
+    return [
+        sample_ref if token == "<artifact_ref>" else _PLACEHOLDER_REF_RE.sub(sample_ref, token)
+        for token in tokens
+    ]
+
+
+def _validate_graphql_example(
+    executor: GraphQLQueryExecutor,
+    document: str,
+    raw_variables: str | None,
+    operation_name: str | None,
+    path: Path,
+) -> None:
+    variables = None
+    if raw_variables is not None:
+        decoded = json.loads(raw_variables)
+        assert isinstance(decoded, dict)
+        variables = decoded
+    result = executor.execute(document, variables=variables, operation_name=operation_name)
+    assert result.succeeded, (
+        f"GraphQL example in {path.relative_to(_REPO_ROOT)} failed: {result.errors}"
+    )
 
 
 def test_retained_skills_and_runbook_omit_retired_enum_names() -> None:
@@ -116,32 +160,21 @@ def test_documented_cli_and_graphql_examples_validate_against_live_schema() -> N
     sample_ref, queries = _sample_ref_and_queries()
     parser = _argument_parser()
     executor = GraphQLQueryExecutor(queries=queries)
-
     cli_count = 0
     graphql_count = 0
-    for path in _DOC_PATHS:
-        invocations = _extract_cli_invocations(path.read_text(encoding="utf-8"))
-        for raw_tokens in invocations:
-            tokens = _substitute_placeholder_refs(raw_tokens, sample_ref)
-            # Replace placeholder angle-bracket refs such as <artifact_ref>.
-            tokens = [sample_ref if token == "<artifact_ref>" else token for token in tokens]
-            parsed = parser.parse_args(tokens)
-            cli_count += 1
-            if parsed.command == "graphql":
-                variables = None
-                if parsed.variables is not None:
-                    decoded = json.loads(parsed.variables)
-                    assert isinstance(decoded, dict)
-                    variables = decoded
-                result = executor.execute(
-                    parsed.document,
-                    variables=variables,
-                    operation_name=parsed.operation_name,
-                )
-                assert result.succeeded, (
-                    f"GraphQL example in {path.relative_to(_REPO_ROOT)} failed: {result.errors}"
-                )
-                graphql_count += 1
+    examples = [
+        (path, raw_tokens)
+        for path in _DOC_PATHS
+        for raw_tokens in _extract_cli_invocations(path.read_text(encoding="utf-8"))
+    ]
+    for path, raw_tokens in examples:
+        parsed = parser.parse_args(_substitute_placeholder_refs(raw_tokens, sample_ref))
+        cli_count += 1
+        if parsed.command == "graphql":
+            _validate_graphql_example(
+                executor, parsed.document, parsed.variables, parsed.operation_name, path
+            )
+            graphql_count += 1
 
-    assert cli_count >= 9
+    assert cli_count >= 14
     assert graphql_count >= 4

@@ -333,13 +333,31 @@ def test_public_exports_and_stubs_deleted() -> None:
         "LimitScope",
         "LimitStage",
         "LocalEngine",
+        "VerificationObserver",
         "VerificationOutcome",
         "Verifier",
     }
     assert set(rt.__all__) == expected_rt
-    assert "LocalEngine" in v2.__all__
-    assert "Mode" in v2.__all__
-    assert len(v2.__all__) == 25
+    expected_v2_additions = {
+        "Blocked",
+        "Budget",
+        "BudgetExceeded",
+        "Checked",
+        "Incomplete",
+        "InvalidRequestCause",
+        "LimitCause",
+        "LimitScope",
+        "LimitStage",
+        "LocalEngine",
+        "LocalOutcome",
+        "Mode",
+        "Observation",
+        "Rejected",
+        "VerificationObserver",
+    }
+    assert expected_v2_additions <= set(v2.__all__)
+    assert v2.__all__ == sorted(v2.__all__)
+    assert len(v2.__all__) == 38
     assert "from __future__ import annotations" not in (pkg_dir / "__init__.py").read_text("utf-8")
     assert "from __future__ import annotations" not in (
         pkg_dir / "runtime" / "__init__.py"
@@ -1654,3 +1672,200 @@ def test_selector_scan_bucket_and_cycle_metering() -> None:
             known=(),
             budget=Budget(Limits(work=1, transient_bytes=10_000, seconds=5.0)),
         )
+
+
+class _RecordingObserver:
+    def __init__(self) -> None:
+        self.events: list[v2.Observation] = []
+
+    def on_observation(self, obs: v2.Observation, /) -> None:
+        self.events.append(obs)
+
+
+def test_local_engine_context_manager_closes_engine_only() -> None:
+    closed_flags = {"checker": False, "store": False}
+
+    class _TrackedChecker(_FakeChecker):
+        def close(self) -> None:
+            closed_flags["checker"] = True
+
+    class _TrackedStore(_CountingStore):
+        def close(self) -> None:
+            closed_flags["store"] = True
+
+    chk, st = _TrackedChecker(), _TrackedStore()
+    c, p = _claim("C"), _proof("P", target="C")
+    with (
+        LocalEngine(checker=chk, limits=Limits.default(seconds=10.0), store=st) as engine,
+        engine.operation() as verifier,
+    ):
+        assert verifier.verify(_req((c, p), "C")) == AssessmentResult(
+            AssessmentStatus.VERIFIED, (), ()
+        )
+    assert closed_flags == {"checker": False, "store": False}
+    with pytest.raises(RuntimeError, match="engine is closed"), engine:
+        pass
+    with pytest.raises(RuntimeError, match="engine is closed"), engine.operation():
+        pass
+    st.assert_balanced()
+
+
+def test_verification_observer_planning_cache_and_replay_events() -> None:
+    obs_plan = _RecordingObserver()
+    p_imp = _proof("p_imp", sources=(_src("Imp", content=b"import Lean.Meta\n"),))
+    p_miss = _proof("p_miss", deps=("absent",))
+    with (
+        LocalEngine(checker=_FakeChecker(), limits=_STD_LIMITS, observer=obs_plan) as eng,
+        eng.operation() as v,
+    ):
+        assert v.verify(_req((p_imp,), "p_imp")) == AssessmentResult(
+            AssessmentStatus.FAILED, (), ()
+        )
+        assert v.verify(_req((p_miss,), "p_miss")) == AssessmentResult(
+            AssessmentStatus.UNVERIFIABLE, (), ()
+        )
+    assert obs_plan.events == [
+        v2.Observation(Ref("p_imp"), Rejected("unsupported_import"), ()),
+        v2.Observation(Ref("p_miss"), v2.Blocked("missing_input", Ref("absent")), ()),
+    ]
+
+    store = _CountingStore()
+    c, p, miss = _claim("C"), _proof("P", target="C"), _claim("M")
+    obs_compile, obs_hit = _RecordingObserver(), _RecordingObserver()
+    with (
+        LocalEngine(
+            checker=_FakeChecker(), limits=_STD_LIMITS, store=store, observer=obs_compile
+        ) as e1,
+        e1.operation() as v1,
+    ):
+        assert v1.verify(_req((c, p), "C")) == AssessmentResult(AssessmentStatus.VERIFIED, (), ())
+    assert [o.ref for o in obs_compile.events] == [Ref("C"), Ref("P")]
+    assert all(isinstance(o.result, Checked) for o in obs_compile.events)
+    with (
+        LocalEngine(
+            checker=_FakeChecker(forbid_compile=True),
+            limits=_STD_LIMITS,
+            store=store,
+            observer=obs_hit,
+        ) as e2,
+        e2.operation() as v2_handle,
+    ):
+        assert v2_handle.verify(_req((c, p), "C"), mode="reuse") == AssessmentResult(
+            AssessmentStatus.VERIFIED, (), ()
+        )
+        assert v2_handle.verify(_req((miss,), "M"), mode="replay") == AssessmentResult(
+            AssessmentStatus.UNVERIFIABLE, (), ()
+        )
+    assert [o.ref for o in obs_hit.events] == [Ref("C"), Ref("P"), Ref("M")]
+    assert isinstance(obs_hit.events[0].result, Checked)
+    assert obs_hit.events[2].result == Incomplete("missing_record")
+    store.assert_balanced()
+
+
+def test_verification_observer_dispute_attempt_and_derivation_events() -> None:
+    store = _CountingStore()
+    c, p = _claim("C"), _proof("P", target="C")
+    with (
+        LocalEngine(checker=_FakeChecker(), limits=_STD_LIMITS, store=store) as warm,
+        warm.operation() as v,
+    ):
+        assert v.verify(_req((c, p), "C")) == AssessmentResult(AssessmentStatus.VERIFIED, (), ())
+    obs_disp = _RecordingObserver()
+    bad_replay = _FakeChecker(
+        forbid_compile=True,
+        replay_fn=lambda req, _b, _bud: (
+            Rejected("bad") if req.artifact.ref == Ref("P") else _ok_bundle(req).checked
+        ),
+    )
+    with (
+        LocalEngine(checker=bad_replay, limits=_STD_LIMITS, store=store, observer=obs_disp) as e3,
+        e3.operation() as v3,
+    ):
+        assert v3.verify(_req((c, p), "C"), mode="replay") == AssessmentResult(
+            AssessmentStatus.UNVERIFIABLE, (), ()
+        )
+    assert any(o.ref == Ref("P") and o.result == Incomplete("disputed") for o in obs_disp.events)
+
+    obs_attempt = _RecordingObserver()
+
+    def slow_first(req: CheckRequest, budget: Budget) -> CheckedBundle:
+        if req.artifact.ref == Ref("a_slow"):
+            budget.charge(200)
+        return _ok_bundle(req)
+
+    with (
+        LocalEngine(
+            checker=_FakeChecker(compile_fn=slow_first),
+            limits=_STD_LIMITS,
+            attempt_limits=Limits(work=50, transient_bytes=1_000_000, seconds=5.0),
+            observer=obs_attempt,
+        ) as e4,
+        e4.operation() as v4,
+    ):
+        res = v4.verify(_req((c, _proof("a_slow", target="C"), _proof("z_fast", target="C")), "C"))
+        assert res == AssessmentResult(AssessmentStatus.VERIFIED, (), ())
+        assert v4.verify_derivation(_req((c, p), "C"), Derivation(Ref("P"))) == DerivationResult(
+            DerivationStatus.CLOSED, (), ()
+        )
+    assert any(
+        o.ref == Ref("a_slow") and o.result == Incomplete("work") for o in obs_attempt.events
+    )
+    assert any(o.ref == Ref("P") and isinstance(o.result, Checked) for o in obs_attempt.events)
+    store.assert_balanced()
+
+
+def test_planning_failure_preserves_prior_rejected_culprit_cause() -> None:
+    d_bad = _defn("d_bad")
+    c = _claim("C")
+    p1 = _proof("p1", target="C", deps=("d_bad",))
+    p2 = _proof("p2", target="C", deps=("d_bad",))
+    obs = _RecordingObserver()
+    chk = _FakeChecker(
+        compile_fn=lambda req, _b: (
+            Rejected("compile_failed") if req.artifact.ref == Ref("d_bad") else _ok_bundle(req)
+        )
+    )
+    with LocalEngine(checker=chk, limits=_STD_LIMITS, observer=obs) as eng, eng.operation() as v:
+        assert v.verify(_req((d_bad, c, p1, p2), "C")) == AssessmentResult(
+            AssessmentStatus.WELL_FORMED, (), ()
+        )
+    d_events = [o for o in obs.events if o.ref == Ref("d_bad")]
+    assert d_events == [v2.Observation(Ref("d_bad"), Rejected("compile_failed"), ())]
+    assert any(o.ref == Ref("p2") and o.result == Rejected("rejected_input") for o in obs.events)
+
+
+def test_lean_config_path_coercion_eager_mathlib_validation_and_exports(tmp_path: Path) -> None:
+    from discovery_net.verification.lean import (
+        DEFAULT_MATHLIB_VERSION,
+        LeanCheckerConfig,
+        SandboxConfig,
+    )
+
+    assert DEFAULT_MATHLIB_VERSION == "4.36.0"
+    sb = SandboxConfig(cgroup_root="/sys/fs/cgroup/dn")
+    assert sb.cgroup_root == Path("/sys/fs/cgroup/dn")
+    assert isinstance(sb.cgroup_root, Path)
+    with pytest.raises(ValueError, match="cgroup_root"):
+        SandboxConfig(cgroup_root="")
+    with pytest.raises(ValueError, match="cgroup_root"):
+        SandboxConfig(cgroup_root="   ")
+
+    cfg = LeanCheckerConfig(
+        lean_binary=tmp_path / "lean",
+        mathlib_root=str(tmp_path / "mathlib4"),
+        sandbox=sb,
+    )
+    assert cfg.lean_binary == str(tmp_path / "lean")
+    assert isinstance(cfg.lean_binary, str)
+    assert cfg.mathlib_root == tmp_path / "mathlib4"
+    assert isinstance(cfg.mathlib_root, Path)
+
+    with pytest.raises(ValueError, match="mathlib_root"):
+        LeanCheckerConfig(mathlib_root="")
+    with pytest.raises(ValueError, match="mathlib_root"):
+        LeanCheckerConfig(mathlib_root="   ")
+    with pytest.raises(ValueError, match="unsupported mathlib_version"):
+        LeanCheckerConfig(mathlib_root=tmp_path, mathlib_version="9.9.9")
+    # Without mathlib_root, mathlib_version only requires non-blank syntax.
+    cfg_no_mathlib = LeanCheckerConfig(mathlib_root=None, mathlib_version="9.9.9")
+    assert cfg_no_mathlib.mathlib_root is None

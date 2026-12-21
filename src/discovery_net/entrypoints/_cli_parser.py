@@ -237,7 +237,7 @@ def _add_verify_command(
     )
     verify.add_argument(
         "--mathlib-root",
-        type=Path,
+        type=_non_empty_path,
         help="trusted local checkout of the pinned Mathlib release with compiled Lake cache",
     )
     _add_verify_runtime_arguments(verify)
@@ -259,9 +259,18 @@ def _add_verify_runtime_arguments(verify: argparse.ArgumentParser) -> None:
     )
     verify.add_argument(
         "--cache-dir",
-        type=Path,
+        type=_non_empty_path,
         default=None,
         help="persistent disk cache directory for verified check bundles",
+    )
+    verify.add_argument(
+        "--cgroup-root",
+        type=_non_empty_path,
+        default=None,
+        help=(
+            "delegated Linux cgroup v2 directory for Lean sandboxing "
+            "(defaults to DISCOVERY_NET_CGROUP_ROOT; ignored on macOS)"
+        ),
     )
     verify.add_argument(
         "--mode",
@@ -314,6 +323,12 @@ def _add_contribution_traversal_arguments(parser: argparse.ArgumentParser) -> No
         choices=tuple(ContributionKind),
         help="only return contributions of this kind",
     )
+
+
+def _non_empty_path(value: str) -> Path:
+    if not value.strip() or "\x00" in value:
+        raise argparse.ArgumentTypeError("path must be a non-blank string without NUL bytes")
+    return Path(value)
 
 
 def _artifact_reference(value: str) -> ArtifactRef:

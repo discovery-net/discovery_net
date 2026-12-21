@@ -137,7 +137,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         if parsed.command == "verify":
             return _verify(parsed)
         return _graphql(parsed)
-    except (OSError, sqlite3.Error, TypeError, ValueError, SubmissionError) as error:
+    except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError, SubmissionError) as error:
         _write_error(error)
         return 1
 
@@ -217,7 +217,6 @@ def _graphql(arguments: argparse.Namespace) -> int:
 
 
 def _verify(arguments: argparse.Namespace) -> int:
-    index = _load_index(arguments.ledger_path)
     options = VerificationCliOptions(
         lean_binary=arguments.lean_binary,
         mathlib_root=arguments.mathlib_root,
@@ -225,9 +224,13 @@ def _verify(arguments: argparse.Namespace) -> int:
         total_timeout_seconds=arguments.total_timeout_seconds,
         cache_dir=arguments.cache_dir,
         mode=arguments.mode,
+        cgroup_root=arguments.cgroup_root,
     )
+    index = _load_index(arguments.ledger_path)
     result = verify_ledger_artifact(arguments.artifact_ref, index, options)
     _write_output(_VerificationOutput.from_result(result))
+    if result.dispute_detected:
+        return 1
     if arguments.require_verified:
         return 0 if result.status is AssessmentStatus.VERIFIED else 1
     return 0 if result.status in {AssessmentStatus.VERIFIED, AssessmentStatus.WELL_FORMED} else 1
