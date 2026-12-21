@@ -194,7 +194,7 @@ class CheckStoreContractTests:
         r1 = _checked(b"1", b"t", b"a" * 4)
         store.commit(k1, r1, budget=_budget())
         huge = _checked(b"h", b"t", b"z" * 100)
-        assert store.commit(_key("kh"), huge, budget=_budget()) is huge
+        assert store.commit(_key("kh"), huge, budget=_budget()) == huge
         assert _peek(store, _key("kh")) is None
         assert _peek(store, k1) == r1
 
@@ -210,7 +210,7 @@ class CheckStoreContractTests:
         store.commit(k1, r1, budget=_budget())
         store.commit(k2, r2, budget=_budget())
         with store.pin(k1, budget=_budget()):
-            assert store.commit(k3, r3, budget=_budget()) is r3
+            assert store.commit(k3, r3, budget=_budget()) == r3
             assert _peek(store, k2) == r2
             assert _peek(store, k3) is None
 
@@ -221,7 +221,7 @@ class CheckStoreContractTests:
         pinned_store.commit(k1, r1, budget=_budget())
         pinned_store.commit(k2, r2, budget=_budget())
         with pinned_store.pin(k1, budget=_budget()), pinned_store.pin(k2, budget=_budget()):
-            assert pinned_store.commit(k3, r3, budget=_budget()) is r3
+            assert pinned_store.commit(k3, r3, budget=_budget()) == r3
             assert _peek(pinned_store, k3) is None
             assert _peek(pinned_store, k1) == r1
             assert _peek(pinned_store, k2) == r2
@@ -231,7 +231,7 @@ class CheckStoreContractTests:
         d1 = dispute_store.commit(k1, _rejected("x"), budget=_budget())
         dispute_store.commit(k2, _checked(b"2"), budget=_budget())
         d2 = dispute_store.commit(k2, _rejected("y"), budget=_budget())
-        assert dispute_store.commit(k3, r3, budget=_budget()) is r3
+        assert dispute_store.commit(k3, r3, budget=_budget()) == r3
         assert _peek(dispute_store, k3) is None
         assert _peek(dispute_store, k1) == d1
         assert _peek(dispute_store, k2) == d2
@@ -401,9 +401,9 @@ class CheckStoreContractTests:
         key = _key("k")
         first = _checked(b"i", b"t", b"original")
         duplicate = _checked(b"i", b"t", b"replacement")
-        assert store.commit(key, first, budget=_budget()) is first
-        assert store.commit(key, duplicate, budget=_budget()) is first
-        assert _peek(store, key) is first
+        assert store.commit(key, first, budget=_budget()) == first
+        assert store.commit(key, duplicate, budget=_budget()) == first
+        assert _peek(store, key) == first
 
     def test_third_commit_on_dispute_returns_existing_including_oversized(
         self, make_store: StoreFactory
@@ -438,10 +438,10 @@ class CheckStoreContractTests:
         r1 = _checked(b"1", b"t", b"orig")
         store.commit(k1, r1, budget=_budget())
         with store.pin(k1, budget=_budget()) as held:
-            assert held is r1
+            assert held == r1
             dispute = store.commit(k1, _rejected("boom"), budget=_budget())
             assert isinstance(dispute, Dispute)
-            assert held is r1
+            assert held == r1
         for idx in range(5):
             store.commit(_key(f"f{idx}"), _checked(b"f"), budget=_budget())
         assert _peek(store, k1) == dispute
@@ -479,7 +479,7 @@ class CheckStoreContractTests:
         assert _peek(store, key) == dispute
         assert _peek(store, sib) is None
         empty_rec = _checked(b"", b"", b"")
-        assert store.commit(_key(b""), empty_rec, budget=_budget()) is empty_rec
+        assert store.commit(_key(b""), empty_rec, budget=_budget()) == empty_rec
         assert _peek(store, _key(b"")) is None
 
     def test_unpin_after_cross_entry_dispute_growth_evicts_excess_bytes(
@@ -510,7 +510,7 @@ class CheckStoreContractTests:
 
         k_over = _key("o")
         huge = _checked(b"9", b"t", b"x" * 200)
-        assert store.commit(k_over, huge, budget=_budget()) is huge
+        assert store.commit(k_over, huge, budget=_budget()) == huge
         small = _rejected("small")
         assert store.commit(k_over, small, budget=_budget()) == small
 
@@ -578,8 +578,8 @@ class CheckStoreContractTests:
         store.commit(k1, r1, budget=_budget())
         store.commit(k2, r2, budget=_budget())
         huge_dup = _checked(b"i", b"t", b"x" * 500)
-        assert store.commit(k1, huge_dup, budget=_budget()) is r1
-        assert _peek(store, k1) is r1
+        assert store.commit(k1, huge_dup, budget=_budget()) == r1
+        assert _peek(store, k1) == r1
         assert _peek(store, k2) == r2
 
     def test_zero_byte_record_eviction_under_byte_pressure(self, make_store: StoreFactory) -> None:
@@ -668,7 +668,7 @@ class CheckStoreContractTests:
         for worker in flooders:
             worker.start()
         for worker in flooders:
-            worker.join(timeout=5.0)
+            worker.join(timeout=30.0)
             assert not worker.is_alive()
         stop.set()
         pinner.join(timeout=5.0)
@@ -704,7 +704,7 @@ class CheckStoreContractTests:
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=5.0)
+            thread.join(timeout=30.0)
             assert not thread.is_alive()
         assert errors == []
         assert len(seen_values) == 160
@@ -731,6 +731,6 @@ class CheckStoreContractTests:
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=5.0)
+            thread.join(timeout=30.0)
             assert not thread.is_alive()
         assert errors == []

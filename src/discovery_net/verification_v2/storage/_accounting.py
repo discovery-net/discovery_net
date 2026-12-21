@@ -6,6 +6,15 @@ from ..checking.backends import CheckedBundle, CheckKey, Dispute, Record, Verdic
 from ..models import Checked, Rejected
 
 
+def validate_positive_int(name: str, value: int, *, max_value: int | None = None) -> int:
+    """Validates that ``value`` is a positive ``int`` (excluding ``bool``)."""
+    if isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive int")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}")
+    return value
+
+
 class _SizeEstimator(Protocol):
     def record_bytes_within(self, key: CheckKey, record: Record, limit: int) -> int | None: ...
 
@@ -23,7 +32,8 @@ def _utf8_len_within(text: str, limit: int) -> int | None:
     return size if size <= limit else None
 
 
-def _verdict_bytes(verdict: Verdict) -> int:
+def verdict_bytes(verdict: Verdict) -> int:
+    """Returns the logical byte size of a conclusive ``Checked`` or ``Rejected`` verdict."""
     match verdict:
         case Checked(instance=instance, checked_type=checked_type):
             return len(instance) + len(checked_type)
@@ -45,7 +55,7 @@ class _LogicalByteEstimator:
         remaining = limit - key_len
         match record:
             case CheckedBundle(checked=checked, bundle=bundle):
-                size = _verdict_bytes(checked) + len(bundle)
+                size = verdict_bytes(checked) + len(bundle)
                 return key_len + size if size <= remaining else None
             case Rejected(cause=cause):
                 cause_len = _utf8_len_within(cause, remaining)
@@ -54,4 +64,4 @@ class _LogicalByteEstimator:
                 assert_never(record)
 
     def dispute_bytes(self, key: CheckKey, dispute: Dispute) -> int:
-        return len(key) + _verdict_bytes(dispute.first) + _verdict_bytes(dispute.second)
+        return len(key) + verdict_bytes(dispute.first) + verdict_bytes(dispute.second)
