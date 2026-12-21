@@ -39,7 +39,14 @@ from ._protocol import (
     parse_checker_response,
 )
 from ._request import _ValidatedRequest
-from ._runner import _ProcessRunner, _ProcessSpec, build_clean_env, map_process_outcome
+from ._runner import (
+    _ProcessRunner,
+    _ProcessSpec,
+    _ResourceLimits,
+    _SandboxMountSpec,
+    build_clean_env,
+    map_process_outcome,
+)
 from ._toolchain import _ToolchainInfo
 from ._workspace import (
     _UntrustedFileError,
@@ -138,16 +145,26 @@ def _collect_compiled_module(
     return collected, dest_olean, rem
 
 
-def _compile_one_source(
-    mod: str, src: Source, ctx: _ExecutionContext, runner: _ProcessRunner, budget: Budget
-) -> Rejected | Incomplete | None:
-    out_olean = ctx.ws.out / module_to_rel_path(mod, ".olean")
-    make_private_dir(out_olean.parent)
-    cli_hb = max(1, ctx.config.max_heartbeats // 1000)
-    args = (
-        ctx.toolchain.lean.lean_exe,
+def _resource_limits(config: LeanCheckerConfig) -> _ResourceLimits:
+    sb = config.sandbox
+    return _ResourceLimits(
+        timeout_seconds=config.timeout_seconds,
+        max_output_bytes=config.max_output_bytes,
+        memory_max_bytes=sb.memory_max_bytes,
+        max_tmpfs_bytes=sb.max_tmpfs_bytes,
+        max_pids=sb.max_pids,
+        max_file_size_bytes=sb.max_file_size_bytes,
+    )
+
+
+def _compile_args(
+    lean_exe: str, ro_src: Path, src_path: str, out_olean: Path, config: LeanCheckerConfig
+) -> tuple[str, ...]:
+    cli_hb = max(1, config.max_heartbeats // 1000)
+    return (
+        lean_exe,
         "--threads=1",
-        f"--root={ctx.ws.ro_src}",
+        f"--root={ro_src}",
         "-D",
         "autoImplicit=false",
         "-D",
@@ -155,21 +172,32 @@ def _compile_one_source(
         "-D",
         f"maxHeartbeats={cli_hb}",
         "-D",
-        f"maxRecDepth={ctx.config.max_rec_depth}",
+        f"maxRecDepth={config.max_rec_depth}",
         "-o",
         str(out_olean),
-        str(ctx.ws.ro_src / src.path),
+        str(ro_src / src_path),
     )
+
+
+def _compile_one_source(
+    mod: str, src: Source, ctx: _ExecutionContext, runner: _ProcessRunner, budget: Budget
+) -> Rejected | Incomplete | None:
+    out_olean = ctx.ws.out / module_to_rel_path(mod, ".olean")
+    make_private_dir(out_olean.parent)
+    lean = ctx.toolchain.lean
+    args = _compile_args(lean.lean_exe, ctx.ws.ro_src, src.path, out_olean, ctx.config)
     env = build_clean_env(
-        lean_path=os.pathsep.join(
-            (str(ctx.toolchain.lean.libdir), str(ctx.ws.ro_deps), str(ctx.ws.out))
-        ),
+        lean_path=os.pathsep.join((str(lean.libdir), str(ctx.ws.ro_deps), str(ctx.ws.ro_self))),
         home_dir=ctx.ws.home,
         tmp_dir=ctx.ws.tmp,
     )
-    spec = _ProcessSpec(
-        args, ctx.ws.ro_src, env, ctx.config.timeout_seconds, ctx.config.max_output_bytes
+    mounts = _SandboxMountSpec(
+        exec_path=Path(lean.lean_exe),
+        ro_paths=(lean.sysroot, lean.libdir, ctx.ws.ro_src, ctx.ws.ro_deps, ctx.ws.ro_self),
+        rw_paths=(ctx.ws.out,),
+        tmpfs_paths=(ctx.ws.home, ctx.ws.tmp),
     )
+    spec = _ProcessSpec(args, ctx.ws.ro_src, env, _resource_limits(ctx.config), mounts)
     return map_process_outcome(runner.run(spec, budget=budget), non_zero=Rejected("compile_failed"))
 
 
@@ -256,7 +284,9 @@ def _build_command(
     )
 
 
-def _checker_spec(tc: _ToolchainInfo, req_path: Path, ctx: _ExecutionContext) -> _ProcessSpec:
+def _checker_spec(
+    tc: _ToolchainInfo, req_path: Path, ctx: _ExecutionContext, *, is_statement: bool
+) -> _ProcessSpec:
     args = (
         (str(tc.checker_executable), str(req_path))
         if tc.checker_executable is not None
@@ -268,9 +298,27 @@ def _checker_spec(tc: _ToolchainInfo, req_path: Path, ctx: _ExecutionContext) ->
         tmp_dir=ctx.ws.tmp,
         shared_lib_dir=tc.lean.libdir,
     )
-    return _ProcessSpec(
-        args, tc.checker_dir, env, ctx.config.timeout_seconds, ctx.config.max_output_bytes
+    exec_path = (
+        tc.checker_executable if tc.checker_executable is not None else Path(tc.lean.lean_exe)
     )
+    rw_paths = (
+        (ctx.ws.checker_work, ctx.ws.sealed_staging) if is_statement else (ctx.ws.checker_work,)
+    )
+    mounts = _SandboxMountSpec(
+        exec_path=exec_path,
+        ro_paths=(
+            tc.lean.sysroot,
+            tc.lean.libdir,
+            tc.checker_dir,
+            ctx.ws.ro_deps,
+            ctx.ws.ro_self,
+            ctx.ws.target_deps,
+            ctx.ws.target_self,
+        ),
+        rw_paths=rw_paths,
+        tmpfs_paths=(ctx.ws.home, ctx.ws.tmp),
+    )
+    return _ProcessSpec(args, tc.checker_dir, env, _resource_limits(ctx.config), mounts)
 
 
 def run_kernel_checker(
@@ -284,8 +332,11 @@ def run_kernel_checker(
     command = _build_command(ctx, closure, self_oleans)
     req_path = ctx.ws.checker_work / "request.json"
     write_new_file(req_path, json.dumps(build_checker_request(command)).encode("utf-8"))
+    spec = _checker_spec(
+        ctx.toolchain, req_path, ctx, is_statement=isinstance(command, _StatementRequest)
+    )
     failed = map_process_outcome(
-        runner.run(_checker_spec(ctx.toolchain, req_path, ctx), budget=budget),
+        runner.run(spec, budget=budget),
         non_zero=Incomplete("checker_crashed"),
     )
     if failed is not None:

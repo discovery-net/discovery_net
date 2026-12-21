@@ -50,7 +50,10 @@ from discovery_net.verification_v2.checking.backends import (  # noqa: E402
     CheckedBundle,
     CheckRequest,
 )
-from discovery_net.verification_v2.lean import LeanArtifactChecker, LeanCheckerConfig  # noqa: E402
+from discovery_net.verification_v2.lean import (  # noqa: E402
+    LeanArtifactChecker,
+    LeanCheckerConfig,
+)
 from discovery_net.verification_v2.lean._bundle import (  # noqa: E402
     BundleFileInput,
     BundleMetadata,
@@ -66,7 +69,9 @@ from discovery_net.verification_v2.lean._runner import (  # noqa: E402
     _ProcessExited,
     _ProcessOutcome,
     _ProcessOutputExceeded,
+    _ProcessSandboxUnavailable,
     _ProcessSpec,
+    _ProcessTimedOut,
 )
 from discovery_net.verification_v2.lean._toolchain import (  # noqa: E402
     _DiscoveredLean,
@@ -188,6 +193,11 @@ class LiveLeanSummary:
     compile_median_ms: float
     replay_median_ms: float
     speedup: float
+    sandbox_policy_tag: str
+    sandbox_probe_ms: float
+    sandboxed_compile_median_ms: float
+    sandboxed_replay_median_ms: float
+    sandboxed_speedup: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,8 +425,9 @@ class _BombMockRunner:
     def policy_tag(self) -> bytes:
         return b"bench-bomb-v1"
 
-    def is_available(self) -> bool:
-        return True
+    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | _ProcessTimedOut | None:
+        budget.check()
+        return None
 
     def run(self, _spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         budget.charge(1)
@@ -435,8 +446,9 @@ class _ReplayMockRunner:
     def policy_tag(self) -> bytes:
         return b"bench-replay-v1"
 
-    def is_available(self) -> bool:
-        return True
+    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | _ProcessTimedOut | None:
+        budget.check()
+        return None
 
     def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
         budget.charge(1)
@@ -623,31 +635,60 @@ def _prepare_live_proof_request(checker: LeanArtifactChecker) -> CheckRequest:
     )
 
 
+def _measure_live_pair(
+    checker: LeanArtifactChecker, p_req: CheckRequest, trials: int
+) -> tuple[float, float, float]:
+    comp_ms: list[float] = []
+    rep_ms: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter_ns()
+        p_res = checker.compile_and_check(p_req, budget=_budget())
+        comp_ms.append((time.perf_counter_ns() - t0) / _NS_PER_MS)
+        assert isinstance(p_res, CheckedBundle)
+        t1 = time.perf_counter_ns()
+        r_res = checker.replay(p_req, p_res.bundle, budget=_budget())
+        rep_ms.append((time.perf_counter_ns() - t1) / _NS_PER_MS)
+        assert r_res == p_res.checked
+    c_med, r_med = statistics.median(comp_ms), statistics.median(rep_ms)
+    return round(c_med, 3), round(r_med, 3), round(c_med / r_med if r_med > 0.0 else 0.0, 2)
+
+
 def _run_live_lean_benchmark(trials: int) -> LiveLeanSummary:
     lean_bin = _find_pinned_lean_436()
     if lean_bin is None:
         raise RuntimeError("Pinned Lean 4.36.0 toolchain not found for --live-lean")
-    cfg = LeanCheckerConfig(lean_binary=lean_bin, allow_unsandboxed=True, timeout_seconds=30.0)
-    comp_ms: list[float] = []
-    rep_ms: list[float] = []
-    with LeanArtifactChecker(cfg) as checker:
+    unsandboxed_cfg = LeanCheckerConfig(
+        lean_binary=lean_bin, allow_unsandboxed=True, timeout_seconds=30.0
+    )
+    with LeanArtifactChecker(unsandboxed_cfg) as checker:
         p_req = _prepare_live_proof_request(checker)
-        for _ in range(trials):
-            t0 = time.perf_counter_ns()
-            p_res = checker.compile_and_check(p_req, budget=_budget())
-            comp_ms.append((time.perf_counter_ns() - t0) / _NS_PER_MS)
-            assert isinstance(p_res, CheckedBundle)
-            t1 = time.perf_counter_ns()
-            r_res = checker.replay(p_req, p_res.bundle, budget=_budget())
-            rep_ms.append((time.perf_counter_ns() - t1) / _NS_PER_MS)
-            assert r_res == p_res.checked
-    c_med, r_med = statistics.median(comp_ms), statistics.median(rep_ms)
+        c_med, r_med, speedup = _measure_live_pair(checker, p_req, trials)
+    sandboxed_cfg = LeanCheckerConfig(lean_binary=lean_bin, timeout_seconds=30.0)
+    with LeanArtifactChecker(sandboxed_cfg) as sb_checker:
+        t_probe = time.perf_counter_ns()
+        probe_err = sb_checker._runner.probe(budget=_budget())
+        if probe_err is not None:
+            hint = (
+                " (set DISCOVERY_NET_CGROUP_ROOT to a delegated cgroup v2 directory on Linux)"
+                if sys.platform.startswith("linux")
+                else ""
+            )
+            raise RuntimeError(f"Sandboxed --live-lean probe failed: {probe_err}{hint}")
+        probe_ms = round((time.perf_counter_ns() - t_probe) / _NS_PER_MS, 3)
+        sb_req = _prepare_live_proof_request(sb_checker)
+        sc_med, sr_med, s_speedup = _measure_live_pair(sb_checker, sb_req, trials)
+        tag = sb_checker._runner.policy_tag.decode("ascii", errors="replace")
     return LiveLeanSummary(
         lean_binary=lean_bin,
         trials=trials,
-        compile_median_ms=round(c_med, 3),
-        replay_median_ms=round(r_med, 3),
-        speedup=round(c_med / r_med if r_med > 0.0 else 0.0, 2),
+        compile_median_ms=c_med,
+        replay_median_ms=r_med,
+        speedup=speedup,
+        sandbox_policy_tag=tag,
+        sandbox_probe_ms=probe_ms,
+        sandboxed_compile_median_ms=sc_med,
+        sandboxed_replay_median_ms=sr_med,
+        sandboxed_speedup=s_speedup,
     )
 
 
@@ -791,6 +832,11 @@ def _report_to_dict(report: BenchmarkReport) -> dict[str, object]:
             "compile_median_ms": report.live_lean.compile_median_ms,
             "replay_median_ms": report.live_lean.replay_median_ms,
             "speedup": report.live_lean.speedup,
+            "sandbox_policy_tag": report.live_lean.sandbox_policy_tag,
+            "sandbox_probe_ms": report.live_lean.sandbox_probe_ms,
+            "sandboxed_compile_median_ms": report.live_lean.sandboxed_compile_median_ms,
+            "sandboxed_replay_median_ms": report.live_lean.sandboxed_replay_median_ms,
+            "sandboxed_speedup": report.live_lean.sandboxed_speedup,
         }
     return payload
 
@@ -916,10 +962,14 @@ def run_benchmark(args: argparse.Namespace) -> int:
     if settings.live_lean:
         live_summary = _run_live_lean_benchmark(min(settings.trials, 5))
         print(
-            f"\nLive Lean 4.36.0 ({live_summary.trials} trials): "
-            f"compile_and_check={live_summary.compile_median_ms:.1f} ms | "
+            f"\nLive Lean 4.36.0 ({live_summary.trials} trials):\n"
+            f"  unsandboxed: compile_and_check={live_summary.compile_median_ms:.1f} ms | "
             f"replay={live_summary.replay_median_ms:.1f} ms | "
-            f"speedup={live_summary.speedup:.2f}x",
+            f"speedup={live_summary.speedup:.2f}x\n"
+            f"  {live_summary.sandbox_policy_tag}: probe={live_summary.sandbox_probe_ms:.1f} ms | "
+            f"compile_and_check={live_summary.sandboxed_compile_median_ms:.1f} ms | "
+            f"replay={live_summary.sandboxed_replay_median_ms:.1f} ms | "
+            f"speedup={live_summary.sandboxed_speedup:.2f}x",
             flush=True,
         )
     if settings.out is not None:

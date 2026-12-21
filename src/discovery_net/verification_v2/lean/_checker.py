@@ -25,7 +25,8 @@ from ._pipeline import (
     stage_decoded_self,
 )
 from ._request import _ValidatedRequest, validate_request, verify_bundle_metadata
-from ._runner import _UNAVAILABLE_RUNNER, _BoundedSubprocessRunner, _ProcessRunner
+from ._runner import _ProcessRunner, _ProcessTimedOut
+from ._sandbox import select_default_runner
 from ._toolchain import (
     _ToolchainError,
     _ToolchainInfo,
@@ -69,7 +70,7 @@ class LeanArtifactChecker:
         self._runner: _ProcessRunner = (
             _runner
             if _runner is not None
-            else (_BoundedSubprocessRunner() if config.allow_unsandboxed else _UNAVAILABLE_RUNNER)
+            else select_default_runner(config, workspace_base=_workspace_base)
         )
         checker_source = load_checker_source()
         self._policy_fingerprint = compute_policy_fingerprint(
@@ -107,8 +108,11 @@ class LeanArtifactChecker:
             raise RuntimeError("LeanArtifactChecker is closed")
         budget.check()
         budget.charge(1)
-        if not self._runner.is_available():
-            return Incomplete("sandbox_unavailable")
+        probe_err = self._runner.probe(budget=budget)
+        if probe_err is not None:
+            return Incomplete(
+                "timeout" if isinstance(probe_err, _ProcessTimedOut) else "sandbox_unavailable"
+            )
         try:
             self._toolchain.ensure(budget)
         except _ToolchainError as err:
@@ -143,8 +147,11 @@ class LeanArtifactChecker:
         validated = validate_request(request, budget=budget)
         if isinstance(validated, Rejected):
             return validated
-        if not self._runner.is_available():
-            return Incomplete("sandbox_unavailable")
+        probe_err = self._runner.probe(budget=budget)
+        if probe_err is not None:
+            return Incomplete(
+                "timeout" if isinstance(probe_err, _ProcessTimedOut) else "sandbox_unavailable"
+            )
         return validated
 
     def _ensure_toolchain(
