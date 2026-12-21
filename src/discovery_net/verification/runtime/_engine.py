@@ -6,10 +6,11 @@ guards, and idempotent non-blocking ``close()``.
 """
 
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from threading import Condition, Lock, get_ident
 from time import monotonic
 from types import TracebackType
-from typing import Protocol
+from typing import Protocol, Self
 
 from ..budget import Budget, BudgetExceeded, Limits
 from ..checking.backends import ArtifactChecker, CheckStore
@@ -20,12 +21,21 @@ from ._validation import (
     DerivationOutcome,
     InvalidRequest,
     LimitExceeded,
+    VerificationObserver,
     VerificationOutcome,
     limit_from_budget,
     validate_derivation,
     validate_mode,
     validate_request,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _EngineDeps:
+    checker: ArtifactChecker
+    store: CheckStore
+    attempt_limits: Limits | None
+    observer: VerificationObserver | None
 
 
 def _tighten_limits(base: Limits, override: Limits | None) -> Limits:
@@ -93,13 +103,33 @@ class Verifier(Protocol):
 class Engine(Protocol):
     """Long-lived verification runtime managing exclusive execution and cleanup.
 
-    Enter ``operation()`` to obtain a scoped ``Verifier`` backed by an exclusive
-    execution slot and a shared resource budget. Call ``close()`` when finished
-    to release held resources.
+    Use as a context manager (``with engine:``) or call ``close()`` when
+    finished to release held resources. Enter ``operation()`` to obtain a
+    scoped ``Verifier`` backed by an exclusive execution slot and a shared
+    resource budget.
     """
+
+    def __enter__(self) -> Self:
+        """Returns this open engine for scoped ``with`` management."""
+        ...
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc_value: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        """Closes the engine on context exit."""
+        ...
 
     def operation(self, *, limits: Limits | None = ...) -> AbstractContextManager[Verifier]:
         """Opens an exclusive verification scope yielding a ``Verifier``.
+
+        If waiting for the exclusive execution slot exceeds the operation
+        deadline, entry does not raise; it yields a scoped verifier whose
+        ``verify()`` and ``verify_derivation()`` calls return
+        ``LimitExceeded(stage='admission', scope='operation', cause='deadline')``
+        until scope exit.
 
         Args:
             limits: Optional tighter ceilings than the engine's defaults.
@@ -157,28 +187,11 @@ class _AdmissionDeniedVerifier:
 class _ActiveVerifier:
     """Serialized verifier backed by an acquired operation slot and budget."""
 
-    __slots__ = (
-        "_active",
-        "_attempt_limits",
-        "_call_cond",
-        "_caller_tid",
-        "_checker",
-        "_op_budget",
-        "_store",
-    )
+    __slots__ = ("_active", "_call_cond", "_caller_tid", "_deps", "_op_budget")
 
-    def __init__(
-        self,
-        *,
-        checker: ArtifactChecker,
-        store: CheckStore,
-        op_budget: Budget,
-        attempt_limits: Limits | None,
-    ) -> None:
-        self._checker = checker
-        self._store = store
+    def __init__(self, *, deps: _EngineDeps, op_budget: Budget) -> None:
+        self._deps = deps
         self._op_budget = op_budget
-        self._attempt_limits = attempt_limits
         self._call_cond = Condition(Lock())
         self._active = True
         self._caller_tid: int | None = None
@@ -237,11 +250,12 @@ class _ActiveVerifier:
             env = CallEnv(
                 request=request,
                 validated=validated,
-                checker=self._checker,
-                store=self._store,
+                checker=self._deps.checker,
+                store=self._deps.store,
                 budget=call_budget,
                 mode=mode,
-                attempt_limits=self._attempt_limits,
+                attempt_limits=self._deps.attempt_limits,
+                observer=self._deps.observer,
             )
             return run_verify(env)
         finally:
@@ -267,11 +281,12 @@ class _ActiveVerifier:
         env = CallEnv(
             request=request,
             validated=req_val,
-            checker=self._checker,
-            store=self._store,
+            checker=self._deps.checker,
+            store=self._deps.store,
             budget=call_budget,
             mode=mode,
-            attempt_limits=self._attempt_limits,
+            attempt_limits=self._deps.attempt_limits,
+            observer=self._deps.observer,
         )
         return run_verify_derivation(env, derivation, der_val)
 
@@ -336,19 +351,13 @@ class LocalEngine:
     """In-process sequential ``Engine`` wiring planning, checking, evaluation, and storage.
 
     Manages an exclusive execution slot with deadline-bounded admission wait,
-    cumulative per-operation budgets, optional per-attempt probe ceilings, and
-    a shared ``CheckStore``.
+    cumulative per-operation budgets, optional per-attempt probe ceilings, an
+    optional ``VerificationObserver``, and a shared ``CheckStore``. Use as a
+    context manager (``with LocalEngine(...) as engine:``) or call ``close()``
+    explicitly when done.
     """
 
-    __slots__ = (
-        "_attempt_limits",
-        "_checker",
-        "_closed",
-        "_cond",
-        "_holder_tid",
-        "_limits",
-        "_store",
-    )
+    __slots__ = ("_closed", "_cond", "_deps", "_holder_tid", "_limits")
 
     def __init__(
         self,
@@ -357,30 +366,57 @@ class LocalEngine:
         limits: Limits,
         store: CheckStore | None = None,
         attempt_limits: Limits | None = None,
+        observer: VerificationObserver | None = None,
     ) -> None:
         """Initializes an engine bound to ``checker`` and default operation ``limits``.
 
-        The caller retains ownership of ``checker``'s lifecycle; ``close()`` does
-        not close ``checker``.
+        The caller retains ownership of both ``checker`` and ``store``
+        lifecycles; ``close()`` and context exit do not close ``checker`` or
+        ``store``.
 
         Args:
             checker: Backend verifying individual bound artifacts.
             limits: Default resource ceilings for each operation.
             store: Optional shared check store (defaults to a fresh ``MemoryCheckStore``).
             attempt_limits: Optional tighter ceilings applied to each optional candidate probe.
+            observer: Optional read-only observer notified of every recorded ``Observation``.
 
         Raises:
             ValueError: If ``checker.policy_fingerprint`` is empty.
         """
         if not checker.policy_fingerprint:
             raise ValueError("checker.policy_fingerprint must be non-empty")
-        self._checker = checker
+        resolved_store: CheckStore = MemoryCheckStore() if store is None else store
+        self._deps = _EngineDeps(
+            checker=checker,
+            store=resolved_store,
+            attempt_limits=attempt_limits,
+            observer=observer,
+        )
         self._limits = limits
-        self._store: CheckStore = MemoryCheckStore() if store is None else store
-        self._attempt_limits = attempt_limits
         self._cond = Condition(Lock())
         self._closed = False
         self._holder_tid: int | None = None
+
+    def __enter__(self) -> Self:
+        """Returns this open engine for scoped ``with`` management.
+
+        Raises:
+            RuntimeError: If the engine is already closed.
+        """
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("engine is closed")
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc_value: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        """Closes the engine on context exit without closing ``checker`` or ``store``."""
+        self.close()
 
     def _wait_for_slot_locked(self, tid: int, deadline: float) -> bool:
         if self._closed:
@@ -413,12 +449,7 @@ class LocalEngine:
             acquired = self._wait_for_slot_locked(tid, deadline)
         if not acquired:
             return _AdmissionDeniedVerifier(), None
-        verifier = _ActiveVerifier(
-            checker=self._checker,
-            store=self._store,
-            op_budget=op_budget,
-            attempt_limits=self._attempt_limits,
-        )
+        verifier = _ActiveVerifier(deps=self._deps, op_budget=op_budget)
         return verifier, tid
 
     def _release(self, tid: int) -> None:
@@ -428,13 +459,20 @@ class LocalEngine:
                 self._cond.notify_all()
 
     def operation(self, *, limits: Limits | None = None) -> AbstractContextManager[Verifier]:
-        """Opens an exclusive verification scope yielding a scoped ``Verifier``."""
+        """Opens an exclusive verification scope yielding a scoped ``Verifier``.
+
+        If waiting for the exclusive execution slot exceeds the operation
+        deadline, entry does not raise; it yields a scoped verifier whose
+        ``verify()`` and ``verify_derivation()`` calls return
+        ``LimitExceeded(stage='admission', scope='operation', cause='deadline')``
+        until scope exit.
+        """
         return _OperationScope(self, limits)
 
     def close(self) -> None:
         """Prevents new operations from starting without interrupting an active call.
 
-        Does not close the injected ``checker``; callers own checker cleanup.
+        Does not close the injected ``checker`` or ``store``; callers own their cleanup.
         """
         with self._cond:
             self._closed = True

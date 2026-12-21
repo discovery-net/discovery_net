@@ -171,7 +171,7 @@ def _add_query_command(
     query.add_argument(
         "--ledger-path",
         required=True,
-        type=Path,
+        type=_non_empty_path,
         help="path to the local SQLite artifact ledger",
     )
     queries = query.add_subparsers(dest="query", required=True)
@@ -213,7 +213,7 @@ def _add_graphql_command(
     graphql.add_argument(
         "--ledger-path",
         required=True,
-        type=Path,
+        type=_non_empty_path,
         help="path to the local SQLite artifact ledger",
     )
     graphql.add_argument("--variables", help="GraphQL variables as a JSON object")
@@ -232,13 +232,15 @@ def _add_verify_command(
         help="verify a Lean 4 contribution in a local ledger",
         description="Deterministically verify a committed Lean 4 contribution and its assumptions.",
     )
-    verify.add_argument("--ledger-path", required=True, type=Path, help="local SQLite ledger path")
+    verify.add_argument(
+        "--ledger-path", required=True, type=_non_empty_path, help="local SQLite ledger path"
+    )
     verify.add_argument(
         "--lean-binary", default="lean", help="path to the local Lean 4 executable (default: lean)"
     )
     verify.add_argument(
         "--mathlib-root",
-        type=Path,
+        type=_non_empty_path,
         help="trusted local checkout of the pinned Mathlib release with compiled Lake cache",
     )
     _add_verify_runtime_arguments(verify)
@@ -260,9 +262,18 @@ def _add_verify_runtime_arguments(verify: argparse.ArgumentParser) -> None:
     )
     verify.add_argument(
         "--cache-dir",
-        type=Path,
+        type=_non_empty_path,
         default=None,
         help="persistent disk cache directory for verified check bundles",
+    )
+    verify.add_argument(
+        "--cgroup-root",
+        type=_non_empty_path,
+        default=None,
+        help=(
+            "delegated Linux cgroup v2 directory for Lean sandboxing "
+            "(defaults to DISCOVERY_NET_CGROUP_ROOT; ignored on macOS)"
+        ),
     )
     verify.add_argument(
         "--mode",
@@ -346,7 +357,7 @@ def _add_submission_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--private-key",
         required=True,
-        type=Path,
+        type=_non_empty_path,
         help="path to an unencrypted Ed25519 PEM private key",
     )
     parser.add_argument(
@@ -380,6 +391,12 @@ def _add_contribution_traversal_arguments(parser: argparse.ArgumentParser) -> No
         choices=tuple(ContributionKind),
         help="only return contributions of this kind",
     )
+
+
+def _non_empty_path(value: str) -> Path:
+    if not value.strip() or "\x00" in value:
+        raise argparse.ArgumentTypeError("path must be a non-blank string without NUL bytes")
+    return Path(value)
 
 
 def _artifact_reference(value: str) -> ArtifactRef:

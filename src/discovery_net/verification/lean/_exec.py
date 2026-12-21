@@ -8,6 +8,7 @@ descendant reaping.
 """
 
 import contextlib
+import logging
 import os
 import selectors
 import signal
@@ -19,9 +20,11 @@ from pathlib import Path
 from typing import Final
 
 from ..budget import Budget
+from ._diagnostics import sanitize_log_detail
 from ._os_limits import (
     _CgroupV2Scope,
     _RlimitBounds,
+    _RssProbeError,
     apply_linux_prlimits,
     disk_quota_exceeded,
     macos_pgid_rss_bytes,
@@ -41,10 +44,12 @@ from ._runner import (
     _ProcessTimedOut,
 )
 
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 _MAX_RETAINED_STREAM_BYTES: Final[int] = 64 * 1024
 _READ_CHUNK_BYTES: Final[int] = 64 * 1024
 _POLL_SLICE_SECONDS: Final[float] = 0.05
 _REAP_WAIT_SECONDS: Final[float] = 5.0
+_MAX_PS_CONSECUTIVE_ERRORS: Final[int] = 3
 _BARRIER_SCRIPT: Final[str] = (
     "import os, sys\n"
     "fd = int(sys.argv[1])\n"
@@ -107,6 +112,7 @@ class _DrainState:
     disk_exceeded: bool = False
     last_rss_check: float = 0.0
     last_disk_check: float = 0.0
+    ps_error_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +222,26 @@ def _check_macos_rss(ctx: _RunContext) -> bool:
     if (now - ctx.state.last_rss_check) < _POLL_SLICE_SECONDS:
         return False
     ctx.state.last_rss_check = now
-    return macos_pgid_rss_bytes(ctx.proc.pid) > limit
+    rss = macos_pgid_rss_bytes(ctx.proc.pid)
+    match rss:
+        case _RssProbeError(detail=detail):
+            _LOGGER.warning(
+                "macOS RSS probe error for pgid %d: %s",
+                ctx.proc.pid,
+                sanitize_log_detail(detail),
+            )
+            ctx.state.ps_error_count += 1
+            if ctx.state.ps_error_count >= _MAX_PS_CONSECUTIVE_ERRORS:
+                _LOGGER.warning(
+                    "macOS RSS probe failed %d consecutive times for pgid %d; failing closed",
+                    ctx.state.ps_error_count,
+                    ctx.proc.pid,
+                )
+                return True
+            return False
+        case int():
+            ctx.state.ps_error_count = 0
+            return rss > limit
 
 
 def _check_disk_quota(ctx: _RunContext) -> bool:

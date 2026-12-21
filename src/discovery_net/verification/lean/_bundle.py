@@ -8,7 +8,9 @@ Performs zero filesystem I/O and spawns zero subprocesses.
 
 import json
 import struct
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Final, NoReturn
 
 from ..budget import Budget
@@ -116,15 +118,19 @@ class DecodedBundle:
 
     manifest: BundleManifest
     _raw: bytes
+    _by_kind_and_module: Mapping[tuple[BundleFileKind, str], BundleFileEntry] = field(
+        init=False, repr=False, compare=False, hash=False
+    )
+
+    def __post_init__(self) -> None:
+        index = {(entry.kind, entry.module): entry for entry in self.manifest.files}
+        object.__setattr__(self, "_by_kind_and_module", MappingProxyType(index))
 
     def payload_view(self, entry: BundleFileEntry) -> memoryview:
         return memoryview(self._raw)[entry.offset : entry.offset + entry.size]
 
     def entry_for(self, kind: BundleFileKind, module: str) -> BundleFileEntry | None:
-        for entry in self.manifest.files:
-            if entry.kind == kind and entry.module == module:
-                return entry
-        return None
+        return self._by_kind_and_module.get((kind, module))
 
 
 def _is_hex_digest(text: str) -> bool:
@@ -299,7 +305,7 @@ class _ManifestValidator:
             raise BundleError("corrupt_bundle")
         if size > self._max_olean_bytes:
             raise BundleError("olean_size_limit")
-        if kind in {"self_olean", "sealed_olean"} and size < MIN_OLEAN_BYTES:
+        if size < MIN_OLEAN_BYTES:
             raise BundleError("corrupt_bundle")
         return BundleFileEntry(kind, module, rel_path, size, sha_hex, offset)
 
@@ -347,7 +353,7 @@ def decode_bundle(
     view = memoryview(raw)
     for entry in manifest.files:
         chunk = view[entry.offset : entry.offset + entry.size]
-        if entry.kind in {"self_olean", "sealed_olean"} and not is_valid_olean_header(chunk):
+        if not is_valid_olean_header(chunk):
             raise BundleError("corrupt_bundle")
         if stream_sha256(chunk, budget) != entry.sha256:
             raise BundleError("corrupt_bundle")
@@ -369,7 +375,7 @@ def _prepare_encode_entries(
         size = len(item.data)
         if size > max_olean_bytes:
             raise BundleError("olean_size_limit")
-        if item.kind in {"self_olean", "sealed_olean"} and not is_valid_olean_header(item.data):
+        if not is_valid_olean_header(item.data):
             raise BundleError("corrupt_bundle")
         sha_hex = stream_sha256(memoryview(item.data), budget)
         entries.append(

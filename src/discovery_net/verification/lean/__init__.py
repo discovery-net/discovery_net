@@ -13,9 +13,10 @@ development or tests.
 """
 
 from ._checker import LeanArtifactChecker
-from ._config import LeanCheckerConfig, SandboxConfig
+from ._config import DEFAULT_MATHLIB_VERSION, LeanCheckerConfig, SandboxConfig
 
 __all__ = [
+    "DEFAULT_MATHLIB_VERSION",
     "LeanArtifactChecker",
     "LeanCheckerConfig",
     "SandboxConfig",

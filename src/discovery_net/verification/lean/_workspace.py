@@ -8,6 +8,7 @@ helpers, and ``O_NOFOLLOW`` / ``O_NONBLOCK`` regular-file readers.
 """
 
 import contextlib
+import errno
 import hashlib
 import os
 import shutil
@@ -23,6 +24,7 @@ from ._paths import is_valid_olean_header
 
 _STREAM_CHUNK_BYTES: Final[int] = 64 * 1024
 _MAX_TYPE_REPR_BYTES: Final[int] = 64 * 1024 * 1024
+_O_DIRECTORY: Final[int] = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK: Final[int] = getattr(os, "O_NONBLOCK", 0)
 
@@ -122,15 +124,21 @@ def make_private_tempdir(prefix: str, *, base_dir: Path | None = None) -> Path:
     return root
 
 
+def _write_all(fd: int, view: memoryview) -> None:
+    written = 0
+    while written < len(view):
+        chunk = os.write(fd, view[written:])
+        if chunk <= 0:
+            raise OSError(errno.EIO, "os.write returned non-positive byte count")
+        written += chunk
+
+
 def write_new_file(path: Path, data: bytes | memoryview) -> None:
     """Writes ``data`` to a brand-new ``0o600`` regular file using ``O_EXCL | O_NOFOLLOW``."""
     make_private_dir(path.parent)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
     try:
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
+        _write_all(fd, memoryview(data))
     finally:
         os.close(fd)
 
@@ -182,14 +190,70 @@ def cleanup_owned_dir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _open_regular_nofollow(path: Path, root_dir: Path) -> tuple[int, int]:
+def _strip_root_prefix(abs_path: Path, abs_root: Path, root_real: Path) -> tuple[str, ...] | None:
+    if abs_path.is_relative_to(abs_root):
+        return abs_path.relative_to(abs_root).parts
+    if abs_path.is_relative_to(root_real):
+        return abs_path.relative_to(root_real).parts
+    for parent in reversed(abs_path.parents):
+        try:
+            matched = os.path.samefile(parent, root_real)
+        except OSError:
+            continue
+        if matched:
+            return abs_path.relative_to(parent).parts
+    return None
+
+
+def _validated_rel_parts(path: Path, root_dir: Path) -> tuple[Path, tuple[str, ...]]:
+    if ".." in path.parts:
+        raise _UntrustedFileError("invalid_module", is_limit=False)
     try:
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+        root_real = root_dir.resolve(strict=True)
+    except (OSError, RuntimeError) as err:
+        raise _UntrustedFileError("invalid_module", is_limit=False) from err
+    abs_path = Path(os.path.abspath(path))
+    parts = _strip_root_prefix(abs_path, Path(os.path.abspath(root_dir)), root_real)
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise _UntrustedFileError("invalid_module", is_limit=False)
+    return root_real, parts
+
+
+def _open_via_dir_fds(root_real: Path, parts: tuple[str, ...]) -> int:
+    dir_fd = os.open(root_real, os.O_RDONLY | _O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dir_fd)
+            old_fd = dir_fd
+            dir_fd = next_fd
+            os.close(old_fd)
+        return os.open(parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _open_nofollow_fallback(root_real: Path, parts: tuple[str, ...]) -> int:
+    cur = root_real
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise _UntrustedFileError("invalid_module", is_limit=False)
+    return os.open(cur / parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+
+
+def _open_regular_nofollow(path: Path, root_dir: Path) -> tuple[int, int]:
+    root_real, parts = _validated_rel_parts(path, root_dir)
+    try:
+        fd = (
+            _open_via_dir_fds(root_real, parts)
+            if os.open in os.supports_dir_fd
+            else _open_nofollow_fallback(root_real, parts)
+        )
     except OSError as err:
         raise _UntrustedFileError("invalid_module", is_limit=False) from err
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or not path.resolve().is_relative_to(root_dir.resolve()):
+        if not stat.S_ISREG(st.st_mode):
             raise _UntrustedFileError("invalid_module", is_limit=False)
     except BaseException:
         os.close(fd)

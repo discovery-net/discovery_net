@@ -327,7 +327,7 @@ def test_module_public_exports_and_boundaries() -> None:
     assert models.__all__ == EXPECTED_EXPORTS
     assert models.__all__ == sorted(models.__all__)
 
-    stdlib_imports = {"dataclass", "Literal", "NewType"}
+    stdlib_imports = {"dataclass", "Literal", "NewType", "Self"}
     public_names = {
         name for name in vars(models) if not name.startswith("__") and name not in stdlib_imports
     }
@@ -853,6 +853,15 @@ def test_models_imports_are_stdlib_only_ast() -> None:
             imported_roots.add(node.module.split(".")[0])
 
     assert imported_roots == {"dataclasses", "typing"}
+
+
+def test_source_from_text_encodes_utf8_and_preserves_line_endings() -> None:
+    text = "def \u03b1 : Nat := 1\r\ntheorem t : \u03b1 = 1 := rfl\n"
+    src = Source.from_text("Demo/Main.lean", text)
+    assert src == Source(path="Demo/Main.lean", content=text.encode("utf-8"))
+    assert src.content == b"def \xce\xb1 : Nat := 1\r\ntheorem t : \xce\xb1 = 1 := rfl\n"
+    with pytest.raises(UnicodeEncodeError):
+        Source.from_text("Bad.lean", "\ud800")
 
 
 def test_models_loads_isolated_without_site_packages_or_host_imports() -> None:

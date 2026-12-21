@@ -23,13 +23,15 @@ from .._lean_syntax import HeaderError, extract_imports
 from ..budget import Budget
 from ..models import Incomplete, Source
 from ._exec import _DEFAULT_HOST_RUNNER
+from ._mathlib_specs import MATHLIB_SPECS as MATHLIB_SPECS
+from ._mathlib_specs import PinnedMathlibSpec as PinnedMathlibSpec
+from ._mathlib_specs import resolve_mathlib_spec as resolve_mathlib_spec
 from ._paths import (
     MAX_MANIFEST_BYTES,
     folded_module_name,
     has_valid_module_segments,
     is_clean_text,
     module_to_rel_path,
-    normalize_toolchain_version,
     parse_bounded_json_int,
 )
 from ._runner import (
@@ -41,52 +43,6 @@ from ._runner import (
 from ._workspace import _UntrustedFileError, read_untrusted_file_nofollow
 
 type _MathlibCause = Literal["mathlib_unavailable", "timeout"]
-
-
-@dataclass(frozen=True, slots=True)
-class PinnedMathlibSpec:
-    """Pinned Git revision and deterministic reserved module roots for one Lean version."""
-
-    revision: str
-    reserved_roots: frozenset[str]
-
-
-MATHLIB_SPECS: Final[dict[str, PinnedMathlibSpec]] = {
-    "4.36.0": PinnedMathlibSpec(
-        revision="fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
-        reserved_roots=frozenset(
-            {
-                # mathlib4@fc4f59e5 lakefile.lean lean_libs:
-                "mathlib",
-                "cache",
-                "mathlibtest",
-                "archive",
-                "counterexamples",
-                "wanted",
-                "docs",
-                # Pinned Lake dependency lean_libs (incl. roots differing from manifest names):
-                "batteries",
-                "batteriestest",
-                "qq",
-                "quote4",
-                "qqtest",
-                "aesop",
-                "aesoptest",
-                "proofwidgets",
-                "importgraph",
-                "importgraphlake",
-                "importgraphtest",
-                "leansearchclient",
-                "leansearchclienttest",
-                "plausible",
-                "plausibletest",
-                "cli",
-                "clitest",
-                "test",
-            }
-        ),
-    ),
-}
 
 _GIT_TIMEOUT_SECONDS: Final[float] = 10.0
 _GIT_MAX_OUTPUT_BYTES: Final[int] = 64 * 1024
@@ -254,17 +210,6 @@ class MathlibInstallation:
         pinned = tuple(dep for dep in imports if self._locate_package(dep) is not None)
         self._memo.put(module, pinned)
         return pinned
-
-
-def resolve_mathlib_spec(
-    version: str, specs: Mapping[str, PinnedMathlibSpec] = MATHLIB_SPECS
-) -> tuple[str, PinnedMathlibSpec]:
-    """Resolves a Lean version string to its normalized key and ``PinnedMathlibSpec``."""
-    norm = normalize_toolchain_version(version)
-    spec = specs.get(norm)
-    if spec is None:
-        raise ValueError(f"unsupported mathlib_version: {version!r}")
-    return norm, spec
 
 
 def _exact_entry(directory: Path, name: str, *, expect_dir: bool) -> bool:

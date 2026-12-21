@@ -1,6 +1,7 @@
 """Unit, mock, and live pinned-Mathlib tests for ``verification.lean``."""
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -1083,6 +1084,26 @@ def test_pinned_library_local_engine_missing_mathlib_is_unverifiable_including_r
         )
     assert r1 == AssessmentResult(AssessmentStatus.UNVERIFIABLE, (), ())
     assert r2 == AssessmentResult(AssessmentStatus.UNVERIFIABLE, (), ())
+
+
+def test_pinned_library_mathlib_unavailable_logs_actionable_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    chk = LeanArtifactChecker(
+        LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=None),
+        _runner=_SpyProcessRunner(),
+        _workspace_base=tmp_path,
+        _toolchain_info=_mock_toolchain(tmp_path, mathlib=None),
+    )
+    with caplog.at_level(logging.WARNING):
+        res = chk.compile_and_check(
+            _defn_req("NeedMathlib.lean", "import Mathlib.Data.Nat.Prime.Basic\ndef x := 1\n"),
+            budget=_budget(),
+        )
+    assert res == Incomplete("mathlib_unavailable")
+    assert any(
+        "mathlib_unavailable" in r.message and "mathlib_root" in r.message for r in caplog.records
+    )
 
 
 # ---------------------------------------------------------------------------

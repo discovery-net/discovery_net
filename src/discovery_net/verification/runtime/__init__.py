@@ -19,6 +19,7 @@ from ._validation import (
     LimitExceeded,
     LimitScope,
     LimitStage,
+    VerificationObserver,
     VerificationOutcome,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
     "LimitScope",
     "LimitStage",
     "LocalEngine",
+    "VerificationObserver",
     "VerificationOutcome",
     "Verifier",
 ]

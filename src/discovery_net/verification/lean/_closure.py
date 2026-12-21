@@ -308,6 +308,7 @@ class _ClosureBuilder:
     def _expand_dep(
         self, frame: _DepFrame, visit_state: dict[str, _Visit], stack: list[_DepFrame]
     ) -> None:
+        self._budget.charge(1)
         expected = _ALLOWED_ROLES[frame.role]
         state = visit_state.get(frame.inst_hex)
         if state is _Visit.DONE:
@@ -333,6 +334,7 @@ class _ClosureBuilder:
         while stack:
             frame = stack.pop()
             if frame.expanded:
+                self._budget.charge(1)
                 visit_state[frame.inst_hex] = _Visit.DONE
                 _stage_modules(
                     self._decoded[frame.inst_hex],
@@ -355,6 +357,7 @@ class _ClosureBuilder:
         while stack:
             frame = stack.pop()
             if frame.expanded:
+                self._budget.charge(1)
                 visit_state[frame.inst_hex] = _Visit.DONE
                 _stage_modules(
                     self._decoded[frame.inst_hex],

@@ -1,60 +1,59 @@
-"""Boundary observers, lifecycle wiring, and CLI runner for ``verification``.
+"""Lifecycle wiring and CLI verification runner for ``verification``.
 
-Wraps ``ArtifactChecker`` and ``CheckStore`` with zero-pollution boundary
-observers (including a P0 ``Dispute`` and conflict ``CRITICAL`` logger), runs
-eager toolchain warm-up, and enforces deterministic drain-then-close teardown
-under ``allow_unsandboxed=False``.
+Composes deductive request slicing, zero-pollution boundary observers, eager
+toolchain warm-up, and deterministic drain-then-close teardown under
+``allow_unsandboxed=False``.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-import sys
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
-from types import TracebackType
-from typing import Final, Literal, assert_never
+from typing import Final, assert_never
 
-from discovery_net.entrypoints._verification_slice import RootMetadata, slice_request
+from discovery_net.entrypoints._verification_observers import (
+    ObservingArtifactChecker as ObservingArtifactChecker,
+)
+from discovery_net.entrypoints._verification_observers import (
+    ObservingCheckStore as ObservingCheckStore,
+)
+from discovery_net.entrypoints._verification_observers import (
+    _diagnostic_reason,
+    _log_conflicts,
+    _ObservationState,
+)
+from discovery_net.entrypoints._verification_slice import (
+    RootMetadata,
+    SliceReady,
+    slice_request,
+)
 from discovery_net.indexing import KnowledgeGraphIndex
 from discovery_net.knowledge_graph import ArtifactRef, LeanRole
 from discovery_net.verification import (
     AssessmentResult,
     AssessmentStatus,
+    Budget,
+    BudgetExceeded,
     InvalidRequest,
     LimitExceeded,
     Limits,
     LocalEngine,
     Mode,
-    Ref,
     VerificationOutcome,
     VerificationRequest,
 )
-from discovery_net.verification.budget import Budget, BudgetExceeded
-from discovery_net.verification.checking.backends import (
-    ArtifactChecker,
-    Bundle,
-    CheckedBundle,
-    CheckKey,
-    CheckRequest,
-    CheckStore,
-    CompileResult,
-    Dispute,
-    Record,
-    ReplayResult,
-)
-from discovery_net.verification.lean import LeanArtifactChecker, LeanCheckerConfig
-from discovery_net.verification.models import Checked, Incomplete, Rejected
+from discovery_net.verification.checking.backends import ArtifactChecker, CheckStore
+from discovery_net.verification.lean import LeanArtifactChecker, LeanCheckerConfig, SandboxConfig
 from discovery_net.verification.storage import DiskCheckStore, MemoryCheckStore
 
 _LOGGER: Final = logging.getLogger("discovery_net.entrypoints.verification")
 _DEFAULT_CACHE_MAX_BYTES: Final[int] = 1024 * 1024 * 1024
-_MIN_TRANSIENT_BYTES: Final[int] = 512 * 1024 * 1024
+_MIN_TRANSIENT_BYTES: Final[int] = Limits.default().transient_bytes
 _TRANSIENT_HEADROOM_BYTES: Final[int] = 64 * 1024 * 1024
-_DEFAULT_WORK_LIMIT: Final[int] = 10_000_000
 _MIN_CACHE_BUNDLE_MULTIPLIER: Final[int] = 4
 
 
@@ -69,6 +68,7 @@ class VerificationCliOptions:
     cache_dir: Path | None = None
     mode: Mode = "reuse"
     cache_max_bytes: int = _DEFAULT_CACHE_MAX_BYTES
+    cgroup_root: Path | None = None
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -79,6 +79,8 @@ class VerificationCliOptions:
                 raise ValueError(f"{name} must be a finite positive number")
         if isinstance(self.cache_max_bytes, bool) or self.cache_max_bytes <= 0:
             raise ValueError("cache_max_bytes must be a positive int")
+        if self.mode == "replay" and self.cache_dir is None:
+            raise ValueError("--mode replay requires --cache-dir")
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,160 +113,26 @@ class _EngineRunConfig:
     timings: _Timings
 
 
-@dataclass(slots=True)
-class _ObservationState:
-    """Per-run counters, sanitized diagnostic causes, and P0 dispute flag."""
-
-    root_ref: Ref
-    compile_calls: int = 0
-    replay_calls: int = 0
-    store_pins: int = 0
-    store_commits: int = 0
-    dispute_detected: bool = False
-    root_checked: bool = False
-    root_rejected: str | None = None
-    last_rejected: str | None = None
-    root_incomplete: str | None = None
-    last_incomplete: str | None = None
-
-    def observe_check(self, ref: Ref, result: CompileResult | ReplayResult) -> None:
-        match result:
-            case CheckedBundle() | Checked():
-                if ref == self.root_ref:
-                    self.root_checked = True
-            case Rejected(cause=cause):
-                self.last_rejected = cause
-                if ref == self.root_ref:
-                    self.root_rejected = cause
-            case Incomplete(cause=cause):
-                self.last_incomplete = cause
-                if ref == self.root_ref:
-                    self.root_incomplete = cause
-            case _:
-                assert_never(result)
-
-    def observe_store_entry(
-        self,
-        key: CheckKey,
-        entry: Record | Dispute | None,
-        *,
-        source: Literal["pin", "commit"],
-    ) -> None:
-        match entry:
-            case Dispute(first=first, second=second):
-                self.dispute_detected = True
-                self.last_incomplete = "disputed"
-                _LOGGER.critical(
-                    "CheckStore dispute detected during %s for key %s: first=%r second=%r",
-                    source,
-                    key.hex(),
-                    first,
-                    second,
-                    extra={
-                        "event": "check_store_dispute",
-                        "source": source,
-                        "check_key": key.hex(),
-                    },
-                )
-            case Rejected(cause=cause):
-                self.last_rejected = cause
-            case CheckedBundle() | None:
-                return
-            case _:
-                assert_never(entry)
-
-
-class _ObservingPin(AbstractContextManager[Record | Dispute | None]):
-    """Context manager wrapper observing pinned records and P0 disputes on entry."""
-
-    __slots__ = ("_inner", "_key", "_state")
-
-    def __init__(
-        self,
-        inner: AbstractContextManager[Record | Dispute | None],
-        key: CheckKey,
-        state: _ObservationState,
-    ) -> None:
-        self._inner, self._key, self._state = inner, key, state
-
-    def __enter__(self) -> Record | Dispute | None:
-        entry = self._inner.__enter__()
-        try:
-            self._state.observe_store_entry(self._key, entry, source="pin")
-        except BaseException:
-            self._inner.__exit__(*sys.exc_info())
-            raise
-        return entry
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> bool | None:
-        return self._inner.__exit__(exc_type, exc_val, exc_tb)
-
-
-class ObservingArtifactChecker:
-    """Zero-pollution ``ArtifactChecker`` observer tracking calls and sanitized causes."""
-
-    __slots__ = ("_inner", "_state")
-
-    def __init__(self, inner: ArtifactChecker, state: _ObservationState) -> None:
-        self._inner, self._state = inner, state
-
-    @property
-    def policy_fingerprint(self) -> bytes:
-        return self._inner.policy_fingerprint
-
-    def compile_and_check(self, request: CheckRequest, *, budget: Budget) -> CompileResult:
-        self._state.compile_calls += 1
-        result = self._inner.compile_and_check(request, budget=budget)
-        self._state.observe_check(request.artifact.ref, result)
-        return result
-
-    def replay(self, request: CheckRequest, bundle: Bundle, *, budget: Budget) -> ReplayResult:
-        self._state.replay_calls += 1
-        result = self._inner.replay(request, bundle, budget=budget)
-        self._state.observe_check(request.artifact.ref, result)
-        return result
-
-
-class ObservingCheckStore:
-    """Zero-pollution ``CheckStore`` observer intercepting every ``Dispute``."""
-
-    __slots__ = ("_inner", "_state")
-
-    def __init__(self, inner: CheckStore, state: _ObservationState) -> None:
-        self._inner, self._state = inner, state
-
-    def pin(
-        self, key: CheckKey, *, budget: Budget
-    ) -> AbstractContextManager[Record | Dispute | None]:
-        self._state.store_pins += 1
-        return _ObservingPin(self._inner.pin(key, budget=budget), key, self._state)
-
-    def commit(self, key: CheckKey, record: Record, *, budget: Budget) -> Record | Dispute:
-        self._state.store_commits += 1
-        result = self._inner.commit(key, record, budget=budget)
-        self._state.observe_store_entry(key, result, source="commit")
-        return result
-
-
 def build_verification_request(
-    root: ArtifactRef, index: KnowledgeGraphIndex
+    root: ArtifactRef,
+    index: KnowledgeGraphIndex,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> tuple[VerificationRequest, RootMetadata] | VerificationCliResult:
     """Validates ``root`` and builds a deductively sliced ``VerificationRequest``."""
-    sliced = slice_request(root, index)
-    if isinstance(sliced[0], VerificationRequest):
-        assert sliced[1] is not None
-        return sliced[0], sliced[1]
-    reason, meta = sliced
-    if meta is None:
-        return VerificationCliResult(root, AssessmentStatus.FAILED, reason=reason)
-    return VerificationCliResult(
-        root, AssessmentStatus.FAILED, meta.role, meta.declaration, meta.target, reason=reason
-    )
+    sliced = slice_request(root, index, deadline_monotonic=deadline_monotonic)
+    if isinstance(sliced, SliceReady):
+        return sliced.request, sliced.meta
+    match sliced.kind:
+        case "operational":
+            status = AssessmentStatus.UNVERIFIABLE
+        case "invalid":
+            status = AssessmentStatus.FAILED
+        case _:
+            assert_never(sliced.kind)
+    if sliced.meta is None:
+        return VerificationCliResult(artifact_ref=root, status=status, reason=sliced.reason)
+    return _error_result(sliced.meta, status, sliced.reason)
 
 
 def _open_store(
@@ -287,15 +155,15 @@ def _open_store(
     return disk_store, disk_store
 
 
-def _unverifiable(
-    meta: RootMetadata, reason: str, *, dispute: bool = False
+def _error_result(
+    meta: RootMetadata, status: AssessmentStatus, reason: str, *, dispute: bool = False
 ) -> VerificationCliResult:
     return VerificationCliResult(
-        meta.artifact_ref,
-        AssessmentStatus.UNVERIFIABLE,
-        meta.role,
-        meta.declaration,
-        meta.target,
+        artifact_ref=meta.artifact_ref,
+        status=status,
+        role=meta.role,
+        declaration=meta.declaration,
+        target=meta.target,
         dispute_detected=dispute,
         reason=reason,
     )
@@ -308,44 +176,15 @@ def _warm_up_checker(
     try:
         warm_err = checker.warm_up(budget=startup_budget)
     except BudgetExceeded as exc:
-        return _unverifiable(meta, f"warm_up:{exc.scope}:{exc.cause}")
+        return _error_result(
+            meta, AssessmentStatus.UNVERIFIABLE, f"warm_up:{exc.scope}:{exc.cause}"
+        )
     warm_up_ms = (monotonic() - started) * 1000.0
     if warm_err is not None:
-        return _unverifiable(meta, warm_err.cause)
-    remaining = startup_budget.seconds_remaining
-    if remaining <= 0.0:
-        return _unverifiable(meta, "warm_up:operation:deadline")
+        return _error_result(meta, AssessmentStatus.UNVERIFIABLE, warm_err.cause)
+    if (remaining := startup_budget.seconds_remaining) <= 0.0:
+        return _error_result(meta, AssessmentStatus.UNVERIFIABLE, "warm_up:operation:deadline")
     return warm_up_ms, remaining
-
-
-def _diagnostic_reason(status: AssessmentStatus, state: _ObservationState) -> str | None:
-    if status is AssessmentStatus.FAILED:
-        if state.root_rejected is not None:
-            return state.root_rejected
-        return "refuted" if state.root_checked else (state.last_rejected or "failed")
-    if status is AssessmentStatus.UNVERIFIABLE:
-        if state.root_incomplete is not None:
-            return state.root_incomplete
-        if state.last_incomplete is not None:
-            return state.last_incomplete
-        return "disputed" if state.dispute_detected else "incomplete"
-    return None
-
-
-def _log_conflicts(meta: RootMetadata, conflicts: tuple[Ref, ...]) -> None:
-    if not conflicts:
-        return
-    extra = {
-        "event": "verification_conflicts",
-        "artifact_ref": meta.artifact_ref,
-        "conflicts": conflicts,
-    }
-    _LOGGER.critical(
-        "Conflicting grounded proof and refutation detected for %s: conflicts=%s",
-        meta.artifact_ref,
-        conflicts,
-        extra=extra,
-    )
 
 
 def _translate_outcome(
@@ -353,25 +192,24 @@ def _translate_outcome(
 ) -> VerificationCliResult:
     match outcome:
         case InvalidRequest(cause=cause):
-            return VerificationCliResult(
-                meta.artifact_ref,
-                AssessmentStatus.FAILED,
-                meta.role,
-                meta.declaration,
-                meta.target,
-                dispute_detected=state.dispute_detected,
-                reason=cause,
+            return _error_result(
+                meta, AssessmentStatus.FAILED, cause, dispute=state.dispute_detected
             )
         case LimitExceeded(stage=stage, scope=scope, cause=cause):
-            return _unverifiable(meta, f"{stage}:{scope}:{cause}", dispute=state.dispute_detected)
+            return _error_result(
+                meta,
+                AssessmentStatus.UNVERIFIABLE,
+                f"{stage}:{scope}:{cause}",
+                dispute=state.dispute_detected,
+            )
         case AssessmentResult(status=status, open_premises=open_premises, conflicts=conflicts):
             _log_conflicts(meta, conflicts)
             return VerificationCliResult(
-                meta.artifact_ref,
-                status,
-                meta.role,
-                meta.declaration,
-                meta.target,
+                artifact_ref=meta.artifact_ref,
+                status=status,
+                role=meta.role,
+                declaration=meta.declaration,
+                target=meta.target,
                 open_premises=tuple(ArtifactRef(ref) for ref in open_premises),
                 conflicts=tuple(ArtifactRef(ref) for ref in conflicts),
                 dispute_detected=state.dispute_detected,
@@ -379,6 +217,28 @@ def _translate_outcome(
             )
         case _:
             assert_never(outcome)
+
+
+def _log_run_summary(
+    meta: RootMetadata,
+    result: VerificationCliResult,
+    timings: _Timings,
+    state: _ObservationState,
+) -> None:
+    _LOGGER.info(
+        "Verified %s -> %s (context_ms=%.1f warm_up_ms=%.1f verify_ms=%.1f "
+        "compiles=%d replays=%d pins=%d commits=%d dispute=%s)",
+        meta.artifact_ref,
+        result.status.value,
+        timings.context_build_ms,
+        timings.warm_up_ms,
+        timings.verify_ms,
+        state.compile_calls,
+        state.replay_calls,
+        state.store_pins,
+        state.store_commits,
+        result.dispute_detected,
+    )
 
 
 def _run_engine_verify(
@@ -389,37 +249,27 @@ def _run_engine_verify(
     store: CheckStore,
 ) -> VerificationCliResult:
     state = _ObservationState(root_ref=request.root)
-    op_limits = Limits(_DEFAULT_WORK_LIMIT, run_cfg.transient_bytes, run_cfg.remaining_seconds)
-    attempt_sec = min(run_cfg.options.timeout_seconds, run_cfg.remaining_seconds)
-    attempt_limits = Limits(_DEFAULT_WORK_LIMIT, run_cfg.transient_bytes, attempt_sec)
+    op_limits = Limits.default(
+        transient_bytes=run_cfg.transient_bytes, seconds=run_cfg.remaining_seconds
+    )
+    attempt_limits = Limits.default(
+        transient_bytes=run_cfg.transient_bytes,
+        seconds=min(run_cfg.options.timeout_seconds, run_cfg.remaining_seconds),
+    )
+    started = monotonic()
     engine = LocalEngine(
         checker=ObservingArtifactChecker(checker, state),
         store=ObservingCheckStore(store, state),
         limits=op_limits,
         attempt_limits=attempt_limits,
+        observer=state,
     )
-    started = monotonic()
-    try:
-        with engine.operation() as verifier:
-            outcome = verifier.verify(request, mode=run_cfg.options.mode)
-    finally:
-        engine.close()
-    run_cfg.timings.verify_ms = (monotonic() - started) * 1000.0
+    with engine, engine.operation() as verifier:
+        outcome = verifier.verify(request, mode=run_cfg.options.mode)
+    timings = run_cfg.timings
+    timings.verify_ms = (monotonic() - started) * 1000.0
     result = _translate_outcome(outcome, meta, state)
-    _LOGGER.info(
-        "Verified %s -> %s (context_ms=%.1f warm_up_ms=%.1f verify_ms=%.1f "
-        "compiles=%d replays=%d pins=%d commits=%d dispute=%s)",
-        meta.artifact_ref,
-        result.status.value,
-        run_cfg.timings.context_build_ms,
-        run_cfg.timings.warm_up_ms,
-        run_cfg.timings.verify_ms,
-        state.compile_calls,
-        state.replay_calls,
-        state.store_pins,
-        state.store_commits,
-        result.dispute_detected,
-    )
+    _log_run_summary(meta, result, timings, state)
     return result
 
 
@@ -428,16 +278,21 @@ def verify_ledger_artifact(
 ) -> VerificationCliResult:
     """Verifies a committed Lean contribution from ``index`` using ``verification``."""
     t0 = monotonic()
-    built = build_verification_request(artifact_ref, index)
+    deadline = t0 + options.total_timeout_seconds
+    built = build_verification_request(artifact_ref, index, deadline_monotonic=deadline)
     if isinstance(built, VerificationCliResult):
         return built
     request, meta = built
-    context_ms = (monotonic() - t0) * 1000.0
+    after_slice = monotonic()
+    context_ms = (after_slice - t0) * 1000.0
+    if deadline <= after_slice:
+        return _error_result(meta, AssessmentStatus.UNVERIFIABLE, "slice_timeout")
     cfg = LeanCheckerConfig(
         lean_binary=options.lean_binary,
         allow_unsandboxed=False,
         timeout_seconds=options.timeout_seconds,
         mathlib_root=options.mathlib_root,
+        sandbox=SandboxConfig(cgroup_root=options.cgroup_root),
     )
     transient = max(_MIN_TRANSIENT_BYTES, 2 * cfg.max_bundle_bytes + _TRANSIENT_HEADROOM_BYTES)
     store, disk_store = _open_store(options, cfg)
@@ -446,7 +301,10 @@ def verify_ledger_artifact(
             stack.callback(disk_store.close)
         checker = LeanArtifactChecker(cfg)
         stack.callback(checker.close)
-        startup = Budget(Limits(_DEFAULT_WORK_LIMIT, transient, options.total_timeout_seconds))
+        remaining_startup = deadline - monotonic()
+        if remaining_startup <= 0.0:
+            return _error_result(meta, AssessmentStatus.UNVERIFIABLE, "startup:operation:deadline")
+        startup = Budget(Limits.default(transient_bytes=transient, seconds=remaining_startup))
         warm = _warm_up_checker(checker, startup, meta)
         if isinstance(warm, VerificationCliResult):
             return warm

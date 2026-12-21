@@ -6,12 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from ._mathlib_specs import DEFAULT_MATHLIB_VERSION as DEFAULT_MATHLIB_VERSION
+from ._mathlib_specs import resolve_mathlib_spec
 from ._paths import is_clean_text, normalize_toolchain_version
 
 _MIN_REC_DEPTH: Final[int] = 64
 _MIN_PIDS: Final[int] = 4
 
-DEFAULT_MATHLIB_VERSION: Final[str] = "4.36.0"
 DEFAULT_MEMORY_MAX_BYTES: Final[int] = 2 * 1024 * 1024 * 1024
 DEFAULT_MAX_TMPFS_BYTES: Final[int] = 256 * 1024 * 1024
 DEFAULT_MAX_PIDS: Final[int] = 64
@@ -37,8 +38,8 @@ class SandboxConfig:
             ``prlimit --fsize`` / POSIX ``RLIMIT_FSIZE`` (caps each individual
             file; callers raising ``max_olean_bytes`` above this ceiling must
             raise both).
-        cgroup_root: Delegated Linux cgroup v2 directory; when ``None``,
-            reads ``DISCOVERY_NET_CGROUP_ROOT``. Required on Linux when
+        cgroup_root: Delegated Linux cgroup v2 directory. When ``None``, reads
+            ``DISCOVERY_NET_CGROUP_ROOT``. Required on Linux when
             ``allow_unsandboxed=False`` (execution fails closed if unset,
             invalid, or not a mounted cgroup v2 directory); ignored on macOS.
     """
@@ -112,15 +113,17 @@ class LeanCheckerConfig:
     mathlib_version: str = DEFAULT_MATHLIB_VERSION
 
     def _validate_mathlib_fields(self) -> None:
+        norm = normalize_toolchain_version(self.mathlib_version)
         if (
             not is_clean_text(self.mathlib_version)
             or "\n" in self.mathlib_version
             or "\r" in self.mathlib_version
-            or not normalize_toolchain_version(self.mathlib_version)
+            or not norm
         ):
             raise ValueError("mathlib_version must be a non-blank single-line Lean version")
         if self.mathlib_root is None:
             return
+        resolve_mathlib_spec(self.mathlib_version)
         raw_mathlib = str(self.mathlib_root)
         if (
             not is_clean_text(raw_mathlib)
