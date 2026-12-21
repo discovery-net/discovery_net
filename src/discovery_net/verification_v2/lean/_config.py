@@ -13,7 +13,7 @@ _MIN_PIDS: Final[int] = 4
 DEFAULT_MEMORY_MAX_BYTES: Final[int] = 2 * 1024 * 1024 * 1024
 DEFAULT_MAX_TMPFS_BYTES: Final[int] = 256 * 1024 * 1024
 DEFAULT_MAX_PIDS: Final[int] = 64
-DEFAULT_MAX_FILE_SIZE_BYTES: Final[int] = 256 * 1024 * 1024
+DEFAULT_MAX_FILE_SIZE_BYTES: Final[int] = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,9 +32,13 @@ class SandboxConfig:
             ``pids.max`` (must be at least 4 because ``bwrap --unshare-pid``
             uses 3 tasks before Lean spawns threads).
         max_file_size_bytes: Per-file write ceiling in bytes enforced via
-            ``prlimit --fsize`` / POSIX ``RLIMIT_FSIZE``.
-        cgroup_root: Optional delegated Linux cgroup v2 directory; when ``None``,
-            falls back to ``DISCOVERY_NET_CGROUP_ROOT`` if set and valid.
+            ``prlimit --fsize`` / POSIX ``RLIMIT_FSIZE`` (caps each individual
+            file; callers raising ``max_olean_bytes`` above this ceiling must
+            raise both).
+        cgroup_root: Delegated Linux cgroup v2 directory; when ``None``,
+            reads ``DISCOVERY_NET_CGROUP_ROOT``. Required on Linux when
+            ``allow_unsandboxed=False`` (execution fails closed if unset,
+            invalid, or not a mounted cgroup v2 directory); ignored on macOS.
     """
 
     memory_max_bytes: int = DEFAULT_MEMORY_MAX_BYTES
@@ -68,11 +72,14 @@ class LeanCheckerConfig:
     ``policy_fingerprint``) and machine-local execution limits (which do not).
     ``allow_unsandboxed`` defaults to ``False`` so callers select the host OS
     sandbox runner and fail closed when no working confinement is available.
+    Setting ``allow_unsandboxed=True`` unconditionally disables OS sandboxing.
 
     Attributes:
         lean_binary: Path or executable name of the ``lean`` binary.
-        allow_unsandboxed: Opt-in flag allowing bounded unsandboxed subprocess
-            execution when no OS sandbox runner is installed.
+        allow_unsandboxed: Opt-in flag that unconditionally bypasses OS
+            sandboxing and runs bounded unsandboxed subprocesses (even if
+            ``bwrap`` or ``sandbox-exec`` is installed). Intended for local
+            development and tests only; changes ``policy_fingerprint``.
         timeout_seconds: Per-subprocess wall-clock cap in seconds.
         max_output_bytes: Maximum combined stdout+stderr bytes read from a
             single subprocess before terminating its process group.

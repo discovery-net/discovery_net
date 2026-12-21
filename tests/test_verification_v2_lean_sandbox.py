@@ -31,8 +31,10 @@ from discovery_net.verification_v2.lean._os_limits import (
     _CgroupV2Scope,
     _clamp_rlimit_pair,
     _RlimitBounds,
+    disk_quota_exceeded,
     resolve_cgroup_root,
     wrap_with_macos_ulimit,
+    wrap_with_prlimit,
 )
 from discovery_net.verification_v2.lean._paths import OLEAN_MAGIC
 from discovery_net.verification_v2.lean._runner import (
@@ -55,11 +57,11 @@ from discovery_net.verification_v2.lean._sandbox import (
     _find_true_binary,
     _LinuxBwrapRunner,
     _MacOSSeatbeltRunner,
+    _ProbeOptions,
     build_bwrap_args,
     build_seatbelt_profile,
     select_default_runner,
     validate_mounts,
-    wrap_with_prlimit,
 )
 from discovery_net.verification_v2.lean._toolchain import _DiscoveredLean, _ToolchainInfo
 from discovery_net.verification_v2.models import (
@@ -237,7 +239,16 @@ def test_validate_mounts_rejects_overlaps_root_and_bad_paths(tmp_path: Path) -> 
     exe = tmp_path / "bin" / "lean"
     exe.parent.mkdir()
     exe.write_bytes(b"")
-    for rw_bad in (ro, tmp_path / "ws", tmp_path / "bin", Path("/"), Path("/usr")):
+    for rw_bad in (
+        ro,
+        ro / "nested",
+        tmp_path / "ws",
+        tmp_path / "bin",
+        Path("/"),
+        Path("/usr"),
+        Path("/usr/local/tmp"),
+        Path("/System/Library"),
+    ):
         assert validate_mounts(_SandboxMountSpec(exe, (ro,), (rw_bad,))) is not None
     assert validate_mounts(_SandboxMountSpec(exe, (ro,), (), (tmp_path / "ws",))) is not None
     for bad in ("bad\x00p", "bad\np", "bad\rp", "\ud800"):
@@ -305,11 +316,18 @@ def test_wrap_with_prlimit_and_seatbelt_profile(tmp_path: Path) -> None:
     for clause in (
         "(version 1)",
         "(deny default)",
-        '(import "bsd.sb")',
+        '(import "system.sb")',
         "(deny network*)",
         "(deny process-fork)",
-        f'(allow process-exec (literal "{expected_exec}"))',
+        '(deny file-write-create (prefix "/cores/"))',
+        '(deny file-read-data (literal "/private/etc/passwd") '
+        '(literal "/private/etc/master.passwd"))',
+        "(allow signal (target self))",
+        "(allow file-read-metadata ",
+        "(allow process-exec ",
+        f'(literal "{expected_exec}")',
         '(literal "/dev/null")',
+        "(deny file-map-executable ",
     ):
         assert clause in profile
     with pytest.raises(ValueError, match="unsafe sandbox mount path"):
@@ -411,7 +429,7 @@ def test_pipe_barrier_attach_failure_and_no_fd_leak(tmp_path: Path) -> None:
     assert _open_fd_count() == before_fds
 
 
-def test_runner_signal_classification_and_bwrap_128_codes(tmp_path: Path) -> None:
+def test_runner_signal_classification(tmp_path: Path) -> None:
     cases = (
         (signal.SIGXFSZ, _ProcessFileSizeExceeded),
         (signal.SIGXCPU, _ProcessTimedOut),
@@ -429,13 +447,20 @@ def test_runner_signal_classification_and_bwrap_128_codes(tmp_path: Path) -> Non
             else f"import os, signal; signal.signal({int(sig)}, signal.SIG_DFL); "
             f"os.kill(os.getpid(), {int(sig)})"
         )
+        hooks = (
+            _ExecutionHooks(fsize_limit_bytes=4096) if sig == signal.SIGXFSZ else _ExecutionHooks()
+        )
         out = execute_bounded_process(
             _HostCommandSpec((sys.executable, "-c", code), tmp_path, {}, 5.0, 4096),
             budget=_budget(),
+            hooks=hooks,
         )
         assert isinstance(out, expected_type), (sig, out)
         if isinstance(out, _ProcessSignaled):
             assert out.signum == int(sig)
+
+
+def test_runner_bwrap_128_and_unsandboxed_sigxfsz(tmp_path: Path) -> None:
     for sig in (signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGSYS, signal.SIGPIPE):
         bwrap_out = execute_bounded_process(
             _HostCommandSpec(
@@ -448,6 +473,22 @@ def test_runner_signal_classification_and_bwrap_128_codes(tmp_path: Path) -> Non
             budget=_budget(),
         )
         assert isinstance(bwrap_out, _ProcessSignaled) and bwrap_out.signum == int(sig)
+    raw_sigxfsz = execute_bounded_process(
+        _HostCommandSpec(
+            (
+                sys.executable,
+                "-c",
+                "import os, signal; signal.signal(signal.SIGXFSZ, signal.SIG_DFL); "
+                "os.kill(os.getpid(), signal.SIGXFSZ)",
+            ),
+            tmp_path,
+            {},
+            5.0,
+            4096,
+        ),
+        budget=_budget(),
+    )
+    assert isinstance(raw_sigxfsz, _ProcessSignaled) and raw_sigxfsz.signum == int(signal.SIGXFSZ)
 
 
 def test_runner_post_eof_rss_poll_and_deadline(
@@ -494,7 +535,19 @@ def test_find_true_prefers_canonical_and_clamp_rlimit_pair(
     assert _clamp_rlimit_pair(8, 8, 3, 4) == (3, 4)
 
 
-def test_probe_state_machine(tmp_path: Path) -> None:
+def test_disk_quota_exceeded_ignores_symlinks_and_caps_entries(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"x" * 10_000)
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    (watched / "ext_link").symlink_to(outside)
+    assert not disk_quota_exceeded((watched,), max_bytes=1024, max_entries=16)
+    (watched / "real.bin").write_bytes(b"a" * 2048)
+    assert disk_quota_exceeded((watched,), max_bytes=1024, max_entries=16)
+    assert disk_quota_exceeded((watched,), max_bytes=100_000, max_entries=1)
+
+
+def test_probe_state_machine_does_not_cache_timeout(tmp_path: Path) -> None:
     calls = 0
 
     class _FlakyRunner:
@@ -502,7 +555,7 @@ def test_probe_state_machine(tmp_path: Path) -> None:
         def policy_tag(self) -> bytes:
             return b"flaky-v1"
 
-        def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | None:
+        def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | _ProcessTimedOut | None:
             budget.check()
             return None
 
@@ -511,18 +564,41 @@ def test_probe_state_machine(tmp_path: Path) -> None:
             calls += 1
             if calls == 1:
                 raise BudgetExceeded(scope="call", cause="deadline")
+            if calls == 2:
+                return _ProcessTimedOut(1.0)
             budget.check()
             return _ProcessExited(0, b"", b"", 0)
 
-    cached = _CachedProbeRunner(
-        timeout_seconds=5.0, workspace_base=tmp_path, sandbox=SandboxConfig()
-    )
+    cached = _CachedProbeRunner(_ProbeOptions(5.0, tmp_path, SandboxConfig()))
     flaky = _FlakyRunner()
     with pytest.raises(BudgetExceeded):
         cached.probe(flaky, budget=_budget())
+    assert isinstance(cached.probe(flaky, budget=_budget()), _ProcessTimedOut)
     assert cached.probe(flaky, budget=_budget()) is None
     assert cached.probe(flaky, budget=_budget()) is None
-    assert calls == 2
+    assert calls == 3
+
+
+def test_checker_warm_up_maps_probe_timeout(tmp_path: Path) -> None:
+    class _TimeoutProbeRunner:
+        @property
+        def policy_tag(self) -> bytes:
+            return b"to-probe-v1"
+
+        def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | _ProcessTimedOut | None:
+            budget.check()
+            return _ProcessTimedOut(0.5)
+
+        def run(self, _spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
+            budget.check()
+            return _ProcessExited(0, b"", b"", 0)
+
+    checker = LeanArtifactChecker(
+        LeanCheckerConfig(lean_binary="/nonexistent/lean"),
+        _runner=_TimeoutProbeRunner(),
+        _workspace_base=tmp_path,
+    )
+    assert checker.warm_up(budget=_budget()) == Incomplete("timeout")
 
 
 def test_select_default_runner_and_linux_cgroup_fail_closed(
@@ -537,12 +613,24 @@ def test_select_default_runner_and_linux_cgroup_fail_closed(
     monkeypatch.setattr(
         "discovery_net.verification_v2.lean._sandbox.shutil.which", lambda n: f"/usr/bin/{n}"
     )
-    selected = select_default_runner(
-        LeanCheckerConfig(sandbox=SandboxConfig(cgroup_root=tmp_path / "nonexistent-cg")),
-        workspace_base=tmp_path,
+    monkeypatch.delenv("DISCOVERY_NET_CGROUP_ROOT", raising=False)
+    ro, rw, home, tmp = _make_mounts(tmp_path)
+    sample = _ProcessSpec(
+        args=("/usr/bin/true",),
+        cwd=rw,
+        env=build_clean_env(lean_path="", home_dir=home, tmp_dir=tmp),
+        limits=_ResourceLimits(timeout_seconds=5.0, max_output_bytes=4096),
+        mounts=_SandboxMountSpec(Path("/usr/bin/true"), (ro,), (rw,), (home, tmp)),
     )
-    assert isinstance(selected, _LinuxBwrapRunner)
-    assert selected.probe(budget=_budget()) is not None
+    for cfg in (
+        LeanCheckerConfig(),
+        LeanCheckerConfig(sandbox=SandboxConfig(cgroup_root=tmp_path / "nonexistent-cg")),
+        LeanCheckerConfig(sandbox=SandboxConfig(cgroup_root=tmp_path)),
+    ):
+        selected = select_default_runner(cfg, workspace_base=tmp_path)
+        assert isinstance(selected, _LinuxBwrapRunner)
+        assert isinstance(selected.probe(budget=_budget()), _ProcessSandboxUnavailable)
+        assert isinstance(selected.run(sample, budget=_budget()), _ProcessSandboxUnavailable)
 
 
 def test_spy_runner_least_privilege_mounts(tmp_path: Path) -> None:
@@ -563,7 +651,8 @@ def test_spy_runner_least_privilege_mounts(tmp_path: Path) -> None:
     comp_m, def_chk_m = spy.seen[0].mounts, spy.seen[1].mounts
     ws_root = comp_m.rw_paths[0].parent
     assert ws_root not in (*comp_m.ro_paths, *comp_m.rw_paths, *comp_m.tmpfs_paths)
-    assert ws_root / "ro_src" in comp_m.ro_paths and ws_root / "out" == comp_m.rw_paths[0]
+    assert ws_root / "ro_src" in comp_m.ro_paths and ws_root / "ro_self" in comp_m.ro_paths
+    assert ws_root / "out" == comp_m.rw_paths[0]
     assert ws_root / "sealed_staging" not in def_chk_m.rw_paths
     assert (
         ws_root / "ro_src" not in def_chk_m.ro_paths and ws_root / "out" not in def_chk_m.ro_paths
@@ -666,6 +755,90 @@ def test_macos_live_escape_and_fork_denied(
 
 
 @requires_macos_live
+def test_macos_live_seatbelt_c2_escapes_denied(
+    macos_checker: LeanArtifactChecker, tmp_path: Path
+) -> None:
+    cf_file = tmp_path / ".CFUserTextEncoding"
+    cf_file.write_text("0:0", encoding="utf-8")
+    stat_target = tmp_path / "meta_secret.txt"
+    stat_target.write_text("secret", encoding="utf-8")
+    cases = (
+        ("CfWrite", f'#eval IO.FS.writeFile "{cf_file}" "pwned"\ntheorem bad : True := trivial\n'),
+        (
+            "MetaStat",
+            f'#eval do let _ ← (System.FilePath.mk "{stat_target}").metadata\n'
+            "theorem bad : True := trivial\n",
+        ),
+        (
+            "EtcPasswd",
+            '#eval IO.FS.readFile "/private/etc/passwd"\ntheorem bad : True := trivial\n',
+        ),
+    )
+    for name, code in cases:
+        assert macos_checker.compile_and_check(
+            _proof_req(name, code), budget=_budget()
+        ) == Rejected("compile_failed"), name
+    assert cf_file.read_text(encoding="utf-8") == "0:0"
+
+
+@requires_macos_live
+def test_macos_live_seatbelt_wx_dlopen_denied(tmp_path: Path) -> None:
+    ro, rw, home, tmp = _make_mounts(tmp_path)
+    so_src = next((Path(sys.base_prefix) / "lib").glob("python*/lib-dynload/math*.so"))
+    so_dst = rw / so_src.name
+    shutil.copyfile(so_src, so_dst)
+    seatbelt = shutil.which("sandbox-exec")
+    assert seatbelt is not None
+    runner = _MacOSSeatbeltRunner(
+        seatbelt_binary=str(Path(seatbelt).resolve()),
+        probe_options=_ProbeOptions(5.0, tmp_path, SandboxConfig()),
+    )
+    py_exe = Path(sys.executable)
+    spec = _ProcessSpec(
+        args=(str(py_exe), "-c", f"import ctypes; ctypes.CDLL({str(so_dst)!r})"),
+        cwd=rw,
+        env=build_clean_env(lean_path="", home_dir=home, tmp_dir=tmp),
+        limits=_ResourceLimits(timeout_seconds=5.0, max_output_bytes=4096),
+        mounts=_SandboxMountSpec(
+            py_exe,
+            (ro, Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()),
+            (rw,),
+            (home, tmp),
+        ),
+    )
+    out = runner.run(spec, budget=_budget())
+    assert isinstance(out, _ProcessExited) and out.returncode != 0
+
+
+@requires_macos_live
+def test_macos_live_multifile_disk_quota_watchdog(macos_checker: LeanArtifactChecker) -> None:
+    assert _LEAN_436_BIN is not None
+    tc = macos_checker._toolchain.ensure(_budget())
+    multi_fill = (
+        "def multiFill : IO Unit := do\n"
+        '  let d := (← IO.getEnv "TMPDIR").getD "/tmp"\n'
+        "  let chunk := ByteArray.mk (Array.replicate 204800 65)\n"
+        "  for i in [0:40] do\n"
+        '    IO.FS.writeBinFile (d ++ s!"/f{i}.bin") chunk\n'
+        "  IO.sleep 200\n"
+        "#eval multiFill\n"
+        "theorem bad : True := trivial\n"
+    )
+    with LeanArtifactChecker(
+        LeanCheckerConfig(
+            lean_binary=_LEAN_436_BIN,
+            timeout_seconds=15.0,
+            sandbox=SandboxConfig(
+                max_tmpfs_bytes=2 * 1024 * 1024, max_file_size_bytes=64 * 1024 * 1024
+            ),
+        ),
+        _toolchain_info=tc,
+    ) as chk:
+        res = chk.compile_and_check(_proof_req("MultiFill", multi_fill), budget=_budget())
+    assert res == Incomplete("file_size_limit")
+
+
+@requires_macos_live
 def test_macos_live_network_egress_denied(tmp_path: Path) -> None:
     ro, rw, home, tmp = _make_mounts(tmp_path)
     py_exe = Path(sys.executable)
@@ -673,9 +846,7 @@ def test_macos_live_network_egress_denied(tmp_path: Path) -> None:
     assert seatbelt is not None
     runner = _MacOSSeatbeltRunner(
         seatbelt_binary=str(Path(seatbelt).resolve()),
-        timeout_seconds=5.0,
-        workspace_base=tmp_path,
-        sandbox=SandboxConfig(),
+        probe_options=_ProbeOptions(5.0, tmp_path, SandboxConfig()),
     )
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.bind(("127.0.0.1", 0))
@@ -862,10 +1033,9 @@ def _run_linux_py(
     runner = _LinuxBwrapRunner(
         bwrap_binary=str(Path(bwrap_bin).resolve()),
         prlimit_binary=str(Path(prlimit_bin).resolve()) if prlimit_bin else None,
-        config=LeanCheckerConfig(
-            timeout_seconds=limits.timeout_seconds, sandbox=SandboxConfig(cgroup_root=cg_root)
+        probe_options=_ProbeOptions(
+            limits.timeout_seconds, tmp_path, SandboxConfig(cgroup_root=cg_root)
         ),
-        workspace_base=tmp_path,
     )
     spec = _ProcessSpec(
         args=(str(py_exe), "-c", code),
@@ -965,8 +1135,7 @@ def test_linux_live_budget_cleanup_and_broken_bwrap(tmp_path: Path) -> None:
     bad_runner = _LinuxBwrapRunner(
         bwrap_binary=str(broken),
         prlimit_binary=None,
-        config=LeanCheckerConfig(timeout_seconds=5.0, sandbox=SandboxConfig(cgroup_root=cg_root)),
-        workspace_base=tmp_path,
+        probe_options=_ProbeOptions(5.0, tmp_path, SandboxConfig(cgroup_root=cg_root)),
     )
     assert isinstance(bad_runner.probe(budget=_budget()), _ProcessSandboxUnavailable)
     assert _leaked_cgroups() == []

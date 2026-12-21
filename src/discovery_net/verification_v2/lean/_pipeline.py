@@ -187,13 +187,13 @@ def _compile_one_source(
     lean = ctx.toolchain.lean
     args = _compile_args(lean.lean_exe, ctx.ws.ro_src, src.path, out_olean, ctx.config)
     env = build_clean_env(
-        lean_path=os.pathsep.join((str(lean.libdir), str(ctx.ws.ro_deps), str(ctx.ws.out))),
+        lean_path=os.pathsep.join((str(lean.libdir), str(ctx.ws.ro_deps), str(ctx.ws.ro_self))),
         home_dir=ctx.ws.home,
         tmp_dir=ctx.ws.tmp,
     )
     mounts = _SandboxMountSpec(
         exec_path=Path(lean.lean_exe),
-        ro_paths=(lean.sysroot, lean.libdir, ctx.ws.ro_src, ctx.ws.ro_deps),
+        ro_paths=(lean.sysroot, lean.libdir, ctx.ws.ro_src, ctx.ws.ro_deps, ctx.ws.ro_self),
         rw_paths=(ctx.ws.out,),
         tmpfs_paths=(ctx.ws.home, ctx.ws.tmp),
     )

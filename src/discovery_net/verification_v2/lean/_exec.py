@@ -2,8 +2,9 @@
 
 Implements streaming stdout+stderr byte caps, wall-clock and ``Budget``
 deadline enforcement, pipe-barrier Linux cgroup v2 and ``prlimit`` attachment
-without ``preexec_fn``, macOS post-EOF process-group RSS polling, signal-only
-exit classification, and safe descendant reaping.
+without ``preexec_fn``, macOS process-group RSS polling (before and after EOF),
+host-directory disk quota polling, signal-only exit classification, and safe
+descendant reaping.
 """
 
 import contextlib
@@ -14,18 +15,20 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 from ..budget import Budget
-from ._config import DEFAULT_MAX_FILE_SIZE_BYTES
 from ._os_limits import (
     _CgroupV2Scope,
     _RlimitBounds,
     apply_linux_prlimits,
+    disk_quota_exceeded,
     macos_pgid_rss_bytes,
 )
 from ._runner import (
     _HostCommandSpec,
+    _ProbeFailure,
     _ProcessExited,
     _ProcessFileSizeExceeded,
     _ProcessMemoryExceeded,
@@ -84,7 +87,9 @@ class _ExecutionHooks:
     cgroup_scope: _CgroupV2Scope | None = None
     rlimit_bounds: _RlimitBounds | None = None
     macos_rss_limit_bytes: int | None = None
-    fsize_limit_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES
+    fsize_limit_bytes: int | None = None
+    monitored_write_dirs: tuple[Path, ...] = ()
+    max_write_bytes: int | None = None
 
 
 _NO_HOOKS: Final[_ExecutionHooks] = _ExecutionHooks()
@@ -99,7 +104,9 @@ class _DrainState:
     output_exceeded: bool = False
     timed_out: bool = False
     memory_exceeded: bool = False
+    disk_exceeded: bool = False
     last_rss_check: float = 0.0
+    last_disk_check: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +160,13 @@ def _classify_exit(
     budget.check()
     if hooks.cgroup_scope is not None and hooks.cgroup_scope.oom_killed():
         return _ProcessMemoryExceeded("cgroup v2 memory.max exceeded")
-    if _matches_signal(returncode, _SIGXFSZ):
+    if (
+        hooks.monitored_write_dirs
+        and hooks.max_write_bytes is not None
+        and disk_quota_exceeded(hooks.monitored_write_dirs, max_bytes=hooks.max_write_bytes)
+    ):
+        return _ProcessFileSizeExceeded(hooks.max_write_bytes)
+    if hooks.fsize_limit_bytes is not None and _matches_signal(returncode, _SIGXFSZ):
         return _ProcessFileSizeExceeded(hooks.fsize_limit_bytes)
     if _matches_signal(returncode, _SIGXCPU):
         return _ProcessTimedOut(max(0.0, time.monotonic() - started))
@@ -206,14 +219,54 @@ def _check_macos_rss(ctx: _RunContext) -> bool:
     return macos_pgid_rss_bytes(ctx.proc.pid) > limit
 
 
+def _check_disk_quota(ctx: _RunContext) -> bool:
+    limit = ctx.hooks.max_write_bytes
+    if not ctx.hooks.monitored_write_dirs or limit is None:
+        return False
+    now = time.monotonic()
+    if (now - ctx.state.last_disk_check) < _POLL_SLICE_SECONDS:
+        return False
+    ctx.state.last_disk_check = now
+    return disk_quota_exceeded(ctx.hooks.monitored_write_dirs, max_bytes=limit)
+
+
+def _check_runtime_limits(ctx: _RunContext) -> bool:
+    if _check_macos_rss(ctx):
+        ctx.state.memory_exceeded = True
+        return True
+    if _check_disk_quota(ctx):
+        ctx.state.disk_exceeded = True
+        return True
+    return False
+
+
+def _limit_outcome(ctx: _RunContext) -> _ProcessOutcome | None:
+    if ctx.state.output_exceeded:
+        _terminate_all(ctx.proc, ctx.hooks)
+        ctx.budget.check()
+        return _ProcessOutputExceeded(ctx.state.max_output_bytes, ctx.state.total_bytes)
+    if ctx.state.memory_exceeded:
+        _terminate_all(ctx.proc, ctx.hooks)
+        ctx.budget.check()
+        return _ProcessMemoryExceeded(f"macOS RSS exceeded {ctx.hooks.macos_rss_limit_bytes} bytes")
+    if ctx.state.disk_exceeded and ctx.hooks.max_write_bytes is not None:
+        _terminate_all(ctx.proc, ctx.hooks)
+        ctx.budget.check()
+        return _ProcessFileSizeExceeded(ctx.hooks.max_write_bytes)
+    if ctx.state.timed_out:
+        _terminate_all(ctx.proc, ctx.hooks)
+        ctx.budget.check()
+        return _ProcessTimedOut(max(0.0, time.monotonic() - ctx.started))
+    return None
+
+
 def _drain_pipes(selector: selectors.BaseSelector, ctx: _RunContext) -> None:
     while selector.get_map() and not ctx.state.output_exceeded:
-        remaining = ctx.deadline - time.monotonic()
-        if remaining <= 0.0 or ctx.budget.seconds_remaining <= 0.0:
+        remaining = min(ctx.deadline - time.monotonic(), ctx.budget.seconds_remaining)
+        if remaining <= 0.0:
             ctx.state.timed_out = True
             return
-        if _check_macos_rss(ctx):
-            ctx.state.memory_exceeded = True
+        if _check_runtime_limits(ctx):
             return
         for key, _mask in selector.select(timeout=min(remaining, _POLL_SLICE_SECONDS)):
             _consume_ready_fd(selector, key, ctx.state)
@@ -221,17 +274,16 @@ def _drain_pipes(selector: selectors.BaseSelector, ctx: _RunContext) -> None:
 
 def _wait_after_eof(ctx: _RunContext) -> _ProcessOutcome:
     while True:
-        if _check_macos_rss(ctx):
-            _terminate_all(ctx.proc, ctx.hooks)
-            ctx.budget.check()
-            return _ProcessMemoryExceeded(
-                f"macOS RSS exceeded {ctx.hooks.macos_rss_limit_bytes} bytes"
-            )
+        if _check_runtime_limits(ctx):
+            outcome = _limit_outcome(ctx)
+            assert outcome is not None
+            return outcome
         remaining = min(ctx.deadline - time.monotonic(), ctx.budget.seconds_remaining)
         if remaining <= 0.0:
-            _terminate_all(ctx.proc, ctx.hooks)
-            ctx.budget.check()
-            return _ProcessTimedOut(max(0.0, time.monotonic() - ctx.started))
+            ctx.state.timed_out = True
+            outcome = _limit_outcome(ctx)
+            assert outcome is not None
+            return outcome
         try:
             returncode = ctx.proc.wait(timeout=min(remaining, _POLL_SLICE_SECONDS))
         except subprocess.TimeoutExpired:
@@ -263,19 +315,8 @@ def _run_and_drain(
         selector.register(stdout_fd, selectors.EVENT_READ, data="stdout")
         selector.register(stderr_fd, selectors.EVENT_READ, data="stderr")
         _drain_pipes(selector, ctx)
-    if ctx.state.output_exceeded:
-        _terminate_all(proc, hooks)
-        budget.check()
-        return _ProcessOutputExceeded(max_output_bytes, ctx.state.total_bytes)
-    if ctx.state.memory_exceeded:
-        _terminate_all(proc, hooks)
-        budget.check()
-        return _ProcessMemoryExceeded(f"macOS RSS exceeded {hooks.macos_rss_limit_bytes} bytes")
-    if ctx.state.timed_out:
-        _terminate_all(proc, hooks)
-        budget.check()
-        return _ProcessTimedOut(max(0.0, time.monotonic() - started))
-    return _wait_after_eof(ctx)
+    stopped = _limit_outcome(ctx)
+    return stopped if stopped is not None else _wait_after_eof(ctx)
 
 
 def _safe_close_fd(fd: int) -> None:
@@ -367,7 +408,7 @@ class _BoundedSubprocessRunner:
     def policy_tag(self) -> bytes:
         return b"unsandboxed-v1"
 
-    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | None:
+    def probe(self, *, budget: Budget) -> _ProbeFailure | None:
         budget.check()
         return None
 

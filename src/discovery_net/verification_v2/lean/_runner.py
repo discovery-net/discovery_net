@@ -137,15 +137,22 @@ type _ProcessOutcome = (
 )
 
 
+type _ProbeFailure = _ProcessSandboxUnavailable | _ProcessTimedOut
+
+
 class _ProcessRunner(Protocol):
     """Dependency-injection seam for executing confined or bounded subprocesses."""
 
     @property
     def policy_tag(self) -> bytes:
-        """Stable tag identifying this runner's confinement class for policy digests."""
+        """Stable tag identifying this runner's confinement backend for policy digests.
+
+        Intentionally backend-specific (e.g. ``linux-bwrap-v1`` vs ``macos-seatbelt-v1``)
+        so caches and ``mode="reuse"`` lookups stay isolated across distinct OS trust tiers.
+        """
         ...
 
-    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | None:
+    def probe(self, *, budget: Budget) -> _ProbeFailure | None:
         """Verifies that this runner can execute subprocesses under ``budget``."""
         ...
 
@@ -163,7 +170,7 @@ class _UnavailableSandboxRunner:
     def policy_tag(self) -> bytes:
         return b"unavailable-v1"
 
-    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | None:
+    def probe(self, *, budget: Budget) -> _ProbeFailure | None:
         budget.check()
         return _ProcessSandboxUnavailable(
             "OS sandbox runner is unavailable; pass allow_unsandboxed=True only for local dev"

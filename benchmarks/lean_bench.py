@@ -71,6 +71,7 @@ from discovery_net.verification_v2.lean._runner import (  # noqa: E402
     _ProcessOutputExceeded,
     _ProcessSandboxUnavailable,
     _ProcessSpec,
+    _ProcessTimedOut,
 )
 from discovery_net.verification_v2.lean._toolchain import (  # noqa: E402
     _DiscoveredLean,
@@ -424,7 +425,7 @@ class _BombMockRunner:
     def policy_tag(self) -> bytes:
         return b"bench-bomb-v1"
 
-    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | None:
+    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | _ProcessTimedOut | None:
         budget.check()
         return None
 
@@ -445,7 +446,7 @@ class _ReplayMockRunner:
     def policy_tag(self) -> bytes:
         return b"bench-replay-v1"
 
-    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | None:
+    def probe(self, *, budget: Budget) -> _ProcessSandboxUnavailable | _ProcessTimedOut | None:
         budget.check()
         return None
 
@@ -665,7 +666,14 @@ def _run_live_lean_benchmark(trials: int) -> LiveLeanSummary:
     sandboxed_cfg = LeanCheckerConfig(lean_binary=lean_bin, timeout_seconds=30.0)
     with LeanArtifactChecker(sandboxed_cfg) as sb_checker:
         t_probe = time.perf_counter_ns()
-        assert sb_checker._runner.probe(budget=_budget()) is None
+        probe_err = sb_checker._runner.probe(budget=_budget())
+        if probe_err is not None:
+            hint = (
+                " (set DISCOVERY_NET_CGROUP_ROOT to a delegated cgroup v2 directory on Linux)"
+                if sys.platform.startswith("linux")
+                else ""
+            )
+            raise RuntimeError(f"Sandboxed --live-lean probe failed: {probe_err}{hint}")
         probe_ms = round((time.perf_counter_ns() - t_probe) / _NS_PER_MS, 3)
         sb_req = _prepare_live_proof_request(sb_checker)
         sc_med, sr_med, s_speedup = _measure_live_pair(sb_checker, sb_req, trials)

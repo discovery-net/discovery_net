@@ -22,6 +22,7 @@ if sys.platform != "win32":
 _CGROUP_RMDIR_RETRIES: Final[int] = 50
 _CGROUP_RMDIR_SLEEP_SECONDS: Final[float] = 0.02
 _PS_TIMEOUT_SECONDS: Final[float] = 1.0
+_DEFAULT_MAX_WRITE_ENTRIES: Final[int] = 4096
 _O_WRONLY_NO_CREAT: Final[int] = os.O_WRONLY
 # Bash 3.2 on macOS uses 1024-byte blocks for `ulimit -f` and requires lowering
 # soft before hard; each limit is clamped so inherited ceilings are never raised.
@@ -206,6 +207,27 @@ def apply_linux_prlimits(pid: int, bounds: _RlimitBounds) -> bool:
     return True
 
 
+def wrap_with_prlimit(
+    args: tuple[str, ...], *, prlimit_binary: str, bounds: _RlimitBounds
+) -> tuple[str, ...]:
+    """Prepends ``prlimit`` CPU, file-size, and core-dump ceilings clamped to host limits."""
+    cpu_soft, cpu_hard = _clamp_rlimit_pair(
+        *resource.getrlimit(resource.RLIMIT_CPU), bounds.cpu_seconds, bounds.cpu_seconds + 1
+    )
+    fsize_soft, fsize_hard = _clamp_rlimit_pair(
+        *resource.getrlimit(resource.RLIMIT_FSIZE), bounds.fsize_bytes, bounds.fsize_bytes
+    )
+    fsize_arg = f"{fsize_soft}" if fsize_soft == fsize_hard else f"{fsize_soft}:{fsize_hard}"
+    return (
+        prlimit_binary,
+        f"--cpu={cpu_soft}:{cpu_hard}",
+        f"--fsize={fsize_arg}",
+        "--core=0",
+        "--",
+        *args,
+    )
+
+
 def wrap_with_macos_ulimit(args: tuple[str, ...], *, bounds: _RlimitBounds) -> tuple[str, ...]:
     """Wraps ``args`` with ``/bin/sh`` lowering hard+soft limits via ``posix_spawn``."""
     fsize_kib = max(1, (bounds.fsize_bytes + 1023) // 1024)
@@ -219,6 +241,58 @@ def wrap_with_macos_ulimit(args: tuple[str, ...], *, bounds: _RlimitBounds) -> t
         str(bounds.cpu_seconds + 1),
         *args,
     )
+
+
+@dataclass(slots=True)
+class _DiskScanState:
+    max_bytes: int
+    max_entries: int
+    bytes_used: int = 0
+    entries: int = 0
+
+
+def _entry_size_or_subdir(entry: os.DirEntry[str]) -> int | Path | None:
+    try:
+        if entry.is_dir(follow_symlinks=False):
+            return Path(entry.path)
+        if entry.is_file(follow_symlinks=False):
+            return entry.stat(follow_symlinks=False).st_size
+    except OSError:
+        return None
+    return None
+
+
+def _scan_dir_entries(path: Path, state: _DiskScanState) -> list[Path] | None:
+    try:
+        with os.scandir(path) as it:
+            entries = list(it)
+    except OSError:
+        return []
+    subdirs: list[Path] = []
+    for entry in entries:
+        state.entries += 1
+        item = _entry_size_or_subdir(entry)
+        if isinstance(item, Path):
+            subdirs.append(item)
+        elif item is not None:
+            state.bytes_used += item
+        if state.entries > state.max_entries or state.bytes_used > state.max_bytes:
+            return None
+    return subdirs
+
+
+def disk_quota_exceeded(
+    dirs: tuple[Path, ...], *, max_bytes: int, max_entries: int = _DEFAULT_MAX_WRITE_ENTRIES
+) -> bool:
+    """Returns whether aggregate host bytes or entry count across ``dirs`` exceeds limits."""
+    stack = list(dirs)
+    state = _DiskScanState(max_bytes=max_bytes, max_entries=max_entries)
+    while stack:
+        subdirs = _scan_dir_entries(stack.pop(), state)
+        if subdirs is None:
+            return True
+        stack.extend(subdirs)
+    return False
 
 
 def macos_pgid_rss_bytes(pgid: int) -> int:
