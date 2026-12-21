@@ -276,18 +276,15 @@ def test_unused_members_are_advisory_and_reads_are_respected(
 @pytest.mark.parametrize(
     ("path", "source"),
     [
-        ("verification/worker.py", "import discovery_net.inspector as ui"),
-        ("verification/cache/view.py", "from ... import entrypoints"),
-        ("verification/cache/view.py", "from ...node.runtime import process"),
-        ("node/store/reader.py", "from discovery_net import verification"),
+        ("node/store/reader.py", "import discovery_net.inspector as ui"),
+        ("node/store/reader.py", "from ... import entrypoints"),
         ("ledger/reader.py", "from ..node.store import queries"),
         ("knowledge_graph/models.py", "from discovery_net.wire import codec"),
-        ("wire/codec.py", "def f():\n    from ..verification import LeanVerifier"),
+        ("wire/codec.py", "def f():\n    from ..node import runtime"),
         ("knowledge_graph/models.py", "from discovery_net.verification_v2 import models"),
         ("wire/codec.py", "from ..verification_v2 import budget"),
         ("ledger/reader.py", "import discovery_net.verification_v2.checking"),
         ("node/store/reader.py", "from discovery_net.verification_v2 import planning"),
-        ("verification/worker.py", "from ..verification_v2.checking import open_session"),
     ],
 )
 def test_forbidden_imports(path: str, source: str) -> None:
@@ -298,7 +295,7 @@ def test_forbidden_imports(path: str, source: str) -> None:
 
 @pytest.mark.usefixtures("checkout")
 def test_layer_violation_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
-    path = Path("src/discovery_net/verification/util.py")
+    path = Path("src/discovery_net/node/util.py")
     path.parent.mkdir(parents=True)
     path.write_text('"""Example."""\n\nfrom .. import inspector\n\nprint(inspector)\n')
     assert lint([path]) == 1
@@ -308,10 +305,10 @@ def test_layer_violation_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
 @pytest.mark.parametrize(
     ("path", "source"),
     [
-        ("src/discovery_net/verification/util.py", "from .. import inspector_helpers"),
-        ("src/discovery_net/verification/util.py", "from ..ledger.reader import LedgerIdentity"),
+        ("src/discovery_net/node/util.py", "from .. import inspector_helpers"),
+        ("src/discovery_net/node/util.py", "from ..ledger.reader import LedgerIdentity"),
         ("src/discovery_net/entrypoints/cli.py", "from ..inspector import models"),
-        ("tests/verification/test_example.py", "import discovery_net.inspector"),
+        ("tests/verification_v2/test_example.py", "import discovery_net.inspector"),
     ],
 )
 def test_allowed_imports(path: str, source: str) -> None:
@@ -340,7 +337,7 @@ def test_allowed_imports(path: str, source: str) -> None:
             "verification_v2/checking/_session.py",
             "from discovery_net.verification_v2 import Limits",
         ),
-        ("verification_v2/checking/_session.py", "import discovery_net.verification"),
+        ("verification_v2/checking/_session.py", "import discovery_net.node"),
         ("verification_v2/checking/_session.py", "import cryptography"),
         ("verification_v2/planning/_plan.py", "from ..checking import open_session"),
         ("verification_v2/planning/_plan.py", "from ..lean import LeanArtifactChecker"),

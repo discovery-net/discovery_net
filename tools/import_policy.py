@@ -9,11 +9,10 @@ from pathlib import Path
 _ROOT = Path("src/discovery_net")
 _APPLICATIONS = ("entrypoints", "inspector", "research", "graphql")
 _FORBIDDEN = {
-    "knowledge_graph": (*_APPLICATIONS, "node", "verification", "verification_v2", "wire"),
-    "wire": (*_APPLICATIONS, "node", "verification", "verification_v2"),
-    "ledger": (*_APPLICATIONS, "node", "verification", "verification_v2"),
-    "node": (*_APPLICATIONS, "verification", "verification_v2"),
-    "verification": (*_APPLICATIONS, "node.runtime", "node.process", "verification_v2"),
+    "knowledge_graph": (*_APPLICATIONS, "node", "verification_v2", "wire"),
+    "wire": (*_APPLICATIONS, "node", "verification_v2"),
+    "ledger": (*_APPLICATIONS, "node", "verification_v2"),
+    "node": (*_APPLICATIONS, "verification_v2"),
 }
 _V2_ROOT = "discovery_net.verification_v2"
 _V2_INTERNAL = (
