@@ -74,7 +74,6 @@ Before opening or updating a PR, humans and agents should follow these steps.
   make lint
   mypy src tests tools
   pytest -q --ignore=tests/integration --ignore=tests/docker \
-    --ignore=tests/test_lean4_verifier.py --ignore=tests/test_lean4_sandbox_dos.py \
     -k "not test_cli_verify and not test_mathlib"
   ```
 - Run the relevant focused tests for any affected Lean, integration or Docker paths. Report the commands, results, remaining warnings and any skipped suites.
@@ -110,7 +109,7 @@ Use a current target ref. Without an override the runner looks for `upstream/mai
 
 Vulture scans the selected files together. It recognizes registered pytest fixtures, Pydantic validators and serializers, and Strawberry fields by their decorator names. It can miss callers in unchanged files, dynamic lookups and public SDK usage. It can also mistake a different use of the same name for a reference. Check callers before deleting anything. The custom labels reuse Vulture's findings, so a field gets one warning. A tool or parse failure blocks lint. Dead-code findings are advisory.
 
-DN008 keeps application code (`entrypoints`, `inspector`, `research`, `graphql`) out of the graph model, wire format, ledger, node and verifier. The graph model, wire and ledger cannot import the node or verifier. The graph model cannot import wire. The node cannot import verification. Verification cannot import node runtime or process launchers. Legacy layers (`knowledge_graph`, `wire`, `ledger`, `node`, `verification`) also cannot import `verification_v2`. Inside `verification_v2`, DN008 enforces stdlib-only isolation and the internal subpackage DAG (`models`/`budget` as pure leaves; `planning`/`checking`/`evaluation` independent of one another; `checking.backends` depending only on `models`/`budget`; `storage` and `lean` depending only on `models`/`budget`/`checking.backends`; and `runtime` orchestrating internal subpackages without circular top-level imports). Keep import-boundary and `python -I -S` isolation tests for indirect or dynamic imports.
+DN008 keeps application code (`entrypoints`, `inspector`, `research`, `graphql`) out of the graph model, wire format, ledger and node. The graph model, wire and ledger cannot import the node. The graph model cannot import wire. Legacy layers (`knowledge_graph`, `wire`, `ledger`, `node`) also cannot import `verification_v2`. Inside `verification_v2`, DN008 enforces stdlib-only isolation and the internal subpackage DAG (`models`/`budget` as pure leaves; `_lean_syntax` depending only on `models`/`budget`; `planning`/`checking`/`evaluation` independent of one another; `checking.backends` depending only on `models`/`budget`; `storage` and `lean` depending only on `models`/`budget`/`checking.backends`, with `lean` and `planning` sharing `_lean_syntax`; and `runtime` orchestrating internal subpackages without circular top-level imports). Keep import-boundary and `python -I -S` isolation tests for indirect or dynamic imports.
 
 DN009 checks maps named `state` or `states`, including attributes and names ending in `_state` or `_states`. It follows a direct lookup assigned to a local name in the same scope. It does not trace values through other functions. Numeric keys, booleans and ordinary counters remain valid.
 

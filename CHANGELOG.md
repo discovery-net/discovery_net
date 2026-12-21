@@ -4,6 +4,10 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **`discovery_net.verification_v2` cutover and retirement of legacy `discovery_net.verification`:** Replaced the legacy V1 Lean 4 verifier (`discovery_net.verification`, `tests/test_lean4_verifier.py`, `tests/test_lean4_sandbox_dos.py`) with the stdlib-only, sandboxed `discovery_net.verification_v2` stack and packaged it in wheel/sdist distributions. `discovery-net verify` now emits the first-principles V2 JSON schema (`artifact_ref`, `status`, `role`, `declaration`, `target`, `open_premises`, `conflicts`, `dispute_detected`, `reason`), adds `--cache-dir` and `--mode {fast,full}`, and drops V1 compatibility fields (`axioms`, `undischarged_assumptions`, `discharged_assumptions`, `refuted_assumptions`).
+
 ### Fixed
 
 - Discovery Net’s CometBFT build waits for the peer address book to finish saving on graceful shutdown. A restarted node can reconnect to peers it learned before its original bootstrap peer went offline. Rebuild the node image to pick up the fix.
