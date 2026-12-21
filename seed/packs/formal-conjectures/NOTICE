@@ -1,0 +1,6 @@
+Formal Conjectures (non-SA subset) Seed Pack
+
+Extracted from google-deepmind/formal-conjectures excluding Wikipedia/,
+Mathoverflow/, OEIS/ (CC-BY-SA-4.0), and Arxiv/ (per-paper licenses).
+Software is licensed under Apache-2.0; documentation/other materials are
+licensed under CC-BY-4.0. Individual source citations appear in each node body.
