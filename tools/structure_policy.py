@@ -1,12 +1,13 @@
-"""Advisory structural checks for oversized classes (DN016) and modules (DN017).
+"""Advisory checks for class size (DN016), module size (DN017), and tuple returns (DN019).
 
 Emits non-blocking design-review warnings on non-test, non-benchmark Python
-source files when a class accumulates too many methods/attributes/lines or a
-module grows large enough to warrant Split Phase or Extract Module.
+source files when a class accumulates too many methods/attributes/lines, a
+module grows large enough to warrant Split Phase or Extract Module, or a
+``src/`` function returns a fixed-length tuple with three or more elements.
 
 Ruff's preview ``PLR0904`` counts only public methods and misses internal
 orchestrators with many private helpers, and Ruff has no ``PLR0902`` attribute
-limit. Both rules here remain advisory (like ``DN001``) and support
+limit. All rules here remain advisory (like ``DN001``) and support
 ``# lint-reason:`` justifications.
 """
 
@@ -20,9 +21,11 @@ MAX_CLASS_METHODS: Final[int] = 15
 MAX_CLASS_LINES: Final[int] = 250
 MAX_MODULE_LINES: Final[int] = 500
 MAX_MODULE_FUNCTIONS: Final[int] = 20
+MAX_RETURN_TUPLE_ARITY: Final[int] = 2
 
-_SKIP_DIRS: Final[frozenset[str]] = frozenset({"tests", "benchmarks"})
+_SKIP_DIRS: Final[frozenset[str]] = frozenset({"tests", "benchmarks", "_cometbft"})
 _SKIP_HEADER_LINES: Final[int] = 5
+_TUPLE_NAMES: Final[frozenset[str]] = frozenset({"tuple", "Tuple"})
 
 
 def _is_skipped_path(path: Path | None) -> bool:
@@ -31,9 +34,46 @@ def _is_skipped_path(path: Path | None) -> bool:
     return path.suffix == ".pyi" or bool(_SKIP_DIRS.intersection(path.parts))
 
 
-def _has_class_reason(node: ast.ClassDef, reasons: set[int]) -> bool:
+def _has_def_reason(
+    node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, reasons: set[int]
+) -> bool:
     first_line = node.decorator_list[0].lineno if node.decorator_list else node.lineno
     return any(line in reasons for line in range(first_line - 1, node.lineno + 1))
+
+
+def _annotation_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return None
+
+
+def _wide_tuple_arity(expr: ast.expr) -> int | None:
+    """Return the fixed tuple element count when ``expr`` contains a 3+ element tuple."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        try:
+            expr = ast.parse(expr.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        left = _wide_tuple_arity(expr.left)
+        return left if left is not None else _wide_tuple_arity(expr.right)
+    if not isinstance(expr, ast.Subscript):
+        return None
+    name = _annotation_name(expr.value)
+    if name in _TUPLE_NAMES and isinstance(expr.slice, ast.Tuple):
+        elements = expr.slice.elts
+        has_ellipsis = any(
+            isinstance(elt, ast.Constant) and elt.value is Ellipsis for elt in elements
+        )
+        if not has_ellipsis and len(elements) > MAX_RETURN_TUPLE_ARITY:
+            return len(elements)
+    return None
+
+
+def _is_tuple_return_scope(path: Path | None) -> bool:
+    return path is None or path.is_relative_to(Path("src"))
 
 
 def _has_module_reason(tree: ast.Module, reasons: set[int]) -> bool:
@@ -114,7 +154,7 @@ def structure_policy(
     reasons: set[int],
     path: Path | None = None,
 ) -> Iterator[tuple[int, str]]:
-    """Yield advisory DN016 (class size) and DN017 (module size) warnings."""
+    """Yield advisory DN016 (class size), DN017 (module size), and DN019 (tuple return) warnings."""
     if _is_skipped_path(path):
         return
     line_count = len(source.splitlines())
@@ -130,8 +170,11 @@ def structure_policy(
             f"(aim for <={MAX_MODULE_LINES} lines, <={MAX_MODULE_FUNCTIONS} functions). "
             "Consider Split Phase or Extract Module (or justify with # lint-reason:).",
         )
+    check_tuple_returns = _is_tuple_return_scope(path)
+    if check_tuple_returns:
+        yield from _wide_tuple_warnings(tree, reasons)
     for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef) or _has_class_reason(node, reasons):
+        if not isinstance(node, ast.ClassDef) or _has_def_reason(node, reasons):
             continue
         methods, attrs, span = _class_metrics(node)
         if methods > MAX_CLASS_METHODS or attrs > MAX_CLASS_ATTRIBUTES or span > MAX_CLASS_LINES:
@@ -141,5 +184,21 @@ def structure_policy(
                 f"{span} lines (aim for <={MAX_CLASS_METHODS} methods, "
                 f"<={MAX_CLASS_ATTRIBUTES} attrs, <={MAX_CLASS_LINES} lines). "
                 "Consider Extract Class or Unit of Work for distinct state groups "
+                "(or justify with # lint-reason:).",
+            )
+
+
+def _wide_tuple_warnings(tree: ast.Module, reasons: set[int]) -> Iterator[tuple[int, str]]:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        if node.returns is None or _has_def_reason(node, reasons):
+            continue
+        arity = _wide_tuple_arity(node.returns)
+        if arity is not None:
+            yield (
+                node.lineno,
+                f"warning DN019 {node.name} returns a {arity}-tuple; "
+                "prefer a frozen @dataclass(slots=True) or NamedTuple "
                 "(or justify with # lint-reason:).",
             )

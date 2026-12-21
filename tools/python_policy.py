@@ -89,10 +89,10 @@ def _reasons(source: str) -> set[int]:
 def diagnostics(source: str, *, path: Path | None = None) -> Iterator[tuple[int, str]]:
     """Yield one-based source lines and actionable lint messages."""
     tree = ast.parse(source)
-    if path is not None:
-        yield from forbidden_imports(path, tree)
-    yield from numeric_states(tree)
     reasons = _reasons(source)
+    if path is not None:
+        yield from forbidden_imports(path, tree, reasons=reasons)
+    yield from numeric_states(tree)
     names = _suppressors(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):

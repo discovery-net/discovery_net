@@ -99,13 +99,50 @@ def _verification_forbidden_imports(
         )
 
 
-def forbidden_imports(path: Path, tree: ast.Module) -> Iterator[tuple[int, str]]:
+def _is_private_segment(segment: str) -> bool:
+    return segment.startswith("_") and not (segment.startswith("__") and segment.endswith("__"))
+
+
+def _cross_package_private_imports(
+    layer: str,
+    relative: Path,
+    package: str,
+    tree: ast.Module,
+    reasons: set[int],
+) -> Iterator[tuple[int, str]]:
+    """Flag DN018 imports of private modules or symbols from another discovery_net subpackage."""
+    if layer == "_cometbft" or len(relative.parts) < 2:
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Import | ast.ImportFrom):
+            continue
+        if node.lineno in reasons or node.lineno - 1 in reasons:
+            continue
+        for target in _targets(node, package):
+            parts = target.split(".")
+            if len(parts) < 3 or parts[0] != "discovery_net" or parts[1] == layer:
+                continue
+            if any(_is_private_segment(segment) for segment in parts[2:]):
+                yield (
+                    node.lineno,
+                    f"DN018 {layer} must not import private {target} from {parts[1]}; "
+                    "export a public helper or justify with # lint-reason:",
+                )
+
+
+def forbidden_imports(
+    path: Path,
+    tree: ast.Module,
+    *,
+    reasons: set[int] | None = None,
+) -> Iterator[tuple[int, str]]:
     """Resolve absolute and relative imports in source files, including local imports."""
     if not path.is_relative_to(_ROOT):
         return
     relative = path.relative_to(_ROOT)
     layer = relative.parts[0]
     package = ".".join(("discovery_net", *relative.parent.parts))
+    yield from _cross_package_private_imports(layer, relative, package, tree, reasons or set())
     if layer == "verification":
         yield from _verification_forbidden_imports(relative, package, tree)
         return
