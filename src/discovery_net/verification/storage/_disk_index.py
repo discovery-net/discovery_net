@@ -5,7 +5,7 @@ active pin counts, and deferred LRU updates synchronized atomically with the
 SQLite ``blobs``, ``records``, and ``disputes`` tables via ``BEGIN IMMEDIATE``
 transactions and rollback re-hydration.
 
-Depends only on the Python standard library and ``verification_v2`` contracts.
+Depends only on the Python standard library and ``verification`` contracts.
 """
 
 import sqlite3

@@ -1,4 +1,4 @@
-"""Tests for verification_v2.storage.MemoryCheckStore and isolation invariants."""
+"""Tests for verification.storage.MemoryCheckStore and isolation invariants."""
 
 from __future__ import annotations
 
@@ -17,31 +17,31 @@ from typing import Any
 
 import pytest
 
-from discovery_net.verification_v2 import storage as storage_module
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification import storage as storage_module
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification.checking.backends import (
     Bundle,
     CheckedBundle,
     CheckKey,
     Dispute,
 )
-from discovery_net.verification_v2.models import Checked, Rejected
-from discovery_net.verification_v2.storage import MemoryCheckStore
+from discovery_net.verification.models import Checked, Rejected
+from discovery_net.verification.storage import MemoryCheckStore
 from tests.check_store_contract import CheckStoreContractTests, StoreFactory
 
 _ALLOWED_INTERNAL = frozenset(
     {
-        "discovery_net.verification_v2.budget",
-        "discovery_net.verification_v2.checking.backends",
-        "discovery_net.verification_v2.models",
-        "discovery_net.verification_v2.storage._accounting",
-        "discovery_net.verification_v2.storage._disk",
-        "discovery_net.verification_v2.storage._disk_blobs",
-        "discovery_net.verification_v2.storage._disk_commit",
-        "discovery_net.verification_v2.storage._disk_index",
-        "discovery_net.verification_v2.storage._disk_schema",
-        "discovery_net.verification_v2.storage._eviction",
-        "discovery_net.verification_v2.storage._memory",
+        "discovery_net.verification.budget",
+        "discovery_net.verification.checking.backends",
+        "discovery_net.verification.models",
+        "discovery_net.verification.storage._accounting",
+        "discovery_net.verification.storage._disk",
+        "discovery_net.verification.storage._disk_blobs",
+        "discovery_net.verification.storage._disk_commit",
+        "discovery_net.verification.storage._disk_index",
+        "discovery_net.verification.storage._disk_schema",
+        "discovery_net.verification.storage._eviction",
+        "discovery_net.verification.storage._memory",
     }
 )
 
@@ -52,7 +52,7 @@ import types
 from pathlib import Path
 
 pkg_root = Path(sys.argv[1])
-v2_dir = pkg_root / "verification_v2"
+v2_dir = pkg_root / "verification"
 
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -149,7 +149,7 @@ def test_constructor_defaults_and_keyword_only() -> None:
 
 
 def test_public_surface_and_no_shadowing_stub() -> None:
-    storage_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification_v2/storage"
+    storage_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification/storage"
     assert not (storage_dir / "__init__.pyi").exists()
     assert storage_module.__all__ == ["DiskCheckStore", "MemoryCheckStore"]
     public_attrs = {name for name in dir(MemoryCheckStore) if not name.startswith("_")}
@@ -488,7 +488,7 @@ def test_pin_existing_dispute_skips_pin_counts_and_promoted_pin_cleans_up() -> N
 
 
 def _check_import_node(node: ast.Import | ast.ImportFrom, filename: str) -> None:
-    package = "discovery_net.verification_v2.storage"
+    package = "discovery_net.verification.storage"
     if isinstance(node, ast.Import):
         for alias in node.names:
             assert alias.name.split(".")[0] in sys.stdlib_module_names, (
@@ -526,7 +526,7 @@ def test_memory_store_preserves_object_identity() -> None:
 
 
 def test_storage_import_allowlist() -> None:
-    storage_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification_v2/storage"
+    storage_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification/storage"
     for py_file in sorted(storage_dir.glob("*.py")):
         _check_file_imports(py_file)
 

@@ -1,7 +1,7 @@
 """Public interface for the Discovery Net knowledge graph.
 
 Uses PEP 562 lazy re-exports so importing standalone stdlib-only subpackages
-such as ``discovery_net.verification_v2`` never pulls in ``knowledge_graph``
+such as ``discovery_net.verification`` never pulls in ``knowledge_graph``
 or third-party dependencies.
 """
 

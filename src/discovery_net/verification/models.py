@@ -1,4 +1,4 @@
-"""Immutable graph inputs and local check outcomes for verification_v2.
+"""Immutable graph inputs and local check outcomes for verification.
 
 Defines the pure value types crossing module boundaries: source files,
 role-specific artifacts (``Definition``, ``Claim``, ``Axiom``, ``Proof``,

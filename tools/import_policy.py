@@ -9,13 +9,13 @@ from pathlib import Path
 _ROOT = Path("src/discovery_net")
 _APPLICATIONS = ("entrypoints", "inspector", "research", "graphql")
 _FORBIDDEN = {
-    "knowledge_graph": (*_APPLICATIONS, "node", "verification_v2", "wire"),
-    "wire": (*_APPLICATIONS, "node", "verification_v2"),
-    "ledger": (*_APPLICATIONS, "node", "verification_v2"),
-    "node": (*_APPLICATIONS, "verification_v2"),
+    "knowledge_graph": (*_APPLICATIONS, "node", "verification", "wire"),
+    "wire": (*_APPLICATIONS, "node", "verification"),
+    "ledger": (*_APPLICATIONS, "node", "verification"),
+    "node": (*_APPLICATIONS, "verification"),
 }
-_V2_ROOT = "discovery_net.verification_v2"
-_V2_INTERNAL = (
+_VERIFICATION_ROOT = "discovery_net.verification"
+_VERIFICATION_INTERNAL = (
     "models",
     "budget",
     "_lean_syntax",
@@ -26,7 +26,7 @@ _V2_INTERNAL = (
     "lean",
     "runtime",
 )
-_V2_ALLOWED: dict[str, tuple[str, ...]] = {
+_VERIFICATION_ALLOWED: dict[str, tuple[str, ...]] = {
     "models": (),
     "budget": (),
     "_lean_syntax": ("models", "budget"),
@@ -36,7 +36,7 @@ _V2_ALLOWED: dict[str, tuple[str, ...]] = {
     "evaluation": ("evaluation", "models", "budget"),
     "storage": ("storage", "models", "budget", "checking.backends"),
     "lean": ("lean", "_lean_syntax", "models", "budget", "checking.backends"),
-    "runtime": _V2_INTERNAL,
+    "runtime": _VERIFICATION_INTERNAL,
     "__init__": ("models", "budget", "evaluation", "runtime"),
 }
 
@@ -54,7 +54,7 @@ def _targets(node: ast.Import | ast.ImportFrom, package: str) -> Iterator[str]:
         yield f"{module}.{alias.name}"
 
 
-def _v2_component(relative: Path) -> str:
+def _verification_component(relative: Path) -> str:
     rest = relative.parts[1:]
     if not rest:
         return ""
@@ -65,26 +65,26 @@ def _v2_component(relative: Path) -> str:
     return rest[0]
 
 
-def _is_allowed_v2_target(target: str, prefixes: tuple[str, ...]) -> bool:
+def _is_allowed_verification_target(target: str, prefixes: tuple[str, ...]) -> bool:
     if target.split(".", 1)[0] in sys.stdlib_module_names:
         return True
     return bool(prefixes) and (target + ".").startswith(prefixes)
 
 
-def _v2_forbidden_imports(
+def _verification_forbidden_imports(
     relative: Path, package: str, tree: ast.Module
 ) -> Iterator[tuple[int, str]]:
-    component = _v2_component(relative)
-    allowed = _V2_ALLOWED.get(component, ())
-    prefixes = tuple(f"{_V2_ROOT}.{sub}." for sub in allowed)
-    label = f"verification_v2.{component}" if component else "verification_v2"
+    component = _verification_component(relative)
+    allowed = _VERIFICATION_ALLOWED.get(component, ())
+    prefixes = tuple(f"{_VERIFICATION_ROOT}.{sub}." for sub in allowed)
+    label = f"verification.{component}" if component else "verification"
     for node in ast.walk(tree):
         if not isinstance(node, ast.Import | ast.ImportFrom):
             continue
         yield from (
             (node.lineno, f"DN008 {label} must not import {target}")
             for target in _targets(node, package)
-            if not _is_allowed_v2_target(target, prefixes)
+            if not _is_allowed_verification_target(target, prefixes)
         )
 
 
@@ -95,8 +95,8 @@ def forbidden_imports(path: Path, tree: ast.Module) -> Iterator[tuple[int, str]]
     relative = path.relative_to(_ROOT)
     layer = relative.parts[0]
     package = ".".join(("discovery_net", *relative.parent.parts))
-    if layer == "verification_v2":
-        yield from _v2_forbidden_imports(relative, package, tree)
+    if layer == "verification":
+        yield from _verification_forbidden_imports(relative, package, tree)
         return
     if layer not in _FORBIDDEN:
         return

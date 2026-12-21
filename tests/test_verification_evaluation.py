@@ -14,9 +14,9 @@ from typing import Any, TypeAliasType, get_args, get_type_hints
 
 import pytest
 
-from discovery_net.verification_v2 import evaluation
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
-from discovery_net.verification_v2.evaluation import (
+from discovery_net.verification import evaluation
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification.evaluation import (
     AssessmentResult,
     AssessmentStatus,
     DerivationResult,
@@ -24,7 +24,7 @@ from discovery_net.verification_v2.evaluation import (
     assess,
     check_derivation,
 )
-from discovery_net.verification_v2.models import (
+from discovery_net.verification.models import (
     Artifact,
     Axiom,
     Blocked,

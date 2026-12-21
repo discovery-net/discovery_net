@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark suite for verification_v2.runtime DoS resistance, scaling, and allocations.
+"""Benchmark suite for verification.runtime DoS resistance, scaling, and allocations.
 
 Usage:
     # 1. Run all scenarios and enforce CI-safe thresholds
@@ -41,8 +41,8 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
-from discovery_net.verification_v2.budget import Budget, Limits  # noqa: E402
-from discovery_net.verification_v2.checking.backends import (  # noqa: E402
+from discovery_net.verification.budget import Budget, Limits  # noqa: E402
+from discovery_net.verification.checking.backends import (  # noqa: E402
     Bundle,
     CheckedBundle,
     CheckKey,
@@ -52,11 +52,11 @@ from discovery_net.verification_v2.checking.backends import (  # noqa: E402
     Record,
     ReplayResult,
 )
-from discovery_net.verification_v2.evaluation import (  # noqa: E402
+from discovery_net.verification.evaluation import (  # noqa: E402
     AssessmentResult,
     AssessmentStatus,
 )
-from discovery_net.verification_v2.models import (  # noqa: E402
+from discovery_net.verification.models import (  # noqa: E402
     Artifact,
     Checked,
     Claim,
@@ -69,8 +69,8 @@ from discovery_net.verification_v2.models import (  # noqa: E402
     VerificationContext,
     VerificationRequest,
 )
-from discovery_net.verification_v2.runtime import LimitExceeded, LocalEngine  # noqa: E402
-from discovery_net.verification_v2.storage import MemoryCheckStore  # noqa: E402
+from discovery_net.verification.runtime import LimitExceeded, LocalEngine  # noqa: E402
+from discovery_net.verification.storage import MemoryCheckStore  # noqa: E402
 
 type ScenarioName = Literal[
     "candidate_flood_single_claim",
@@ -777,7 +777,7 @@ def _write_report(out_path: Path, report: BenchmarkReport) -> None:
 def _print_header(report: BenchmarkReport) -> None:
     dirty_tag = "*" if report.git_dirty else ""
     print(
-        f"=== verification_v2.runtime Benchmark [{report.label}] ===\n"
+        f"=== verification.runtime Benchmark [{report.label}] ===\n"
         f"Git: {report.git_branch}@{report.git_sha}{dirty_tag} | "
         f"Python {report.python_version} | {report.platform_info} | "
         f"CPUs: {report.cpu_count}\n"
@@ -1002,7 +1002,7 @@ def plot_reports(args: argparse.Namespace) -> int:
     _plot_bar_panel(ax_ratio, runs, common, "scaling_ratio")
     ax_ratio.set_title("2N / N Scaling Ratio (lower is better)")
     ax_ratio.set_ylabel("ratio")
-    fig.suptitle("verification_v2.runtime Benchmark Comparison", fontweight="bold")
+    fig.suptitle("verification.runtime Benchmark Comparison", fontweight="bold")
     fig.tight_layout()
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

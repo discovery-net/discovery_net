@@ -4,7 +4,7 @@ Separates the low-level SQLite format, PRAGMA configuration, schema checks, and
 row encoding/decoding boundary from ``_DiskIndex``'s transactional LRU and pin
 state machine.
 
-Depends only on the Python standard library and ``verification_v2`` contracts.
+Depends only on the Python standard library and ``verification`` contracts.
 """
 
 import re

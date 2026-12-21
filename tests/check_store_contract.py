@@ -9,8 +9,8 @@ from typing import Protocol
 
 import pytest
 
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification.checking.backends import (
     Bundle,
     CheckedBundle,
     CheckKey,
@@ -19,7 +19,7 @@ from discovery_net.verification_v2.checking.backends import (
     Record,
     verdict_of,
 )
-from discovery_net.verification_v2.models import Checked, Rejected
+from discovery_net.verification.models import Checked, Rejected
 
 
 class StoreFactory(Protocol):

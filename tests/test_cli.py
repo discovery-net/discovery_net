@@ -59,9 +59,9 @@ from discovery_net.submission import (
     OutgoingRelation,
     SubmissionReceipt,
 )
-from discovery_net.verification_v2 import AssessmentStatus, LimitExceeded
-from discovery_net.verification_v2.budget import Budget
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification import AssessmentStatus, LimitExceeded
+from discovery_net.verification.budget import Budget
+from discovery_net.verification.checking.backends import (
     Bundle,
     CheckedBundle,
     CheckKey,
@@ -71,8 +71,8 @@ from discovery_net.verification_v2.checking.backends import (
     Record,
     ReplayResult,
 )
-from discovery_net.verification_v2.models import Axiom, Checked, Rejected
-from discovery_net.verification_v2.storage import DiskCheckStore, MemoryCheckStore
+from discovery_net.verification.models import Axiom, Checked, Rejected
+from discovery_net.verification.storage import DiskCheckStore, MemoryCheckStore
 from discovery_net.wire import artifact_ref, encode_transaction, sign_artifact, sign_transaction
 
 PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
@@ -477,7 +477,7 @@ def test_lazy_package_exports_preserve_public_api_and_stdlib_isolation() -> None
     assert discovery_net.__getattr__("Contribution") is Contribution
     with pytest.raises(AttributeError):
         discovery_net.__getattr__("nonexistent_export")
-    _assert_stdlib_only_v2_import()
+    _assert_stdlib_only_verification_import()
 
 
 def test_cli_rejects_allow_unsandboxed_and_missing_or_non_lean_artifacts(
@@ -945,15 +945,15 @@ def _assert_tx_accepted(entries: tuple[ArtifactLedgerEntry, ...]) -> None:
         ledger, _ = ledger.append_transaction(item)
 
 
-def _assert_stdlib_only_v2_import() -> None:
+def _assert_stdlib_only_verification_import() -> None:
     src_root = Path(__file__).resolve().parents[1] / "src"
     script = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
-        "import discovery_net.verification_v2, discovery_net.verification_v2.lean, "
-        "discovery_net.verification_v2.storage; "
+        "import discovery_net.verification, discovery_net.verification.lean, "
+        "discovery_net.verification.storage; "
         "bad = [m for m in sys.modules if m.startswith('discovery_net.') "
-        "and not m.startswith('discovery_net.verification_v2')]; assert not bad, bad; "
-        "from discovery_net.verification_v2.lean import LeanArtifactChecker; "
+        "and not m.startswith('discovery_net.verification')]; assert not bad, bad; "
+        "from discovery_net.verification.lean import LeanArtifactChecker; "
         "assert len(LeanArtifactChecker().policy_fingerprint) == 32"
     )
     proc = subprocess.run(

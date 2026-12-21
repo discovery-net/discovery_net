@@ -281,10 +281,10 @@ def test_unused_members_are_advisory_and_reads_are_respected(
         ("ledger/reader.py", "from ..node.store import queries"),
         ("knowledge_graph/models.py", "from discovery_net.wire import codec"),
         ("wire/codec.py", "def f():\n    from ..node import runtime"),
-        ("knowledge_graph/models.py", "from discovery_net.verification_v2 import models"),
-        ("wire/codec.py", "from ..verification_v2 import budget"),
-        ("ledger/reader.py", "import discovery_net.verification_v2.checking"),
-        ("node/store/reader.py", "from discovery_net.verification_v2 import planning"),
+        ("knowledge_graph/models.py", "from discovery_net.verification import models"),
+        ("wire/codec.py", "from ..verification import budget"),
+        ("ledger/reader.py", "import discovery_net.verification.checking"),
+        ("node/store/reader.py", "from discovery_net.verification import planning"),
     ],
 )
 def test_forbidden_imports(path: str, source: str) -> None:
@@ -308,7 +308,7 @@ def test_layer_violation_blocks_lint(capfd: pytest.CaptureFixture[str]) -> None:
         ("src/discovery_net/node/util.py", "from .. import inspector_helpers"),
         ("src/discovery_net/node/util.py", "from ..ledger.reader import LedgerIdentity"),
         ("src/discovery_net/entrypoints/cli.py", "from ..inspector import models"),
-        ("tests/verification_v2/test_example.py", "import discovery_net.inspector"),
+        ("tests/verification/test_example.py", "import discovery_net.inspector"),
     ],
 )
 def test_allowed_imports(path: str, source: str) -> None:
@@ -318,50 +318,50 @@ def test_allowed_imports(path: str, source: str) -> None:
 @pytest.mark.parametrize(
     ("path", "source"),
     [
-        ("verification_v2/models.py", "from .budget import Budget"),
-        ("verification_v2/models.py", "import pydantic"),
-        ("verification_v2/budget.py", "from .models import Ref"),
-        ("verification_v2/_lean_syntax.py", "from .planning import Plan"),
-        ("verification_v2/_lean_syntax.py", "from .lean import LeanArtifactChecker"),
-        ("verification_v2/_lean_syntax.py", "import pydantic"),
-        ("verification_v2/checking/backends.py", "from . import open_session"),
-        ("verification_v2/checking/backends.py", "from ._session import CheckSession"),
-        ("verification_v2/checking/backends.py", "from ..planning import Plan"),
-        ("verification_v2/checking/_session.py", "from ..planning import Plan"),
-        ("verification_v2/checking/_session.py", "from .._lean_syntax import RESERVED_ROOTS"),
-        ("verification_v2/checking/_session.py", "from ..evaluation import assess"),
-        ("verification_v2/checking/_session.py", "from ..storage import sqlite"),
-        ("verification_v2/checking/_session.py", "from ..lean import runner"),
-        ("verification_v2/checking/_session.py", "from ..runtime import Engine"),
+        ("verification/models.py", "from .budget import Budget"),
+        ("verification/models.py", "import pydantic"),
+        ("verification/budget.py", "from .models import Ref"),
+        ("verification/_lean_syntax.py", "from .planning import Plan"),
+        ("verification/_lean_syntax.py", "from .lean import LeanArtifactChecker"),
+        ("verification/_lean_syntax.py", "import pydantic"),
+        ("verification/checking/backends.py", "from . import open_session"),
+        ("verification/checking/backends.py", "from ._session import CheckSession"),
+        ("verification/checking/backends.py", "from ..planning import Plan"),
+        ("verification/checking/_session.py", "from ..planning import Plan"),
+        ("verification/checking/_session.py", "from .._lean_syntax import RESERVED_ROOTS"),
+        ("verification/checking/_session.py", "from ..evaluation import assess"),
+        ("verification/checking/_session.py", "from ..storage import sqlite"),
+        ("verification/checking/_session.py", "from ..lean import runner"),
+        ("verification/checking/_session.py", "from ..runtime import Engine"),
         (
-            "verification_v2/checking/_session.py",
-            "from discovery_net.verification_v2 import Limits",
+            "verification/checking/_session.py",
+            "from discovery_net.verification import Limits",
         ),
-        ("verification_v2/checking/_session.py", "import discovery_net.node"),
-        ("verification_v2/checking/_session.py", "import cryptography"),
-        ("verification_v2/planning/_plan.py", "from ..checking import open_session"),
-        ("verification_v2/planning/_plan.py", "from ..lean import LeanArtifactChecker"),
-        ("verification_v2/evaluation/_solver.py", "from ..planning import Plan"),
-        ("verification_v2/evaluation/_solver.py", "from .._lean_syntax import RESERVED_ROOTS"),
-        ("verification_v2/storage/sqlite.py", "from ..checking import open_session"),
-        ("verification_v2/storage/sqlite.py", "from ..checking._session import CheckSession"),
-        ("verification_v2/storage/sqlite.py", "from ..lean import runner"),
-        ("verification_v2/storage/sqlite.py", "from .._lean_syntax import RESERVED_ROOTS"),
-        ("verification_v2/lean/runner.py", "from ..checking import open_session"),
-        ("verification_v2/lean/runner.py", "from ..planning import Plan"),
-        ("verification_v2/lean/runner.py", "from ..storage import sqlite"),
-        ("verification_v2/runtime/engine.py", "import discovery_net.verification_v2"),
-        ("verification_v2/runtime/engine.py", "from discovery_net.verification_v2 import Engine"),
-        ("verification_v2/runtime/engine.py", "from .. import Engine"),
-        ("verification_v2/__init__.py", "from .checking import open_session"),
-        ("verification_v2/__init__.py", "from .planning import Plan"),
-        ("verification_v2/__init__.py", "from .storage import sqlite"),
-        ("verification_v2/__init__.py", "from .lean import runner"),
-        ("verification_v2/undeclared/mod.py", "from ..models import Ref"),
-        ("verification_v2/undeclared.py", "from .budget import Budget"),
+        ("verification/checking/_session.py", "import discovery_net.node"),
+        ("verification/checking/_session.py", "import cryptography"),
+        ("verification/planning/_plan.py", "from ..checking import open_session"),
+        ("verification/planning/_plan.py", "from ..lean import LeanArtifactChecker"),
+        ("verification/evaluation/_solver.py", "from ..planning import Plan"),
+        ("verification/evaluation/_solver.py", "from .._lean_syntax import RESERVED_ROOTS"),
+        ("verification/storage/sqlite.py", "from ..checking import open_session"),
+        ("verification/storage/sqlite.py", "from ..checking._session import CheckSession"),
+        ("verification/storage/sqlite.py", "from ..lean import runner"),
+        ("verification/storage/sqlite.py", "from .._lean_syntax import RESERVED_ROOTS"),
+        ("verification/lean/runner.py", "from ..checking import open_session"),
+        ("verification/lean/runner.py", "from ..planning import Plan"),
+        ("verification/lean/runner.py", "from ..storage import sqlite"),
+        ("verification/runtime/engine.py", "import discovery_net.verification"),
+        ("verification/runtime/engine.py", "from discovery_net.verification import Engine"),
+        ("verification/runtime/engine.py", "from .. import Engine"),
+        ("verification/__init__.py", "from .checking import open_session"),
+        ("verification/__init__.py", "from .planning import Plan"),
+        ("verification/__init__.py", "from .storage import sqlite"),
+        ("verification/__init__.py", "from .lean import runner"),
+        ("verification/undeclared/mod.py", "from ..models import Ref"),
+        ("verification/undeclared.py", "from .budget import Budget"),
     ],
 )
-def test_verification_v2_forbidden_imports(path: str, source: str) -> None:
+def test_verification_forbidden_imports(path: str, source: str) -> None:
     full_path = Path("src/discovery_net") / path
     findings = list(forbidden_imports(full_path, ast.parse(source)))
     assert len(findings) == 1
@@ -372,34 +372,34 @@ def test_verification_v2_forbidden_imports(path: str, source: str) -> None:
 @pytest.mark.parametrize(
     ("path", "source"),
     [
-        ("verification_v2/models.py", "from dataclasses import dataclass"),
-        ("verification_v2/budget.py", "from __future__ import annotations\nimport threading"),
+        ("verification/models.py", "from dataclasses import dataclass"),
+        ("verification/budget.py", "from __future__ import annotations\nimport threading"),
         (
-            "verification_v2/_lean_syntax.py",
+            "verification/_lean_syntax.py",
             "from .models import Source\nfrom .budget import Budget",
         ),
-        ("verification_v2/checking/backends.py", "from ..models import Artifact"),
-        ("verification_v2/checking/backends.py", "from ..budget import Budget"),
-        ("verification_v2/checking/_session.py", "import hashlib\nfrom ..models import Ref"),
-        ("verification_v2/checking/_session.py", "from ..budget import Budget"),
-        ("verification_v2/checking/_session.py", "from .backends import CheckStore"),
-        ("verification_v2/checking/_session.py", "from ._keys import compute_check_key"),
+        ("verification/checking/backends.py", "from ..models import Artifact"),
+        ("verification/checking/backends.py", "from ..budget import Budget"),
+        ("verification/checking/_session.py", "import hashlib\nfrom ..models import Ref"),
+        ("verification/checking/_session.py", "from ..budget import Budget"),
+        ("verification/checking/_session.py", "from .backends import CheckStore"),
+        ("verification/checking/_session.py", "from ._keys import compute_check_key"),
         (
-            "verification_v2/planning/_plan.py",
+            "verification/planning/_plan.py",
             "from ..models import Source\n"
             "from . import _imports\n"
             "from .._lean_syntax import RESERVED_ROOTS",
         ),
-        ("verification_v2/evaluation/_solver.py", "from ..budget import Budget"),
-        ("verification_v2/storage/sqlite.py", "from ..checking.backends import CheckStore"),
-        ("verification_v2/storage/sqlite.py", "from ..checking import backends"),
-        ("verification_v2/lean/runner.py", "from ..checking.backends import ArtifactChecker"),
+        ("verification/evaluation/_solver.py", "from ..budget import Budget"),
+        ("verification/storage/sqlite.py", "from ..checking.backends import CheckStore"),
+        ("verification/storage/sqlite.py", "from ..checking import backends"),
+        ("verification/lean/runner.py", "from ..checking.backends import ArtifactChecker"),
         (
-            "verification_v2/lean/runner.py",
+            "verification/lean/runner.py",
             "from ..models import Checked\nfrom .._lean_syntax import extract_imports",
         ),
         (
-            "verification_v2/runtime/engine.py",
+            "verification/runtime/engine.py",
             "from ..checking import open_session\n"
             "from ..planning import Plan\n"
             "from ..evaluation import assess\n"
@@ -409,16 +409,16 @@ def test_verification_v2_forbidden_imports(path: str, source: str) -> None:
             "from ..budget import Budget",
         ),
         (
-            "verification_v2/__init__.py",
+            "verification/__init__.py",
             "from .models import Artifact\n"
             "from .budget import Limits\n"
             "from .evaluation import AssessmentResult\n"
             "from .runtime import Engine",
         ),
-        ("verification_v2/undeclared/mod.py", "import hashlib"),
+        ("verification/undeclared/mod.py", "import hashlib"),
     ],
 )
-def test_verification_v2_allowed_imports(path: str, source: str) -> None:
+def test_verification_allowed_imports(path: str, source: str) -> None:
     assert not list(diagnostics(source, path=Path("src/discovery_net") / path))
 
 

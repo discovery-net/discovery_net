@@ -1,4 +1,4 @@
-"""Unit, mock, and live pinned-Mathlib tests for ``verification_v2.lean``."""
+"""Unit, mock, and live pinned-Mathlib tests for ``verification.lean``."""
 
 import json
 import os
@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification.checking.backends import (
     Binding,
     Bundle,
     CheckedBundle,
@@ -18,23 +18,23 @@ from discovery_net.verification_v2.checking.backends import (
     CompileResult,
     ReplayResult,
 )
-from discovery_net.verification_v2.evaluation import AssessmentResult, AssessmentStatus
-from discovery_net.verification_v2.lean import (
+from discovery_net.verification.evaluation import AssessmentResult, AssessmentStatus
+from discovery_net.verification.lean import (
     LeanArtifactChecker,
     LeanCheckerConfig,
 )
-from discovery_net.verification_v2.lean._bundle import (
+from discovery_net.verification.lean._bundle import (
     BundleFileInput,
     BundleMetadata,
     encode_bundle,
 )
-from discovery_net.verification_v2.lean._closure import (
+from discovery_net.verification.lean._closure import (
     _ClosureBuilder,
     _ClosureError,
     _ClosurePolicy,
 )
-from discovery_net.verification_v2.lean._exec import execute_bounded_process
-from discovery_net.verification_v2.lean._mathlib import (
+from discovery_net.verification.lean._exec import execute_bounded_process
+from discovery_net.verification.lean._mathlib import (
     MATHLIB_SPECS,
     MathlibInstallation,
     PinnedMathlibSpec,
@@ -44,7 +44,7 @@ from discovery_net.verification_v2.lean._mathlib import (
     load_mathlib,
     missing_cached_mathlib_in_reason,
 )
-from discovery_net.verification_v2.lean._paths import (
+from discovery_net.verification.lean._paths import (
     MAX_MANIFEST_BYTES,
     OLEAN_MAGIC,
     ArtifactRole,
@@ -52,12 +52,12 @@ from discovery_net.verification_v2.lean._paths import (
     has_valid_module_segments,
     is_valid_module_name,
 )
-from discovery_net.verification_v2.lean._protocol import (
+from discovery_net.verification.lean._protocol import (
     _CheckerAccepted,
     _CheckerRejected,
     parse_checker_response,
 )
-from discovery_net.verification_v2.lean._runner import (
+from discovery_net.verification.lean._runner import (
     _HostCommandSpec,
     _ProcessExited,
     _ProcessOutcome,
@@ -65,7 +65,7 @@ from discovery_net.verification_v2.lean._runner import (
     _ProcessSpec,
     _ProcessTimedOut,
 )
-from discovery_net.verification_v2.lean._toolchain import (
+from discovery_net.verification.lean._toolchain import (
     _DiscoveredLean,
     _ToolchainError,
     _ToolchainInfo,
@@ -73,8 +73,8 @@ from discovery_net.verification_v2.lean._toolchain import (
     compute_policy_fingerprint,
     load_checker_source,
 )
-from discovery_net.verification_v2.lean._workspace import _Workspace
-from discovery_net.verification_v2.models import (
+from discovery_net.verification.lean._workspace import _Workspace
+from discovery_net.verification.models import (
     Checked,
     Claim,
     Definition,
@@ -87,8 +87,8 @@ from discovery_net.verification_v2.models import (
     VerificationContext,
     VerificationRequest,
 )
-from discovery_net.verification_v2.runtime import LocalEngine
-from discovery_net.verification_v2.storage import MemoryCheckStore
+from discovery_net.verification.runtime import LocalEngine
+from discovery_net.verification.storage import MemoryCheckStore
 
 _TOOLCHAIN = "v4.36.0"
 _FAKE_OLEAN = OLEAN_MAGIC + b"\x00" * 27
@@ -998,7 +998,7 @@ def test_pinned_library_dep_probe_tight_budget_preserves_compile_failed(tmp_path
 
 def test_pinned_library_protocol_is_pure_codec(tmp_path: Path) -> None:
     proto_path = (
-        Path(__file__).resolve().parents[1] / "src/discovery_net/verification_v2/lean/_protocol.py"
+        Path(__file__).resolve().parents[1] / "src/discovery_net/verification/lean/_protocol.py"
     )
     assert "_mathlib" not in proto_path.read_text(encoding="utf-8")
     resp = tmp_path / "rej.json"

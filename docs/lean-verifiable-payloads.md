@@ -92,9 +92,9 @@ CometBFT ABCI transaction validation stays fast, pure, and deterministic — **n
   - Assumptions must be Lean statements. A proof target must be a Lean claim. A refutation can target a Lean claim or axiom.
 - Enforces same-transaction DAG acyclicity across `target ∪ dependencies ∪ assumptions` (else `INVALID_TRANSACTION`).
 
-## Anti-Spoofing Lean 4 Verifier (`verification_v2`)
+## Anti-Spoofing Lean 4 Verifier (`verification`)
 
-`discovery-net verify` runs `discovery_net.verification_v2` (`LocalEngine` + `LeanArtifactChecker` + `MemoryCheckStore` or `--cache-dir` `DiskCheckStore`) deterministically off-consensus over committed envelopes and returns one of five `AssessmentStatus` values:
+`discovery-net verify` runs `discovery_net.verification` (`LocalEngine` + `LeanArtifactChecker` + `MemoryCheckStore` or `--cache-dir` `DiskCheckStore`) deterministically off-consensus over committed envelopes and returns one of five `AssessmentStatus` values:
 
 - `verified` — a `proof` or `refutation` verified with all assumptions discharged, or a non-`axiom` `claim` discharged by an unconditionally `verified` proof.
 - `well_formed` — a `definition` (`context`), `axiom`, or unproven `claim` (`statement`) that passed kernel replay and soundness/type-purity checks.
@@ -112,7 +112,7 @@ CometBFT ABCI transaction validation stays fast, pure, and deterministic — **n
    - `claim` and `axiom` statements are verified for kernel `type : Prop` and pure types, then sealed via `Lean.writeModule` into a `.olean` (plus `.olean.server`/`.olean.private` sidecars for `module` files) containing only verified helper definitions plus `axiom <decl> : <type>`.
    - `proof` targeting `A` checks symmetric kernel definitional equality (`Environment.addDeclCore` with bijective `levelParams` renaming and zero metavariables) inside a unified check environment that deduplicates identical helper definitions copied from `A` and supports post-theorem helper lemmas referencing the main theorem.
    - `refutation` targeting `A` resolves any universe-level parameters (grounding unassigned level metavariables to `Level.zero`) and verifies the constructed refutation term (`T.{ls...} → False`) directly in the Lean 4 kernel (`Environment.addDeclCore`).
-6. **Stratified evaluation, persistent caching & dispute detection:** `verification_v2` evaluates fixed-point support and refutation over the deductively sliced subgraph, supports persistent disk caching (`--cache-dir`) and zero-compile independent kernel replay (`--mode replay`), isolates per-attempt candidate failures, reports proof/refutation `conflicts`, and promotes contradictory verdicts for the same `CheckKey` into non-evictable `Dispute` records surfaced via `dispute_detected: true` and `CRITICAL` logs.
+6. **Stratified evaluation, persistent caching & dispute detection:** `verification` evaluates fixed-point support and refutation over the deductively sliced subgraph, supports persistent disk caching (`--cache-dir`) and zero-compile independent kernel replay (`--mode replay`), isolates per-attempt candidate failures, reports proof/refutation `conflicts`, and promotes contradictory verdicts for the same `CheckKey` into non-evictable `Dispute` records surfaced via `dispute_detected: true` and `CRITICAL` logs.
 7. **Lean 4 `module` system support:** When a Lean file uses the `module` header (e.g. `public theorem`), the checker reads (`O_NOFOLLOW`), SHA-256 verifies, bundles, and replays `.olean`, `.olean.server`, and `.olean.private` via `Lean.readModuleDataParts`, auditing imports and forbidden extensions across all parts while replaying the complete kernel constants from `.olean.private`.
 
 ## Pinned Mathlib imports

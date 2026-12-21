@@ -1,4 +1,4 @@
-"""Lean 4 artifact checker backend for ``verification_v2``.
+"""Lean 4 artifact checker backend for ``verification``.
 
 Abstracts all Lean toolchain discovery, source compilation, binary bundle
 validation, OS process confinement, and independent kernel replay behind

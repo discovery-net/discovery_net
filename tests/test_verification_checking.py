@@ -14,12 +14,12 @@ from typing import Literal, get_args, get_origin, get_type_hints
 
 import pytest
 
-from discovery_net.verification_v2 import checking
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
-from discovery_net.verification_v2.checking import CheckPolicy, CheckSession, open_session
-from discovery_net.verification_v2.checking._inputs import collect_ancestors
-from discovery_net.verification_v2.checking._keys import compute_check_key
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification import checking
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification.checking import CheckPolicy, CheckSession, open_session
+from discovery_net.verification.checking._inputs import collect_ancestors
+from discovery_net.verification.checking._keys import compute_check_key
+from discovery_net.verification.checking.backends import (
     Binding,
     Bundle,
     CheckedBundle,
@@ -31,7 +31,7 @@ from discovery_net.verification_v2.checking.backends import (
     ReplayResult,
     verdict_of,
 )
-from discovery_net.verification_v2.models import (
+from discovery_net.verification.models import (
     Artifact,
     Axiom,
     Blocked,
@@ -1649,7 +1649,7 @@ def test_reuse_warm_hit_never_collects_ancestors(monkeypatch: pytest.MonkeyPatch
         raise AssertionError("collect_ancestors must not run on warm reuse hits")
 
     monkeypatch.setattr(
-        "discovery_net.verification_v2.checking._session.collect_ancestors", _forbid_walk
+        "discovery_net.verification.checking._session.collect_ancestors", _forbid_walk
     )
     with open_session(checker=checker, store=store, budget=_budget()) as session:
         for art in nodes[:-1]:

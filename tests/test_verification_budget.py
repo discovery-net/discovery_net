@@ -1,4 +1,4 @@
-"""Tests for verification_v2.budget resource limits and shared accounting."""
+"""Tests for verification.budget resource limits and shared accounting."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from typing import Any, TypeAliasType, get_args, get_type_hints
 
 import pytest
 
-from discovery_net.verification_v2 import budget as budget_module
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification import budget as budget_module
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
 
 
 class _FakeClock:
@@ -623,12 +623,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
-import verification_v2.budget as mod
+import verification.budget as mod
 
 assert Path(mod.__file__).resolve() == Path(sys.argv[2]).resolve()
 allowed = set(sys.stdlib_module_names) | set(sys.builtin_module_names) | {
     "__main__",
-    "verification_v2",
+    "verification",
     "_frozen_importlib",
     "_frozen_importlib_external",
 }
@@ -763,7 +763,7 @@ def test_concurrent_same_reservation_exit_race_never_underflows() -> None:
 
 def test_standalone_stdlib_only_isolation() -> None:
     package_root = Path(__file__).resolve().parents[1] / "src" / "discovery_net"
-    expected_file = (package_root / "verification_v2" / "budget.py").resolve()
+    expected_file = (package_root / "verification" / "budget.py").resolve()
     proc = subprocess.run(
         [
             sys.executable,

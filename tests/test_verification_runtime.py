@@ -1,4 +1,4 @@
-"""End-to-end and unit tests for discovery_net.verification_v2.runtime."""
+"""End-to-end and unit tests for discovery_net.verification.runtime."""
 
 import ast
 import subprocess
@@ -14,9 +14,9 @@ from typing import get_args, get_type_hints
 
 import pytest
 
-import discovery_net.verification_v2 as v2
-import discovery_net.verification_v2.runtime as rt
-from discovery_net.verification_v2 import (
+import discovery_net.verification as v2
+import discovery_net.verification.runtime as rt
+from discovery_net.verification import (
     Artifact,
     AssessmentResult,
     AssessmentStatus,
@@ -39,8 +39,8 @@ from discovery_net.verification_v2 import (
     VerificationRequest,
     Verifier,
 )
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded
-from discovery_net.verification_v2.checking.backends import (
+from discovery_net.verification.budget import Budget, BudgetExceeded
+from discovery_net.verification.checking.backends import (
     Bundle,
     CheckedBundle,
     CheckKey,
@@ -51,10 +51,10 @@ from discovery_net.verification_v2.checking.backends import (
     Record,
     ReplayResult,
 )
-from discovery_net.verification_v2.models import Checked, Incomplete, Rejected
-from discovery_net.verification_v2.runtime._execution import TargetStatus
-from discovery_net.verification_v2.runtime._selector import _PremiseResolver, _SequentialSelector
-from discovery_net.verification_v2.storage import MemoryCheckStore
+from discovery_net.verification.models import Checked, Incomplete, Rejected
+from discovery_net.verification.runtime._execution import TargetStatus
+from discovery_net.verification.runtime._selector import _PremiseResolver, _SequentialSelector
+from discovery_net.verification.storage import MemoryCheckStore
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = _REPO_ROOT / "src"
@@ -320,7 +320,7 @@ def _verify_once(
 
 
 def test_public_exports_and_stubs_deleted() -> None:
-    pkg_dir = _SRC_ROOT / "discovery_net" / "verification_v2"
+    pkg_dir = _SRC_ROOT / "discovery_net" / "verification"
     assert not (pkg_dir / "__init__.pyi").exists()
     assert not (pkg_dir / "runtime" / "__init__.pyi").exists()
     expected_rt = {
@@ -396,7 +396,7 @@ def _assert_stdlib_imports(tree: ast.AST) -> None:
 
 
 def test_runtime_import_allowlist_and_zero_cancel() -> None:
-    rt_dir = _SRC_ROOT / "discovery_net" / "verification_v2" / "runtime"
+    rt_dir = _SRC_ROOT / "discovery_net" / "verification" / "runtime"
     for path in sorted(rt_dir.glob("*.py")):
         text = path.read_text(encoding="utf-8")
         assert "cancel" not in text.lower(), f"unexpected cancel token in {path}"
@@ -408,11 +408,11 @@ import importlib.util, sys, types
 src = {src_repr}
 before = set(sys.modules)
 pkg = types.ModuleType("_v2_iso")
-pkg.__path__ = [src + "/discovery_net/verification_v2"]
+pkg.__path__ = [src + "/discovery_net/verification"]
 sys.modules["_v2_iso"] = pkg
 spec = importlib.util.spec_from_file_location(
-    "_v2_iso.runtime", src + "/discovery_net/verification_v2/runtime/__init__.py",
-    submodule_search_locations=[src + "/discovery_net/verification_v2/runtime"],
+    "_v2_iso.runtime", src + "/discovery_net/verification/runtime/__init__.py",
+    submodule_search_locations=[src + "/discovery_net/verification/runtime"],
 )
 mod = importlib.util.module_from_spec(spec)
 sys.modules["_v2_iso.runtime"] = mod

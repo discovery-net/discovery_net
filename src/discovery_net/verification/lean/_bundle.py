@@ -1,4 +1,4 @@
-"""Pure binary bundle codec and integrity validator for ``verification_v2.lean``.
+"""Pure binary bundle codec and integrity validator for ``verification.lean``.
 
 Implements the versioned binary bundle format (``DNLEAN\\x01\\x00``) with
 canonical JSON manifests, strict pre-allocation invariant validation, and

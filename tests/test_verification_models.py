@@ -1,4 +1,4 @@
-"""Unit tests for standalone verification_v2 value models."""
+"""Unit tests for standalone verification value models."""
 
 import ast
 import subprocess
@@ -11,8 +11,8 @@ from typing import Literal, TypeAliasType, get_args, get_origin
 
 import pytest
 
-from discovery_net.verification_v2 import models
-from discovery_net.verification_v2.models import (
+from discovery_net.verification import models
+from discovery_net.verification.models import (
     Artifact,
     Axiom,
     Blocked,

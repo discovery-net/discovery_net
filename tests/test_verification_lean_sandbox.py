@@ -1,4 +1,4 @@
-"""Unit and live OS-sandbox adversarial tests for ``verification_v2.lean``."""
+"""Unit and live OS-sandbox adversarial tests for ``verification.lean``."""
 
 import errno
 import json
@@ -15,19 +15,19 @@ from pathlib import Path
 
 import pytest
 
-from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
-from discovery_net.verification_v2.checking.backends import CheckedBundle, CheckRequest
-from discovery_net.verification_v2.lean import (
+from discovery_net.verification.budget import Budget, BudgetExceeded, Limits
+from discovery_net.verification.checking.backends import CheckedBundle, CheckRequest
+from discovery_net.verification.lean import (
     LeanArtifactChecker,
     LeanCheckerConfig,
     SandboxConfig,
 )
-from discovery_net.verification_v2.lean._exec import (
+from discovery_net.verification.lean._exec import (
     _BoundedSubprocessRunner,
     _ExecutionHooks,
     execute_bounded_process,
 )
-from discovery_net.verification_v2.lean._os_limits import (
+from discovery_net.verification.lean._os_limits import (
     _CgroupV2Scope,
     _clamp_rlimit_pair,
     _RlimitBounds,
@@ -36,8 +36,8 @@ from discovery_net.verification_v2.lean._os_limits import (
     wrap_with_macos_ulimit,
     wrap_with_prlimit,
 )
-from discovery_net.verification_v2.lean._paths import OLEAN_MAGIC
-from discovery_net.verification_v2.lean._runner import (
+from discovery_net.verification.lean._paths import OLEAN_MAGIC
+from discovery_net.verification.lean._runner import (
     _UNAVAILABLE_RUNNER,
     _HostCommandSpec,
     _ProcessExited,
@@ -52,7 +52,7 @@ from discovery_net.verification_v2.lean._runner import (
     _SandboxMountSpec,
     build_clean_env,
 )
-from discovery_net.verification_v2.lean._sandbox import (
+from discovery_net.verification.lean._sandbox import (
     _CachedProbeRunner,
     _find_true_binary,
     _LinuxBwrapRunner,
@@ -63,8 +63,8 @@ from discovery_net.verification_v2.lean._sandbox import (
     select_default_runner,
     validate_mounts,
 )
-from discovery_net.verification_v2.lean._toolchain import _DiscoveredLean, _ToolchainInfo
-from discovery_net.verification_v2.models import (
+from discovery_net.verification.lean._toolchain import _DiscoveredLean, _ToolchainInfo
+from discovery_net.verification.models import (
     Claim,
     Definition,
     Incomplete,
@@ -496,7 +496,7 @@ def test_runner_post_eof_rss_poll_and_deadline(
 ) -> None:
     close_and_sleep = "import os, time; os.close(1); os.close(2); time.sleep(5)"
     monkeypatch.setattr(
-        "discovery_net.verification_v2.lean._exec.macos_pgid_rss_bytes",
+        "discovery_net.verification.lean._exec.macos_pgid_rss_bytes",
         lambda _pgid: 100 * 1024 * 1024,
     )
     t0 = time.monotonic()
@@ -508,7 +508,7 @@ def test_runner_post_eof_rss_poll_and_deadline(
     assert isinstance(rss_out, _ProcessMemoryExceeded)
     assert time.monotonic() - t0 < 1.5
     monkeypatch.setattr(
-        "discovery_net.verification_v2.lean._exec.macos_pgid_rss_bytes", lambda _pgid: 0
+        "discovery_net.verification.lean._exec.macos_pgid_rss_bytes", lambda _pgid: 0
     )
     with pytest.raises(BudgetExceeded) as exc:
         execute_bounded_process(
@@ -607,11 +607,11 @@ def test_select_default_runner_and_linux_cgroup_fail_closed(
     assert isinstance(
         select_default_runner(LeanCheckerConfig(allow_unsandboxed=True)), _BoundedSubprocessRunner
     )
-    monkeypatch.setattr("discovery_net.verification_v2.lean._sandbox.sys.platform", "linux")
-    monkeypatch.setattr("discovery_net.verification_v2.lean._sandbox.shutil.which", lambda _n: None)
+    monkeypatch.setattr("discovery_net.verification.lean._sandbox.sys.platform", "linux")
+    monkeypatch.setattr("discovery_net.verification.lean._sandbox.shutil.which", lambda _n: None)
     assert select_default_runner(LeanCheckerConfig()) is _UNAVAILABLE_RUNNER
     monkeypatch.setattr(
-        "discovery_net.verification_v2.lean._sandbox.shutil.which", lambda n: f"/usr/bin/{n}"
+        "discovery_net.verification.lean._sandbox.shutil.which", lambda n: f"/usr/bin/{n}"
     )
     monkeypatch.delenv("DISCOVERY_NET_CGROUP_ROOT", raising=False)
     ro, rw, home, tmp = _make_mounts(tmp_path)
