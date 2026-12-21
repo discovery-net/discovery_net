@@ -35,6 +35,7 @@ from ._paths import (
     BundleFileKind,
     compute_instance_digest,
     folded_module_name,
+    has_reserved_root,
     module_to_rel_path,
 )
 from ._workspace import _WorkspaceDirs, set_tree_readonly, write_new_file
@@ -173,7 +174,7 @@ def _stage_modules(
 ) -> None:
     meta = decoded.manifest.meta
     for mod in meta.self_order:
-        if folded_module_name(mod.partition(".")[0]) in reserved_roots:
+        if has_reserved_root(mod, reserved_roots):
             raise _ClosureError(Rejected("reserved_module_shadow"))
         folded = folded_module_name(mod)
         prev = acc.staged.get(folded)
@@ -220,8 +221,6 @@ class _ClosureBuilder:
         ]
         self._walk_deps(seeds, acc)
         for mod in self_order:
-            if folded_module_name(mod.partition(".")[0]) in self._policy.reserved_roots:
-                raise _ClosureError(Rejected("reserved_module_shadow"))
             if folded_module_name(mod) in acc.staged:
                 raise _ClosureError(Rejected("module_collision"))
         target = self._stage_target(target_hex, acc.staged) if target_hex is not None else None
@@ -377,7 +376,7 @@ class _ClosureBuilder:
         acc = self._walk_target_deps(meta.dep_instances, ro_deps_staged)
         target_self: list[tuple[str, Path]] = []
         for mod in meta.self_order:
-            if folded_module_name(mod.partition(".")[0]) in self._policy.reserved_roots:
+            if has_reserved_root(mod, self._policy.reserved_roots):
                 raise _ClosureError(Rejected("reserved_module_shadow"))
             if folded_module_name(mod) in acc.staged:
                 raise _ClosureError(Rejected("module_collision"))

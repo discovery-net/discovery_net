@@ -1,16 +1,13 @@
-"""Compilation, kernel replay execution, and result assembly for Lean checks.
+"""Compilation, output harvesting, and result assembly for Lean checks.
 
-Encapsulates the stateless execution steps orchestrated by
-``LeanArtifactChecker``: compiling Lean sources in topological order with
-strict ``O_NOFOLLOW`` output collection, invoking the trusted kernel checker,
-and encoding or re-verifying bundles (including Lean 4.36 module sidecars).
+Encapsulates source compilation with strict ``O_NOFOLLOW`` output collection,
+zero-compile self staging, and bundle encoding or replay finalization (including
+Lean 4.36 module sidecars).
 """
 
-import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from ..budget import Budget
 from ..checking.backends import Bundle, CheckedBundle, CheckRequest, CompileResult, ReplayResult
@@ -27,17 +24,7 @@ from ._paths import (
     module_to_rel_path,
     type_digest_prefix,
 )
-from ._protocol import (
-    _CheckerAccepted,
-    _CheckerCommand,
-    _CheckerIO,
-    _ContextRequest,
-    _ProofRequest,
-    _ProofTargetPayload,
-    _StatementRequest,
-    build_checker_request,
-    parse_checker_response,
-)
+from ._protocol import _CheckerCommand, _CheckerIO, _StatementRequest
 from ._request import _ValidatedRequest
 from ._runner import (
     _ProcessRunner,
@@ -237,134 +224,6 @@ def compile_sources(
         self_oleans.append((mod, dest_olean))
     set_tree_readonly(ctx.ws.ro_self)
     return _CompileArtifactState(tuple(self_oleans), bundle_files, rem)
-
-
-def _build_statement_command(
-    io: _CheckerIO,
-    ctx: _ExecutionContext,
-    closure: _StagedClosure,
-    self_oleans: tuple[tuple[str, Path], ...],
-) -> _StatementRequest:
-    val = ctx.validated
-    sealed_out = ctx.ws.sealed_staging / module_to_rel_path(val.entrypoint_module, ".olean")
-    make_private_dir(sealed_out.parent)
-    stmt_kind: Literal["claim", "axiom"] = "axiom" if val.role == "axiom" else "claim"
-    assert val.declaration is not None
-    return _StatementRequest(
-        io=io,
-        dep_oleans=closure.dep_oleans,
-        self_oleans=self_oleans,
-        entrypoint_module=val.entrypoint_module,
-        declaration=val.declaration,
-        statement_kind=stmt_kind,
-        sealed_out_path=sealed_out,
-        verified_olean_dirs=(ctx.ws.ro_deps, ctx.ws.ro_self),
-        allowed_assumptions=closure.allowed_assumptions,
-    )
-
-
-def _build_command(
-    ctx: _ExecutionContext, closure: _StagedClosure, self_oleans: tuple[tuple[str, Path], ...]
-) -> _CheckerCommand:
-    io = _CheckerIO(
-        sysroot=ctx.toolchain.lean.sysroot,
-        response_path=ctx.ws.checker_work / "response.json",
-        type_repr_path=ctx.ws.checker_work / "type_repr.txt",
-        max_heartbeats=ctx.config.max_heartbeats,
-        max_rec_depth=ctx.config.max_rec_depth,
-        mathlib=ctx.toolchain.mathlib is not None,
-    )
-    val = ctx.validated
-    if val.role == "definition":
-        return _ContextRequest(io, closure.dep_oleans, self_oleans, closure.allowed_assumptions)
-    if val.role in {"claim", "axiom"}:
-        return _build_statement_command(io, ctx, closure, self_oleans)
-    assert val.declaration is not None and val.mode is not None
-    target_payload = (
-        _ProofTargetPayload(
-            closure.target.dep_oleans, closure.target.self_oleans, closure.target.declaration
-        )
-        if closure.target is not None
-        else None
-    )
-    return _ProofRequest(
-        io=io,
-        dep_oleans=closure.dep_oleans,
-        self_oleans=self_oleans,
-        entrypoint_module=val.entrypoint_module,
-        declaration=val.declaration,
-        mode=val.mode,
-        allowed_assumptions=closure.allowed_assumptions,
-        target=target_payload,
-    )
-
-
-def _checker_spec(
-    tc: _ToolchainInfo, req_path: Path, ctx: _ExecutionContext, *, is_statement: bool
-) -> _ProcessSpec:
-    args = (
-        (str(tc.checker_executable), str(req_path))
-        if tc.checker_executable is not None
-        else (tc.lean.lean_exe, "--threads=1", "--run", str(tc.checker_runner), str(req_path))
-    )
-    lean_entries = (str(tc.lean.libdir), str(tc.checker_dir), *(str(p) for p in tc.library_paths))
-    env = build_clean_env(
-        lean_path=os.pathsep.join(lean_entries),
-        home_dir=ctx.ws.home,
-        tmp_dir=ctx.ws.tmp,
-        shared_lib_dir=tc.lean.libdir,
-    )
-    exec_path = (
-        tc.checker_executable if tc.checker_executable is not None else Path(tc.lean.lean_exe)
-    )
-    rw_paths = (
-        (ctx.ws.checker_work, ctx.ws.sealed_staging) if is_statement else (ctx.ws.checker_work,)
-    )
-    mounts = _SandboxMountSpec(
-        exec_path=exec_path,
-        ro_paths=(
-            tc.lean.sysroot,
-            tc.lean.libdir,
-            tc.checker_dir,
-            *tc.library_paths,
-            ctx.ws.ro_deps,
-            ctx.ws.ro_self,
-            ctx.ws.target_deps,
-            ctx.ws.target_self,
-        ),
-        rw_paths=rw_paths,
-        tmpfs_paths=(ctx.ws.home, ctx.ws.tmp),
-    )
-    return _ProcessSpec(args, tc.checker_dir, env, _resource_limits(ctx.config), mounts)
-
-
-def run_kernel_checker(
-    ctx: _ExecutionContext,
-    closure: _StagedClosure,
-    self_oleans: tuple[tuple[str, Path], ...],
-    runner: _ProcessRunner,
-    budget: Budget,
-) -> tuple[_CheckerCommand, _CheckerAccepted] | Rejected | Incomplete:
-    """Invokes the trusted Lean kernel checker and strictly parses its response."""
-    command = _build_command(ctx, closure, self_oleans)
-    req_path = ctx.ws.checker_work / "request.json"
-    write_new_file(req_path, json.dumps(build_checker_request(command)).encode("utf-8"))
-    spec = _checker_spec(
-        ctx.toolchain, req_path, ctx, is_statement=isinstance(command, _StatementRequest)
-    )
-    failed = map_process_outcome(
-        runner.run(spec, budget=budget),
-        non_zero=Incomplete("checker_crashed"),
-    )
-    if failed is not None:
-        return failed
-    parsed = parse_checker_response(
-        command.io.response_path,
-        root_dir=ctx.ws.checker_work,
-        budget=budget,
-        mathlib=ctx.toolchain.mathlib,
-    )
-    return parsed if isinstance(parsed, Rejected | Incomplete) else (command, parsed)
 
 
 def _read_checked_type(

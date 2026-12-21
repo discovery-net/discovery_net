@@ -35,8 +35,9 @@ from discovery_net.verification_v2.lean._closure import (
 )
 from discovery_net.verification_v2.lean._exec import execute_bounded_process
 from discovery_net.verification_v2.lean._mathlib import (
-    MATHLIB_REVISIONS,
+    MATHLIB_SPECS,
     MathlibInstallation,
+    PinnedMathlibSpec,
     _MathlibError,
     check_mathlib_availability,
     extract_mathlib_imports,
@@ -53,6 +54,7 @@ from discovery_net.verification_v2.lean._paths import (
 )
 from discovery_net.verification_v2.lean._protocol import (
     _CheckerAccepted,
+    _CheckerRejected,
     parse_checker_response,
 )
 from discovery_net.verification_v2.lean._runner import (
@@ -196,6 +198,15 @@ def _build_synthetic_mathlib(
     mlib.mkdir(parents=True, exist_ok=True)
     (mlib / "Basic.olean").write_bytes(_FAKE_OLEAN)
     return root.resolve(), root_rev, bat_rev
+
+
+def _spec_for(rev: str, version: str = "4.36.0") -> dict[str, PinnedMathlibSpec]:
+    return {
+        version: PinnedMathlibSpec(
+            revision=rev,
+            reserved_roots=MATHLIB_SPECS["4.36.0"].reserved_roots,
+        )
+    }
 
 
 def _mock_toolchain(tmp_path: Path, mathlib: MathlibInstallation | None = None) -> _ToolchainInfo:
@@ -414,25 +425,67 @@ def test_pinned_library_policy_fingerprint_static_and_path_independent(
     src = load_checker_source()
     cfg_none = LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=None)
     cfg_a = LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=Path("/nonexistent/a"))
-    cfg_b = LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=Path("/nonexistent/b"))
+    cfg_b = LeanCheckerConfig(
+        allow_unsandboxed=True, mathlib_root=Path("/nonexistent/b"), mathlib_version="v4.36.0"
+    )
     c_none = LeanArtifactChecker(cfg_none)
     c_a = LeanArtifactChecker(cfg_a)
     c_b = LeanArtifactChecker(cfg_b)
     assert len(c_a.policy_fingerprint) == 32
     assert c_a.policy_fingerprint == c_b.policy_fingerprint
     assert c_a.policy_fingerprint != c_none.policy_fingerprint
-    alt_revs = {"4.36.0": "0" * 40}
+    alt_specs = _spec_for("0" * 40)
     fp_alt_enabled = compute_policy_fingerprint(
-        cfg_a, checker_source=src, runner_policy_tag=b"unsandboxed-v1", mathlib_revisions=alt_revs
+        cfg_a, checker_source=src, runner_policy_tag=b"unsandboxed-v1", mathlib_specs=alt_specs
     )
     fp_alt_disabled = compute_policy_fingerprint(
-        cfg_none,
-        checker_source=src,
-        runner_policy_tag=b"unsandboxed-v1",
-        mathlib_revisions=alt_revs,
+        cfg_none, checker_source=src, runner_policy_tag=b"unsandboxed-v1", mathlib_specs=alt_specs
     )
     assert fp_alt_enabled != c_a.policy_fingerprint
     assert fp_alt_disabled == c_none.policy_fingerprint
+
+
+def test_pinned_library_policy_fingerprint_version_and_reserved_roots_isolation() -> None:
+    src = load_checker_source()
+    cfg_a = LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=Path("/nonexistent/a"))
+    base_fp = LeanArtifactChecker(cfg_a).policy_fingerprint
+    extended = {**MATHLIB_SPECS, "4.37.0": PinnedMathlibSpec("1" * 40, frozenset({"mathlib"}))}
+    assert (
+        compute_policy_fingerprint(
+            cfg_a, checker_source=src, runner_policy_tag=b"unsandboxed-v1", mathlib_specs=extended
+        )
+        == base_fp
+    )
+    alt_roots = {
+        "4.36.0": PinnedMathlibSpec(
+            MATHLIB_SPECS["4.36.0"].revision, MATHLIB_SPECS["4.36.0"].reserved_roots | {"extra"}
+        )
+    }
+    assert (
+        compute_policy_fingerprint(
+            cfg_a, checker_source=src, runner_policy_tag=b"unsandboxed-v1", mathlib_specs=alt_roots
+        )
+        != base_fp
+    )
+
+
+def test_pinned_library_version_config_and_mismatch_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="mathlib_version"):
+        LeanCheckerConfig(mathlib_version="   ")
+    with pytest.raises(ValueError, match="mathlib_version"):
+        LeanCheckerConfig(mathlib_version="4.36.0\n")
+    with pytest.raises(ValueError, match="unsupported mathlib_version"):
+        LeanArtifactChecker(
+            LeanCheckerConfig(
+                allow_unsandboxed=True, mathlib_root=tmp_path, mathlib_version="9.9.9"
+            )
+        )
+    cfg = LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=tmp_path, mathlib_version="4.36.0")
+    mgr = _ToolchainManager(cfg, checker_source=b"", workspace_base=tmp_path)
+    mgr._discovered = _DiscoveredLean("4.37.0", tmp_path, tmp_path, "/mock/lean")
+    with pytest.raises(_ToolchainError, match="mathlib_unavailable"):
+        mgr.ensure(_budget())
+    assert not mgr._mathlib_unavailable
 
 
 @pytest.mark.parametrize(
@@ -451,9 +504,7 @@ def test_pinned_library_git_checkout_valid_and_hardened_env(
     monkeypatch.setenv("GIT_DIR", "/evil/git")
     monkeypatch.setenv("DN_HOST_SECRET", "do-not-leak")
     spy = _SpyHostRunner()
-    inst = load_mathlib(
-        root, "4.36.0", budget=_budget(), runner=spy, revisions={"4.36.0": root_rev}
-    )
+    inst = load_mathlib(root, "4.36.0", budget=_budget(), runner=spy, specs=_spec_for(root_rev))
     assert inst.root == root
     assert inst.libraries == (
         root / ".lake/build/lib/lean",
@@ -478,23 +529,23 @@ def test_pinned_library_git_checkout_rejects_wrong_rev_and_dirty_trees(
 ) -> None:
     root, root_rev, _ = _build_synthetic_mathlib(tmp_path / "r1")
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(root, "0.0.0", budget=_budget(), revisions={"4.36.0": root_rev})
+        load_mathlib(root, "0.0.0", budget=_budget(), specs=_spec_for(root_rev))
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": "0" * 40})
+        load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for("0" * 40))
     (root / "Mathlib.lean").write_text("-- dirty unstaged\n", encoding="utf-8")
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": root_rev})
+        load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
     _git_cmd(root, "add", "Mathlib.lean")
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": root_rev})
+        load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
     root2, root2_rev, _ = _build_synthetic_mathlib(tmp_path / "r2")
     (root2 / ".lake/packages/batteries/Batteries.lean").write_text("-- dirty\n", encoding="utf-8")
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(root2, "4.36.0", budget=_budget(), revisions={"4.36.0": root2_rev})
+        load_mathlib(root2, "4.36.0", budget=_budget(), specs=_spec_for(root2_rev))
     root3, root3_rev, _ = _build_synthetic_mathlib(tmp_path / "r3")
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(root3, "4.36.0", budget=_budget(), revisions={"4.36.0": root3_rev})
+        load_mathlib(root3, "4.36.0", budget=_budget(), specs=_spec_for(root3_rev))
 
 
 @pytest.mark.parametrize(
@@ -517,7 +568,7 @@ def test_pinned_library_rejects_missing_and_symlinked_paths(tmp_path: Path, case
     decoy.mkdir()
     target_root = _corrupt_symlink_case(root, decoy, case)
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(target_root, "4.36.0", budget=_budget(), revisions={"4.36.0": root_rev})
+        load_mathlib(target_root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
 
 
 @pytest.mark.parametrize(
@@ -544,7 +595,7 @@ def test_pinned_library_rejects_malformed_and_traversal_lake_manifest(
     rev = _init_git_repo(root, {"lake-manifest.json": manifest_text})
     (root / ".lake/build/lib/lean/Mathlib").mkdir(parents=True)
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": rev})
+        load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(rev))
 
 
 def test_pinned_library_rejects_oversized_lake_manifest(tmp_path: Path) -> None:
@@ -553,14 +604,18 @@ def test_pinned_library_rejects_oversized_lake_manifest(tmp_path: Path) -> None:
     rev = _init_git_repo(root, {"lake-manifest.json": f'{{"packages":[]}}{pad}'})
     (root / ".lake/build/lib/lean/Mathlib").mkdir(parents=True)
     with pytest.raises(_MathlibError, match="mathlib_unavailable"):
-        load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": rev})
+        load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(rev))
 
 
 def test_pinned_library_toolchain_timeout_and_budget_not_negatively_cached(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, root_rev, _ = _build_synthetic_mathlib(tmp_path)
-    monkeypatch.setitem(MATHLIB_REVISIONS, "4.36.0", root_rev)
+    monkeypatch.setitem(
+        MATHLIB_SPECS,
+        "4.36.0",
+        PinnedMathlibSpec(root_rev, MATHLIB_SPECS["4.36.0"].reserved_roots),
+    )
     cfg = LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=root)
     mgr = _ToolchainManager(cfg, checker_source=b"", workspace_base=tmp_path)
     mgr._discovered = _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/mock/lean")
@@ -612,7 +667,7 @@ def test_pinned_library_toolchain_permanent_failure_negatively_cached_before_bui
 
 def test_pinned_library_header_scanner_and_partial_cache_detection(tmp_path: Path) -> None:
     root, root_rev, _ = _build_synthetic_mathlib(tmp_path)
-    inst = load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": root_rev})
+    inst = load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
     src_ok = Source(
         "A.lean",
         (
@@ -653,7 +708,7 @@ def test_pinned_library_header_scanner_and_partial_cache_detection(tmp_path: Pat
 
 def test_pinned_library_partial_cache_reason_and_unspoofable_stderr(tmp_path: Path) -> None:
     root, root_rev, _ = _build_synthetic_mathlib(tmp_path)
-    inst = load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": root_rev})
+    inst = load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
     reason_uncached = (
         "failed to import trusted modules: object file '/x/Basic.olean' "
         "of module Mathlib.Algebra.Ring.Basic does not exist"
@@ -695,7 +750,7 @@ def test_pinned_library_partial_cache_reason_and_unspoofable_stderr(tmp_path: Pa
 
 def test_pinned_library_lean_path_and_sandbox_mounts(tmp_path: Path) -> None:
     root, root_rev, _ = _build_synthetic_mathlib(tmp_path)
-    inst = load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": root_rev})
+    inst = load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
     spy = _SpyProcessRunner()
     tc = _mock_toolchain(tmp_path, mathlib=inst)
     chk = LeanArtifactChecker(
@@ -726,7 +781,7 @@ def test_pinned_library_lean_path_and_sandbox_mounts(tmp_path: Path) -> None:
 
 def test_pinned_library_replay_partial_cache_direct_and_transitive(tmp_path: Path) -> None:
     root, root_rev, _ = _build_synthetic_mathlib(tmp_path)
-    inst = load_mathlib(root, "4.36.0", budget=_budget(), revisions={"4.36.0": root_rev})
+    inst = load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
     tc = _mock_toolchain(tmp_path, mathlib=inst)
     chk = LeanArtifactChecker(
         LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=root),
@@ -771,10 +826,20 @@ def test_pinned_library_reserved_roots_partial_full_determinism_and_discovery_ve
 ) -> None:
     root_full, rev_full, _ = _build_synthetic_mathlib(tmp_path / "full", populate_batteries=True)
     root_part, rev_part, _ = _build_synthetic_mathlib(tmp_path / "part", populate_batteries=False)
-    inst_full = load_mathlib(root_full, "4.36.0", budget=_budget(), revisions={"4.36.0": rev_full})
-    inst_part = load_mathlib(root_part, "4.36.0", budget=_budget(), revisions={"4.36.0": rev_part})
-    assert {"batteries", "aesop"} <= inst_full.reserved_roots
-    assert {"batteries", "aesop"} <= inst_part.reserved_roots
+    for extra_dir in ("Cache", "Archive", "ExtraRandom"):
+        (root_full / ".lake/build/lib/lean" / extra_dir).mkdir(parents=True)
+    (root_full / ".lake/build/lib/lean/Bogus.olean").write_bytes(_FAKE_OLEAN)
+    inst_full = load_mathlib(root_full, "4.36.0", budget=_budget(), specs=_spec_for(rev_full))
+    inst_part = load_mathlib(root_part, "4.36.0", budget=_budget(), specs=_spec_for(rev_part))
+    assert inst_full.reserved_roots == inst_part.reserved_roots
+    assert {
+        "archive",
+        "cache",
+        "mathlibtest",
+        "importgraphlake",
+        "quote4",
+    } <= inst_part.reserved_roots
+    assert "extrarandom" not in inst_full.reserved_roots and "bogus" not in inst_full.reserved_roots
     assert not is_valid_module_name("DiscoveryVerify")
     assert not is_valid_module_name("discoveryverify.Checker")
     chk = LeanArtifactChecker(
@@ -789,14 +854,166 @@ def test_pinned_library_reserved_roots_partial_full_determinism_and_discovery_ve
     assert chk.compile_and_check(_defn_req("Batteries.lean", ""), budget=_budget()) == Rejected(
         "reserved_module_shadow"
     )
+    assert chk.compile_and_check(_defn_req("Archive.lean", ""), budget=_budget()) == Rejected(
+        "reserved_module_shadow"
+    )
     assert chk.compile_and_check(_defn_req("Aesop/Helper.lean", ""), budget=_budget()) == Rejected(
         "reserved_module_shadow"
     )
 
 
+def _build_transitive_partial_mathlib(tmp_path: Path) -> MathlibInstallation:
+    root, _rev, _bat_rev = _build_synthetic_mathlib(tmp_path / "part", populate_batteries=False)
+    for rel, code in (
+        ("Mathlib/CachedA.lean", "import Mathlib.Algebra.Ring.Basic\n"),
+        ("Mathlib/CachedLeaf.lean", "import Mathlib.Data.Nat.Prime.Basic\n"),
+        ("Mathlib/UsesBat.lean", "import Batteries\n"),
+        ("Mathlib/UsesAesop.lean", "import Aesop\n"),
+    ):
+        (root / rel).write_text(code, encoding="utf-8")
+    _git_cmd(root, "add", ".")
+    _git_cmd(root, "commit", "-q", "-m", "add transitive")
+    new_rev = _git_cmd(root, "rev-parse", "HEAD")
+    mlib = root / ".lake/build/lib/lean/Mathlib"
+    for name in ("CachedA.olean", "CachedLeaf.olean", "UsesBat.olean", "UsesAesop.olean"):
+        (mlib / name).write_bytes(_FAKE_OLEAN)
+    return load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(new_rev))
+
+
+def test_pinned_library_transitive_mathlib_and_lake_package_partial_cache(tmp_path: Path) -> None:
+    inst = _build_transitive_partial_mathlib(tmp_path)
+    for code in (
+        b"import Mathlib.CachedA\n",
+        b"import Mathlib.UsesBat\n",
+        b"import Mathlib.UsesAesop\n",
+    ):
+        assert check_mathlib_availability((Source("U.lean", code),), inst, budget=_budget()) == (
+            Incomplete("mathlib_unavailable")
+        )
+    assert (
+        check_mathlib_availability(
+            (Source("Ok.lean", b"import Mathlib.CachedLeaf\n"),), inst, budget=_budget()
+        )
+        is None
+    )
+    assert inst._memo.get("Mathlib.CachedLeaf") == ("Mathlib.Data.Nat.Prime.Basic",)
+    assert (
+        check_mathlib_availability((Source("A.lean", b"import Aesop\n"),), inst, budget=_budget())
+        is None
+    )
+    assert (
+        check_mathlib_availability(
+            (Source("N.lean", b"import Mathlib.DoesNotExist\n"),), inst, budget=_budget()
+        )
+        is None
+    )
+    assert missing_cached_mathlib_in_reason(
+        "failed to import trusted modules: unknown module prefix 'Batteries'", inst
+    )
+    aesop_msg = (
+        "failed to import trusted modules: object file '/x/Aesop.olean' "
+        "of module Aesop does not exist"
+    )
+    assert missing_cached_mathlib_in_reason(aesop_msg, inst)
+    assert not missing_cached_mathlib_in_reason(
+        "failed to import trusted modules: of module Batteries.DoesNotExist does not exist", inst
+    )
+
+
+def test_pinned_library_compile_failed_dep_probe_fallback(tmp_path: Path) -> None:
+    root, root_rev, _ = _build_synthetic_mathlib(tmp_path)
+    inst = load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
+    tc = _mock_toolchain(tmp_path, mathlib=inst)
+    cfg = LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=root)
+    miss_resp: dict[str, object] = {
+        "ok": False,
+        "code": "invalid_module",
+        "reason": (
+            "failed to import trusted modules: object file '/x/Basic.olean' "
+            "of module Mathlib.Algebra.Ring.Basic does not exist"
+        ),
+    }
+    spy_miss = _SpyProcessRunner(compile_rc=1, checker_response=miss_resp)
+    chk_miss = LeanArtifactChecker(
+        cfg, _runner=spy_miss, _workspace_base=tmp_path, _toolchain_info=tc
+    )
+    dep_bundle = _encode_single_bundle(chk_miss.policy_fingerprint, "DepMod")
+    dep_inst = compute_instance_digest(chk_miss.policy_fingerprint, dep_bundle, budget=_budget())
+    usr_src = Source("UsrMod.lean", b"import DepMod\ndef y := 1\n")
+    usr_art = Definition(
+        ref=Ref("usr"),
+        toolchain=_TOOLCHAIN,
+        entrypoint="UsrMod.lean",
+        sources=(usr_src,),
+        dependencies=(Ref("dep"),),
+    )
+    req = CheckRequest(
+        usr_art,
+        (usr_src,),
+        (Binding(Ref("dep"), "dependency", Checked(dep_inst, b"\x01" * 32), dep_bundle),),
+    )
+    assert chk_miss.compile_and_check(req, budget=_budget()) == Incomplete("mathlib_unavailable")
+    assert spy_miss.checker_requests[0]["command"] == "verify_context"
+    assert spy_miss.checker_requests[0]["self_oleans"] == []
+    assert spy_miss.checker_requests[0]["mathlib"] is True
+    spy_ok = _SpyProcessRunner(compile_rc=1, checker_response={"ok": True, "axioms": []})
+    chk_ok = LeanArtifactChecker(cfg, _runner=spy_ok, _workspace_base=tmp_path, _toolchain_info=tc)
+    assert chk_ok.compile_and_check(req, budget=_budget()) == Rejected("compile_failed")
+
+
+def test_pinned_library_dep_probe_tight_budget_preserves_compile_failed(tmp_path: Path) -> None:
+    root, root_rev, _ = _build_synthetic_mathlib(tmp_path)
+    inst = load_mathlib(root, "4.36.0", budget=_budget(), specs=_spec_for(root_rev))
+    tc = _mock_toolchain(tmp_path, mathlib=inst)
+    cfg = LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=root)
+
+    class _BudgetExhaustingProbeRunner(_SpyProcessRunner):
+        def run(self, spec: _ProcessSpec, *, budget: Budget) -> _ProcessOutcome:
+            if "-o" in spec.args:
+                budget.charge(1)
+                return _ProcessExited(1, b"", b"syntax error", 12)
+            budget.charge(1_000_000)
+            return _ProcessExited(0, b"", b"", 0)
+
+    chk = LeanArtifactChecker(
+        cfg, _runner=_BudgetExhaustingProbeRunner(), _workspace_base=tmp_path, _toolchain_info=tc
+    )
+    dep_bundle = _encode_single_bundle(chk.policy_fingerprint, "DepMod")
+    dep_inst = compute_instance_digest(chk.policy_fingerprint, dep_bundle, budget=_budget())
+    usr_src = Source("UsrMod.lean", b"import DepMod\nbad\n")
+    usr_art = Definition(
+        ref=Ref("usr"),
+        toolchain=_TOOLCHAIN,
+        entrypoint="UsrMod.lean",
+        sources=(usr_src,),
+        dependencies=(Ref("dep"),),
+    )
+    req = CheckRequest(
+        usr_art,
+        (usr_src,),
+        (Binding(Ref("dep"), "dependency", Checked(dep_inst, b"\x01" * 32), dep_bundle),),
+    )
+    assert chk.compile_and_check(req, budget=_budget()) == Rejected("compile_failed")
+
+
+def test_pinned_library_protocol_is_pure_codec(tmp_path: Path) -> None:
+    proto_path = (
+        Path(__file__).resolve().parents[1] / "src/discovery_net/verification_v2/lean/_protocol.py"
+    )
+    assert "_mathlib" not in proto_path.read_text(encoding="utf-8")
+    resp = tmp_path / "rej.json"
+    resp.write_text(
+        json.dumps({"ok": False, "code": "invalid_module", "reason": "missing olean"}),
+        encoding="utf-8",
+    )
+    assert parse_checker_response(resp, root_dir=tmp_path, budget=_budget()) == _CheckerRejected(
+        code="invalid_module", reason="missing olean"
+    )
+
+
 def test_pinned_library_closure_and_replay_reserved_module_shadow(tmp_path: Path) -> None:
     root_part, rev_part, _ = _build_synthetic_mathlib(tmp_path / "part", populate_batteries=False)
-    inst_part = load_mathlib(root_part, "4.36.0", budget=_budget(), revisions={"4.36.0": rev_part})
+    inst_part = load_mathlib(root_part, "4.36.0", budget=_budget(), specs=_spec_for(rev_part))
     chk = LeanArtifactChecker(
         LeanCheckerConfig(allow_unsandboxed=True, mathlib_root=root_part),
         _runner=_SpyProcessRunner(),
@@ -875,7 +1092,7 @@ def test_pinned_library_local_engine_missing_mathlib_is_unverifiable_including_r
 
 def _invoke_checker_json(
     tc: _ToolchainInfo, payload: dict[str, object], work_dir: Path, idx: int
-) -> _CheckerAccepted | Rejected | Incomplete:
+) -> _CheckerAccepted | _CheckerRejected | Incomplete:
     resp_path = work_dir / f"resp_{idx}.json"
     req_path = work_dir / f"req_{idx}.json"
     req_path.write_text(json.dumps({**payload, "response_path": str(resp_path)}), encoding="utf-8")

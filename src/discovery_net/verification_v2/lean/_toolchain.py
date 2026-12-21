@@ -23,10 +23,23 @@ from typing import Final, Protocol
 from ..budget import Budget
 from ..models import Incomplete
 from ._config import LeanCheckerConfig
-from ._exec import execute_bounded_process
-from ._mathlib import MATHLIB_REVISIONS, MathlibInstallation, _MathlibError, load_mathlib
-from ._paths import BUNDLE_MAGIC
+from ._exec import _DEFAULT_HOST_RUNNER
+from ._mathlib import (
+    MATHLIB_SPECS,
+    MathlibInstallation,
+    PinnedMathlibSpec,
+    _MathlibError,
+    load_mathlib,
+    resolve_mathlib_spec,
+)
+from ._paths import (
+    BUNDLE_MAGIC,
+)
+from ._paths import (
+    normalize_toolchain_version as normalize_toolchain_version,
+)
 from ._runner import (
+    _HostCommandRunner,
     _HostCommandSpec,
     _ProcessExited,
     _ProcessOutcome,
@@ -106,6 +119,10 @@ class _ToolchainInfo:
     def library_paths(self) -> tuple[Path, ...]:
         return () if self.mathlib is None else self.mathlib.libraries
 
+    @property
+    def reserved_roots(self) -> frozenset[str]:
+        return frozenset() if self.mathlib is None else self.mathlib.reserved_roots
+
 
 def load_checker_source() -> bytes:
     """Reads the bundled ``_discovery_verify.lean`` source bytes from the package tree."""
@@ -133,7 +150,7 @@ def compute_policy_fingerprint(
     *,
     checker_source: bytes,
     runner_policy_tag: bytes,
-    mathlib_revisions: Mapping[str, str] = MATHLIB_REVISIONS,
+    mathlib_specs: Mapping[str, PinnedMathlibSpec] = MATHLIB_SPECS,
 ) -> bytes:
     """Computes the static 32-byte digest of semantic checker policy (zero subprocesses)."""
     hasher = hashlib.sha256(b"dn-lean-policy-v1\x00")
@@ -147,23 +164,12 @@ def compute_policy_fingerprint(
     if config.mathlib_root is None:
         hasher.update(b"\x00")
     else:
+        norm_ver, spec = resolve_mathlib_spec(config.mathlib_version, mathlib_specs)
         hasher.update(b"\x01")
-        pairs = sorted(mathlib_revisions.items())
-        hasher.update(struct.pack("!I", len(pairs)))
-        for version, revision in pairs:
-            _hash_bytes(hasher, version.encode("utf-8"))
-            _hash_bytes(hasher, revision.encode("utf-8"))
+        _hash_bytes(hasher, norm_ver.encode("utf-8"))
+        _hash_bytes(hasher, spec.revision.encode("utf-8"))
+        _hash_strings(hasher, tuple(sorted(spec.reserved_roots)))
     return hasher.digest()
-
-
-def normalize_toolchain_version(toolchain: str) -> str:
-    """Normalizes toolchain pins like ``leanprover/lean4:v4.36.0`` to ``4.36.0``."""
-    value = toolchain.strip()
-    if ":" in value:
-        _, _, value = value.rpartition(":")
-    if value.startswith("v"):
-        value = value[1:]
-    return value
 
 
 def _outcome_stdout(outcome: _ProcessOutcome, *, fail_cause: str) -> bytes:
@@ -176,15 +182,6 @@ def _outcome_stdout(outcome: _ProcessOutcome, *, fail_cause: str) -> bytes:
         raise _ToolchainError(failed.cause)
     assert isinstance(outcome, _ProcessExited)
     return outcome.stdout
-
-
-class _HostProcessRunner:
-    """Trusted host runner for local Lean toolchain queries and checker builds."""
-
-    __slots__ = ()
-
-    def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
-        return execute_bounded_process(spec, budget=budget)
 
 
 class _ToolchainManager:
@@ -216,7 +213,7 @@ class _ToolchainManager:
         self._config = config
         self._checker_source = checker_source
         self._workspace_base = workspace_base
-        self._runner = _HostProcessRunner()
+        self._runner: _HostCommandRunner = _DEFAULT_HOST_RUNNER
         self._lock = threading.Lock()
         self._discovered: _DiscoveredLean | None = (
             preconfigured.lean if preconfigured is not None else None
@@ -251,6 +248,10 @@ class _ToolchainManager:
         mathlib_root = self._config.mathlib_root
         if mathlib_root is None:
             return None
+        if normalize_toolchain_version(lean_version) != normalize_toolchain_version(
+            self._config.mathlib_version
+        ):
+            raise _ToolchainError("mathlib_unavailable")
         if self._mathlib_unavailable:
             raise _ToolchainError("mathlib_unavailable")
         try:

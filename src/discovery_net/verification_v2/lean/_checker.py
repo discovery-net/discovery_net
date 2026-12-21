@@ -1,7 +1,7 @@
 """Public Lean 4 ``ArtifactChecker`` adapter.
 
 Composes ``_config``, ``_bundle``, ``_runner``, ``_toolchain``, ``_workspace``,
-``_protocol``, ``_closure``, and ``_pipeline`` behind the
+``_protocol``, ``_closure``, ``_pipeline``, and ``_kernel`` behind the
 ``checking.backends.ArtifactChecker`` contract.
 """
 
@@ -15,14 +15,14 @@ from ..models import Incomplete, Rejected
 from ._bundle import DecodedBundle, decode_bundle
 from ._closure import _ClosureBuilder, _ClosureError, _ClosurePolicy, _StagedClosure
 from ._config import _DEFAULT_CONFIG, LeanCheckerConfig
+from ._kernel import probe_dep_mathlib_availability, run_kernel_checker
 from ._mathlib import check_mathlib_availability
-from ._paths import BundleError, folded_module_name
+from ._paths import BundleError, has_reserved_root
 from ._pipeline import (
     _ExecutionContext,
     compile_sources,
     finalize_compile,
     finalize_replay,
-    run_kernel_checker,
     stage_decoded_self,
 )
 from ._request import _ValidatedRequest, validate_request, verify_bundle_metadata
@@ -45,10 +45,7 @@ def _check_mathlib_preflight(
     request: CheckRequest,
     budget: Budget,
 ) -> Rejected | Incomplete | None:
-    if toolchain.mathlib is not None and any(
-        folded_module_name(mod.partition(".")[0]) in toolchain.mathlib.reserved_roots
-        for mod in validated.self_order
-    ):
+    if any(has_reserved_root(mod, toolchain.reserved_roots) for mod in validated.self_order):
         return Rejected("reserved_module_shadow")
     return check_mathlib_availability(request.compilation_order, toolchain.mathlib, budget=budget)
 
@@ -182,17 +179,12 @@ class LeanArtifactChecker:
     def _stage_closure(
         self, ctx: _ExecutionContext, budget: Budget
     ) -> _StagedClosure | Rejected | Incomplete:
-        reserved_roots = (
-            ctx.toolchain.mathlib.reserved_roots
-            if ctx.toolchain.mathlib is not None
-            else frozenset()
-        )
         policy = _ClosurePolicy(
             policy_fingerprint=self._policy_fingerprint,
             expected_toolchain=ctx.request.artifact.toolchain,
             max_bundle_bytes=self._config.max_bundle_bytes,
             max_olean_bytes=self._config.max_olean_bytes,
-            reserved_roots=reserved_roots,
+            reserved_roots=ctx.toolchain.reserved_roots,
         )
         try:
             return _ClosureBuilder(policy, ctx.ws, budget).build(
@@ -220,6 +212,14 @@ class LeanArtifactChecker:
             if isinstance(closure, Rejected | Incomplete):
                 return closure
             compiled = compile_sources(ctx, self._runner, budget)
+            if (
+                compiled == Rejected("compile_failed")
+                and closure.dep_oleans
+                and toolchain.mathlib is not None
+            ):
+                return (
+                    probe_dep_mathlib_availability(ctx, closure, self._runner, budget) or compiled
+                )
             if isinstance(compiled, Rejected | Incomplete):
                 return compiled
             checked = run_kernel_checker(ctx, closure, compiled.self_oleans, self._runner, budget)

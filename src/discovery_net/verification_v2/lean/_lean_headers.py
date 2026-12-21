@@ -1,4 +1,4 @@
-"""Pure budgeted Lean 4.36 module header scanner for direct ``Mathlib`` imports.
+"""Pure budgeted Lean 4.36 module header scanner for direct imports.
 
 Parses leading ``module``, ``prelude``, and ``import`` directives (including
 ``public``/``private``, ``meta``, and ``import all`` modifiers) while skipping
@@ -96,8 +96,7 @@ def _read_import_target(
         return _HeaderPhase.IMPORT_ALL_TARGET, end
     if token in _HEADER_KEYWORDS or any(seg in _BAD_SEGMENTS for seg in token.split(".")):
         return "invalid"
-    if token == "Mathlib" or token.startswith("Mathlib."):
-        found[token] = None
+    found[token] = None
     return _HeaderPhase.IMPORTS, end
 
 
@@ -156,7 +155,8 @@ def _scan_header_text(text: str, budget: Budget) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _scan_source_mathlib_imports(source: Source, budget: Budget) -> tuple[str, ...]:
+def extract_all_imports(source: Source, *, budget: Budget) -> tuple[str, ...]:
+    """Extracts all unique ordered module names imported in one Lean 4.36 source header."""
     raw = source.content
     budget.charge(1 + len(raw) // 1024)
     with budget.reserve(4 * len(raw) + 256):
@@ -175,6 +175,11 @@ def extract_mathlib_imports(sources: tuple[Source, ...], *, budget: Budget) -> t
     """Extracts unique ordered ``Mathlib`` / ``Mathlib.*`` imports from Lean 4.36 headers."""
     found: dict[str, None] = {}
     for src in sources:
-        for mod in _scan_source_mathlib_imports(src, budget):
-            found[mod] = None
+        found.update(
+            dict.fromkeys(
+                mod
+                for mod in extract_all_imports(src, budget=budget)
+                if mod == "Mathlib" or mod.startswith("Mathlib.")
+            )
+        )
     return tuple(found)

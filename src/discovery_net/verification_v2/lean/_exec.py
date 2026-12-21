@@ -399,6 +399,18 @@ def execute_bounded_process(
             _close_pipes(proc)
 
 
+class _HostProcessRunner:
+    """Trusted host runner for local Lean toolchain queries, builds, and Git pin checks."""
+
+    __slots__ = ()
+
+    def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
+        return execute_bounded_process(spec, budget=budget)
+
+
+_DEFAULT_HOST_RUNNER: Final[_HostProcessRunner] = _HostProcessRunner()
+
+
 class _BoundedSubprocessRunner:
     """Unsandboxed local runner enforcing timeouts, output caps, and process-group reaping."""
 

@@ -140,6 +140,12 @@ type _ProcessOutcome = (
 type _ProbeFailure = _ProcessSandboxUnavailable | _ProcessTimedOut
 
 
+class _HostCommandRunner(Protocol):
+    """Dependency-injection seam for bounded trusted host subprocesses."""
+
+    def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome: ...
+
+
 class _ProcessRunner(Protocol):
     """Dependency-injection seam for executing confined or bounded subprocesses."""
 

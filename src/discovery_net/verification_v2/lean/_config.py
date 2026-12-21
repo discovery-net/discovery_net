@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from ._paths import is_clean_text
+from ._paths import is_clean_text, normalize_toolchain_version
 
 _MIN_REC_DEPTH: Final[int] = 64
 _MIN_PIDS: Final[int] = 4
 
+DEFAULT_MATHLIB_VERSION: Final[str] = "4.36.0"
 DEFAULT_MEMORY_MAX_BYTES: Final[int] = 2 * 1024 * 1024 * 1024
 DEFAULT_MAX_TMPFS_BYTES: Final[int] = 256 * 1024 * 1024
 DEFAULT_MAX_PIDS: Final[int] = 64
@@ -93,6 +94,9 @@ class LeanCheckerConfig:
         sandbox: Machine-local OS confinement resource limits.
         mathlib_root: Optional local pinned Mathlib checkout root; validated
             lazily under ``Budget`` (zero filesystem I/O at construction).
+        mathlib_version: Lean version whose pinned Mathlib spec enters
+            ``policy_fingerprint`` when ``mathlib_root`` is set (defaults to
+            ``DEFAULT_MATHLIB_VERSION``).
     """
 
     lean_binary: str = "lean"
@@ -105,21 +109,33 @@ class LeanCheckerConfig:
     max_rec_depth: int = 1024
     sandbox: SandboxConfig = _DEFAULT_SANDBOX
     mathlib_root: Path | None = None
+    mathlib_version: str = DEFAULT_MATHLIB_VERSION
+
+    def _validate_mathlib_fields(self) -> None:
+        if (
+            not is_clean_text(self.mathlib_version)
+            or "\n" in self.mathlib_version
+            or "\r" in self.mathlib_version
+            or not normalize_toolchain_version(self.mathlib_version)
+        ):
+            raise ValueError("mathlib_version must be a non-blank single-line Lean version")
+        if self.mathlib_root is None:
+            return
+        raw_mathlib = str(self.mathlib_root)
+        if (
+            not is_clean_text(raw_mathlib)
+            or os.pathsep in raw_mathlib
+            or "\n" in raw_mathlib
+            or "\r" in raw_mathlib
+        ):
+            raise ValueError(
+                "mathlib_root must be a non-blank single-line UTF-8 path without NUL or pathsep"
+            )
 
     def __post_init__(self) -> None:
         if not is_clean_text(self.lean_binary):
             raise ValueError("lean_binary must be a non-blank valid UTF-8 path without NUL bytes")
-        if self.mathlib_root is not None:
-            raw_mathlib = str(self.mathlib_root)
-            if (
-                not is_clean_text(raw_mathlib)
-                or os.pathsep in raw_mathlib
-                or "\n" in raw_mathlib
-                or "\r" in raw_mathlib
-            ):
-                raise ValueError(
-                    "mathlib_root must be a non-blank single-line UTF-8 path without NUL or pathsep"
-                )
+        self._validate_mathlib_fields()
         if (
             isinstance(self.timeout_seconds, bool)
             or not math.isfinite(self.timeout_seconds)

@@ -2,38 +2,95 @@
 
 Validates an operator-provisioned local Mathlib checkout and its populated Lake
 dependency checkouts against exact pinned Git revisions under a ``Budget`` using
-hardened bounded ``git`` subprocesses, and detects missing partial-cache
-``.olean`` files unspoofably against the pinned source tree.
+hardened bounded ``git`` subprocesses, provides deterministic pinned
+``reserved_roots`` per Lean version (never scanning local build directories),
+and detects missing direct or transitive partial-cache ``.olean`` files
+unspoofably against pinned library sources.
 """
 
 import json
 import os
 import re
 import shutil
+import threading
+from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Literal, Protocol
+from typing import Final, Literal
 
 from ..budget import Budget
 from ..models import Incomplete, Source
-from ._exec import execute_bounded_process
-from ._lean_headers import extract_mathlib_imports as extract_mathlib_imports
+from ._exec import _DEFAULT_HOST_RUNNER
+from ._lean_headers import (
+    extract_all_imports as extract_all_imports,
+)
+from ._lean_headers import (
+    extract_mathlib_imports as extract_mathlib_imports,
+)
 from ._paths import (
     MAX_MANIFEST_BYTES,
     folded_module_name,
     has_valid_module_segments,
     is_clean_text,
     module_to_rel_path,
+    normalize_toolchain_version,
     parse_bounded_json_int,
 )
-from ._runner import _HostCommandSpec, _ProcessExited, _ProcessOutcome, _ProcessTimedOut
+from ._runner import (
+    _HostCommandRunner,
+    _HostCommandSpec,
+    _ProcessExited,
+    _ProcessTimedOut,
+)
 from ._workspace import _UntrustedFileError, read_untrusted_file_nofollow
 
 type _MathlibCause = Literal["mathlib_unavailable", "timeout"]
 
-MATHLIB_REVISIONS: Final[dict[str, str]] = {
-    "4.36.0": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+
+@dataclass(frozen=True, slots=True)
+class PinnedMathlibSpec:
+    """Pinned Git revision and deterministic reserved module roots for one Lean version."""
+
+    revision: str
+    reserved_roots: frozenset[str]
+
+
+MATHLIB_SPECS: Final[dict[str, PinnedMathlibSpec]] = {
+    "4.36.0": PinnedMathlibSpec(
+        revision="fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+        reserved_roots=frozenset(
+            {
+                # mathlib4@fc4f59e5 lakefile.lean lean_libs:
+                "mathlib",
+                "cache",
+                "mathlibtest",
+                "archive",
+                "counterexamples",
+                "wanted",
+                "docs",
+                # Pinned Lake dependency lean_libs (incl. roots differing from manifest names):
+                "batteries",
+                "batteriestest",
+                "qq",
+                "quote4",
+                "qqtest",
+                "aesop",
+                "aesoptest",
+                "proofwidgets",
+                "importgraph",
+                "importgraphlake",
+                "importgraphtest",
+                "leansearchclient",
+                "leansearchclienttest",
+                "plausible",
+                "plausibletest",
+                "cli",
+                "clitest",
+                "test",
+            }
+        ),
+    ),
 }
 
 _GIT_TIMEOUT_SECONDS: Final[float] = 10.0
@@ -52,8 +109,8 @@ _GIT_BASE_FLAGS: Final[tuple[str, ...]] = (
     "core.pager=cat",
 )
 _MISSING_MOD_RE: Final = re.compile(
-    r"of module (Mathlib(?:\.[^\W\d][\w']*)*)(?=\s|$)"
-    r"|unknown module prefix '(Mathlib(?:\.[^\W\d][\w']*?)*)'"
+    r"of module ([^\W\d][\w']*(?:\.[^\W\d][\w']*)*)(?=\s|$)"
+    r"|unknown module prefix '([^\W\d][\w']*(?:\.[^\W\d][\w']*)*)'"
 )
 
 
@@ -68,10 +125,75 @@ class _MathlibError(Exception):
         super().__init__(cause)
 
 
-class _HostCommandRunner(Protocol):
-    """Protocol matching ``_HostProcessRunner`` for bounded host ``git`` calls."""
+class _MathlibImportMemo:
+    """Thread-safe memo of immutable header imports from Git-verified library sources."""
 
-    def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome: ...
+    __slots__ = ("_cache", "_lock")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[str, ...]] = {}
+
+    def get(self, module: str) -> tuple[str, ...] | None:
+        with self._lock:
+            return self._cache.get(module)
+
+    def put(self, module: str, imports: tuple[str, ...]) -> None:
+        with self._lock:
+            self._cache[module] = imports
+
+
+@dataclass(frozen=True, slots=True)
+class _GitVerifier:
+    """Runs hardened bounded ``git`` verification commands against local checkouts."""
+
+    git_bin: str
+    runner: _HostCommandRunner
+    budget: Budget
+
+    def run(self, checkout: Path, subargs: tuple[str, ...]) -> bytes:
+        self.budget.check()
+        git_dir = str(Path(self.git_bin).parent)
+        path_env = (
+            "/usr/bin:/bin" if git_dir in {"/usr/bin", "/bin"} else f"{git_dir}:/usr/bin:/bin"
+        )
+        env = {
+            "PATH": path_env,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        spec = _HostCommandSpec(
+            args=(self.git_bin, *_GIT_BASE_FLAGS, *subargs),
+            cwd=checkout,
+            env=env,
+            timeout_seconds=min(_GIT_TIMEOUT_SECONDS, self.budget.seconds_remaining),
+            max_output_bytes=_GIT_MAX_OUTPUT_BYTES,
+        )
+        outcome = self.runner.run(spec, budget=self.budget)
+        match outcome:
+            case _ProcessExited(returncode=0, stdout=stdout):
+                return stdout
+            case _ProcessExited():
+                raise _MathlibError("mathlib_unavailable")
+            case _ProcessTimedOut():
+                raise _MathlibError("timeout", cacheable=False)
+            case _:
+                raise _MathlibError("mathlib_unavailable", cacheable=False)
+
+    def verify_checkout(self, checkout: Path, expected_rev: str) -> None:
+        _require_local_dir(checkout)
+        git_dir = checkout / ".git"
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            raise _MathlibError("mathlib_unavailable")
+        out = self.run(checkout, ("rev-parse", "--verify", "HEAD"))
+        try:
+            actual = out.decode("ascii").strip()
+        except UnicodeDecodeError as err:
+            raise _MathlibError("mathlib_unavailable") from err
+        if actual != expected_rev:
+            raise _MathlibError("mathlib_unavailable")
+        self.run(checkout, ("diff", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", "--"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,19 +203,73 @@ class MathlibInstallation:
     root: Path
     libraries: tuple[Path, ...]
     reserved_roots: frozenset[str]
+    package_dirs: tuple[tuple[str, Path, Path], ...] = ()
+    _memo: _MathlibImportMemo = field(
+        default_factory=_MathlibImportMemo, repr=False, compare=False, hash=False
+    )
+
+    def _locate_package(self, module: str) -> tuple[Path, Path] | None:
+        if not has_valid_module_segments(module):
+            return None
+        root_key = folded_module_name(module.partition(".")[0])
+        for pkg_root, src_dir, lib_dir in self.package_dirs:
+            if pkg_root == root_key:
+                return src_dir, lib_dir
+        if root_key == "mathlib" and self.libraries:
+            return self.root, self.libraries[0]
+        return None
 
     def has_source_without_olean(self, module: str) -> bool:
-        """Returns whether ``module`` is a pinned Mathlib source missing its ``.olean``."""
-        if (
-            not (module == "Mathlib" or module.startswith("Mathlib."))
-            or not has_valid_module_segments(module)
-            or not self.libraries
-        ):
+        """Returns whether ``module`` is a pinned library module missing its ``.olean``."""
+        located = self._locate_package(module)
+        if located is None:
             return False
+        src_dir, lib_dir = located
+        if not src_dir.is_dir():
+            return True
         rel_lean = module_to_rel_path(module, ".lean")
-        if not (self.root / rel_lean).is_file() or not _exact_file_exists(self.root, rel_lean):
-            return False
-        return not _exact_file_exists(self.libraries[0], module_to_rel_path(module, ".olean"))
+        rel_olean = module_to_rel_path(module, ".olean")
+        if (src_dir / rel_lean).is_file() and _exact_file_exists(src_dir, rel_lean):
+            return not _exact_file_exists(lib_dir, rel_olean)
+        return (
+            len(rel_lean.parts) == 1
+            and not lib_dir.is_dir()
+            and _exact_entry(src_dir, module, expect_dir=True)
+        )
+
+    def direct_pinned_imports(self, module: str, *, budget: Budget) -> tuple[str, ...] | None:
+        """Reads and memoizes direct pinned-library imports from ``module``'s ``.lean`` header."""
+        cached = self._memo.get(module)
+        if cached is not None:
+            return cached
+        located = self._locate_package(module)
+        if located is None or not located[0].is_dir():
+            return None
+        src_dir = located[0]
+        rel_lean = module_to_rel_path(module, ".lean")
+        if not (src_dir / rel_lean).is_file() or not _exact_file_exists(src_dir, rel_lean):
+            return None
+        try:
+            raw = read_untrusted_file_nofollow(
+                src_dir / rel_lean, root_dir=src_dir, max_bytes=MAX_MANIFEST_BYTES, budget=budget
+            )
+        except _UntrustedFileError:
+            return None
+        imports = extract_all_imports(Source(rel_lean.as_posix(), raw), budget=budget)
+        pinned = tuple(dep for dep in imports if self._locate_package(dep) is not None)
+        self._memo.put(module, pinned)
+        return pinned
+
+
+def resolve_mathlib_spec(
+    version: str, specs: Mapping[str, PinnedMathlibSpec] = MATHLIB_SPECS
+) -> tuple[str, PinnedMathlibSpec]:
+    """Resolves a Lean version string to its normalized key and ``PinnedMathlibSpec``."""
+    norm = normalize_toolchain_version(version)
+    spec = specs.get(norm)
+    if spec is None:
+        raise ValueError(f"unsupported mathlib_version: {version!r}")
+    return norm, spec
 
 
 def _exact_entry(directory: Path, name: str, *, expect_dir: bool) -> bool:
@@ -126,76 +302,6 @@ def _require_local_dir(path: Path) -> Path:
     if not resolved.is_dir() or resolved != path:
         raise _MathlibError("mathlib_unavailable")
     return resolved
-
-
-def _run_git(
-    checkout: Path,
-    subargs: tuple[str, ...],
-    *,
-    git_bin: str,
-    runner: _HostCommandRunner | None,
-    budget: Budget,
-) -> bytes:
-    budget.check()
-    git_dir = str(Path(git_bin).parent)
-    path_env = "/usr/bin:/bin" if git_dir in {"/usr/bin", "/bin"} else f"{git_dir}:/usr/bin:/bin"
-    env = {
-        "PATH": path_env,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
-    spec = _HostCommandSpec(
-        args=(git_bin, *_GIT_BASE_FLAGS, *subargs),
-        cwd=checkout,
-        env=env,
-        timeout_seconds=min(_GIT_TIMEOUT_SECONDS, budget.seconds_remaining),
-        max_output_bytes=_GIT_MAX_OUTPUT_BYTES,
-    )
-    outcome = (
-        runner.run(spec, budget=budget)
-        if runner is not None
-        else execute_bounded_process(spec, budget=budget)
-    )
-    match outcome:
-        case _ProcessExited(returncode=0, stdout=stdout):
-            return stdout
-        case _ProcessExited():
-            raise _MathlibError("mathlib_unavailable")
-        case _ProcessTimedOut():
-            raise _MathlibError("timeout", cacheable=False)
-        case _:
-            raise _MathlibError("mathlib_unavailable", cacheable=False)
-
-
-def _verify_git_checkout(
-    checkout: Path,
-    expected_rev: str,
-    *,
-    git_bin: str,
-    runner: _HostCommandRunner | None,
-    budget: Budget,
-) -> None:
-    _require_local_dir(checkout)
-    git_dir = checkout / ".git"
-    if git_dir.is_symlink() or not git_dir.is_dir():
-        raise _MathlibError("mathlib_unavailable")
-    out = _run_git(
-        checkout, ("rev-parse", "--verify", "HEAD"), git_bin=git_bin, runner=runner, budget=budget
-    )
-    try:
-        actual = out.decode("ascii").strip()
-    except UnicodeDecodeError as err:
-        raise _MathlibError("mathlib_unavailable") from err
-    if actual != expected_rev:
-        raise _MathlibError("mathlib_unavailable")
-    _run_git(
-        checkout,
-        ("diff", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD", "--"),
-        git_bin=git_bin,
-        runner=runner,
-        budget=budget,
-    )
 
 
 def _parse_package_entry(item: dict[str, object]) -> tuple[str, str]:
@@ -253,22 +359,22 @@ def _parse_lake_manifest(root: Path, budget: Budget) -> tuple[tuple[str, str], .
 def _load_package_libraries(
     resolved_root: Path,
     manifest_packages: tuple[tuple[str, str], ...],
-    *,
-    git_bin: str,
-    runner: _HostCommandRunner | None,
-    budget: Budget,
-) -> tuple[list[Path], set[str]]:
+    verifier: _GitVerifier,
+) -> tuple[list[Path], set[str], list[tuple[str, Path, Path]]]:
     packages_root = resolved_root / _PACKAGES_SUBDIR
     if packages_root.is_symlink():
         raise _MathlibError("mathlib_unavailable")
     libraries: list[Path] = []
     roots: set[str] = set()
+    pkg_dirs: list[tuple[str, Path, Path]] = []
     for pkg_name, pkg_rev in manifest_packages:
-        roots.add(folded_module_name(pkg_name))
+        folded = folded_module_name(pkg_name)
+        roots.add(folded)
         pkg_checkout = packages_root / pkg_name
         pkg_lib = pkg_checkout / _BUILD_SUBDIR
         if pkg_checkout.is_symlink() or pkg_lib.is_symlink():
             raise _MathlibError("mathlib_unavailable")
+        pkg_dirs.append((folded, pkg_checkout, pkg_lib))
         if not pkg_lib.is_dir():
             continue
         _require_local_dir(packages_root)
@@ -276,22 +382,9 @@ def _load_package_libraries(
             not _require_local_dir(pkg_lib).is_relative_to(pkg_checkout)
         ):
             raise _MathlibError("mathlib_unavailable")
-        _verify_git_checkout(pkg_checkout, pkg_rev, git_bin=git_bin, runner=runner, budget=budget)
+        verifier.verify_checkout(pkg_checkout, pkg_rev)
         libraries.append(pkg_lib)
-    return libraries, roots
-
-
-def _scan_one_library_roots(lib: Path, roots: set[str], budget: Budget) -> None:
-    try:
-        entries = list(lib.iterdir())
-    except OSError as err:
-        raise _MathlibError("mathlib_unavailable") from err
-    for entry in entries:
-        budget.charge(1)
-        if entry.is_dir():
-            roots.add(folded_module_name(entry.name))
-        elif entry.suffix == ".olean":
-            roots.add(folded_module_name(entry.stem))
+    return libraries, roots, pkg_dirs
 
 
 def load_mathlib(
@@ -299,13 +392,16 @@ def load_mathlib(
     lean_version: str,
     *,
     budget: Budget,
-    runner: _HostCommandRunner | None = None,
-    revisions: Mapping[str, str] = MATHLIB_REVISIONS,
+    runner: _HostCommandRunner = _DEFAULT_HOST_RUNNER,
+    specs: Mapping[str, PinnedMathlibSpec] = MATHLIB_SPECS,
 ) -> MathlibInstallation:
     """Validates a pinned local Mathlib checkout and its populated Lake packages."""
     budget.check()
-    expected = revisions.get(lean_version)
-    if expected is None or len(expected) != _REV_LEN or any(c not in _HEX_CHARS for c in expected):
+    try:
+        _norm, spec = resolve_mathlib_spec(lean_version, specs)
+    except ValueError as err:
+        raise _MathlibError("mathlib_unavailable") from err
+    if len(spec.revision) != _REV_LEN or any(c not in _HEX_CHARS for c in spec.revision):
         raise _MathlibError("mathlib_unavailable")
     git_raw = shutil.which("git")
     if git_raw is None or root.is_symlink():
@@ -317,17 +413,37 @@ def load_mathlib(
         raise _MathlibError("mathlib_unavailable") from err
     if not resolved.is_dir() or os.pathsep in str(resolved):
         raise _MathlibError("mathlib_unavailable")
-    _verify_git_checkout(resolved, expected, git_bin=git_bin, runner=runner, budget=budget)
+    verifier = _GitVerifier(git_bin=git_bin, runner=runner, budget=budget)
+    verifier.verify_checkout(resolved, spec.revision)
     manifest_packages = _parse_lake_manifest(resolved, budget)
     mathlib_lib = _require_local_dir(resolved / _BUILD_SUBDIR)
     _require_local_dir(mathlib_lib / "Mathlib")
-    pkg_libs, roots = _load_package_libraries(
-        resolved, manifest_packages, git_bin=git_bin, runner=runner, budget=budget
+    pkg_libs, pkg_roots, pkg_dirs = _load_package_libraries(resolved, manifest_packages, verifier)
+    return MathlibInstallation(
+        root=resolved,
+        libraries=(mathlib_lib, *pkg_libs),
+        reserved_roots=spec.reserved_roots | pkg_roots,
+        package_dirs=(("mathlib", resolved, mathlib_lib), *pkg_dirs),
     )
-    libraries = [mathlib_lib, *pkg_libs]
-    for lib in libraries:
-        _scan_one_library_roots(lib, roots, budget)
-    return MathlibInstallation(resolved, tuple(libraries), frozenset(roots))
+
+
+def _has_missing_transitive_olean(
+    roots: tuple[str, ...], mathlib: MathlibInstallation, budget: Budget
+) -> bool:
+    visited: set[str] = set()
+    queue: deque[str] = deque(roots)
+    while queue:
+        mod = queue.popleft()
+        if mod in visited:
+            continue
+        visited.add(mod)
+        budget.charge(1)
+        if mathlib.has_source_without_olean(mod):
+            return True
+        deps = mathlib.direct_pinned_imports(mod, budget=budget)
+        if deps is not None:
+            queue.extend(dep for dep in deps if dep not in visited)
+    return False
 
 
 def check_mathlib_availability(
@@ -337,13 +453,13 @@ def check_mathlib_availability(
     imported = extract_mathlib_imports(sources, budget=budget)
     if not imported:
         return None
-    if mathlib is None or any(mathlib.has_source_without_olean(mod) for mod in imported):
+    if mathlib is None or _has_missing_transitive_olean(imported, mathlib, budget):
         return Incomplete("mathlib_unavailable")
     return None
 
 
 def missing_cached_mathlib_in_reason(reason: str, mathlib: MathlibInstallation | None) -> bool:
-    """Verifies against disk whether a checker import error reflects an uncached Mathlib module."""
+    """Verifies against disk whether a checker import error reflects an uncached library module."""
     if mathlib is None or not reason.startswith("failed to import trusted modules:"):
         return False
     return any(

@@ -107,12 +107,25 @@ def has_valid_module_segments(module: str) -> bool:
     return all(seg and seg != "_" and _SEGMENT_RE.match(seg) is not None for seg in segments)
 
 
+def has_reserved_root(module: str, extra_reserved: frozenset[str] = frozenset()) -> bool:
+    """Returns whether ``module``'s top-level segment falls in a reserved root namespace."""
+    root = folded_module_name(module.partition(".")[0])
+    return root in _RESERVED_ROOTS or root in extra_reserved
+
+
 def is_valid_module_name(module: str) -> bool:
     """Returns whether ``module`` is a valid, non-reserved Lean module name."""
-    return (
-        has_valid_module_segments(module)
-        and module.partition(".")[0].casefold() not in _RESERVED_ROOTS
-    )
+    return has_valid_module_segments(module) and not has_reserved_root(module)
+
+
+def normalize_toolchain_version(toolchain: str) -> str:
+    """Normalizes toolchain pins like ``leanprover/lean4:v4.36.0`` to ``4.36.0``."""
+    value = toolchain.strip()
+    if ":" in value:
+        _, _, value = value.rpartition(":")
+    if value.startswith("v"):
+        value = value[1:]
+    return value
 
 
 def path_to_module(path: str) -> str:

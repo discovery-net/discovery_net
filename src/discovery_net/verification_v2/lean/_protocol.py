@@ -12,8 +12,7 @@ from pathlib import Path
 from typing import Final, Literal, assert_never
 
 from ..budget import Budget
-from ..models import Incomplete, Rejected
-from ._mathlib import MathlibInstallation, missing_cached_mathlib_in_reason
+from ..models import Incomplete
 from ._paths import ProofMode, parse_bounded_json_int
 from ._workspace import _UntrustedFileError, read_untrusted_file_nofollow
 
@@ -48,6 +47,14 @@ _REJECTED_CODES: Final[frozenset[str]] = frozenset(
 @dataclass(frozen=True, slots=True)
 class _CheckerAccepted:
     """Marker indicating the trusted Lean kernel checker returned ``ok: true``."""
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckerRejected:
+    """Structured rejection returned by the trusted Lean kernel checker."""
+
+    code: str
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,12 +185,8 @@ def build_checker_request(command: _CheckerCommand) -> dict[str, object]:
 
 
 def parse_checker_response(
-    response_path: Path,
-    *,
-    root_dir: Path,
-    budget: Budget,
-    mathlib: MathlibInstallation | None = None,
-) -> _CheckerAccepted | Rejected | Incomplete:
+    response_path: Path, *, root_dir: Path, budget: Budget
+) -> _CheckerAccepted | _CheckerRejected | Incomplete:
     """Reads and strictly validates the Lean kernel checker response JSON file."""
     try:
         raw_bytes = read_untrusted_file_nofollow(
@@ -202,13 +205,7 @@ def parse_checker_response(
     code = parsed.get("code")
     if code == "invalid_request":
         return Incomplete("checker_protocol_error")
-    reason = parsed.get("reason")
-    if (
-        code == "invalid_module"
-        and isinstance(reason, str)
-        and missing_cached_mathlib_in_reason(reason, mathlib)
-    ):
-        return Incomplete("mathlib_unavailable")
     if isinstance(code, str) and code in _REJECTED_CODES:
-        return Rejected(code)
+        reason = parsed.get("reason")
+        return _CheckerRejected(code=code, reason=reason if isinstance(reason, str) else "")
     return Incomplete("malformed_checker_response")
