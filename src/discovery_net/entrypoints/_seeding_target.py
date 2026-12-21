@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -34,8 +35,7 @@ from discovery_net.seeding import (
     SubmitRejected,
     SubmitResult,
 )
-from discovery_net.submission import SubmissionError
-from discovery_net.submission._cometbft_rpc_client import _CometBFTRPCClient
+from discovery_net.submission import CometBFTRPCClient, SubmissionError
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
     SignedEnvelope,
@@ -48,6 +48,7 @@ from discovery_net.wire import (
 )
 
 _PUBLIC_DOMAIN_LICENSE = "CC0-1.0"
+_UTC_NOW: Callable[[], datetime] = partial(datetime.now, UTC)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -60,13 +61,23 @@ class SeedTargetOptions:
     commit_timeout_seconds: float = 30.0
     poll_interval_seconds: float = 0.25
     trusted_signers: frozenset[bytes] | None = None
-    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    clock: Callable[[], datetime] = _UTC_NOW
 
     def __post_init__(self) -> None:
         if isinstance(self.commit_timeout_seconds, bool) or self.commit_timeout_seconds <= 0:
             raise ValueError("commit_timeout_seconds must be positive")
         if isinstance(self.poll_interval_seconds, bool) or self.poll_interval_seconds <= 0:
             raise ValueError("poll_interval_seconds must be positive")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SeedDelta:
+    """Net-new and already-committed counts for a sequence of seed packs."""
+
+    nodes_to_submit: int
+    edges_to_submit: int
+    skipped_nodes: int
+    skipped_edges: int
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -95,11 +106,7 @@ def check_seed_licenses(packs: Sequence[SeedPack], accepted: frozenset[str]) -> 
         )
 
 
-def _delta_from_scan(
-    packs: Sequence[SeedPack],
-    scan: _LedgerScan,
-) -> tuple[int, int, int, int]:
-    """Return ``(nodes_to_submit, edges_to_submit, skipped_nodes, skipped_edges)``."""
+def _delta_from_scan(packs: Sequence[SeedPack], scan: _LedgerScan) -> SeedDelta:
     resolved: dict[LogicalId, Ref] = {}
     for node in (node for pack in packs for node in pack.nodes):
         if (ref := scan.area_refs_by_text.get((node.title, node.body))) is not None:
@@ -107,25 +114,34 @@ def _delta_from_scan(
     skipped_nodes = len(resolved)
     nodes_to_submit = sum(len(pack.nodes) for pack in packs) - skipped_nodes
     seen_existing = set(scan.subarea_edges)
-    seen_planned: set[tuple[str, str]] = set()
+    seen_ref_pairs: set[tuple[Ref, Ref]] = set()
+    seen_logical_pairs: set[tuple[LogicalId, LogicalId]] = set()
     edges_to_submit = 0
     skipped_edges = 0
     for edge in (edge for pack in packs for edge in pack.edges):
         from_ref = resolved.get(edge.from_id)
         to_ref = resolved.get(edge.to_id)
-        if from_ref is not None and to_ref is not None and (from_ref, to_ref) in seen_existing:
+        if from_ref is None or to_ref is None:
+            logical_pair = (edge.from_id, edge.to_id)
+            if logical_pair in seen_logical_pairs:
+                continue
+            seen_logical_pairs.add(logical_pair)
+            edges_to_submit += 1
+            continue
+        ref_pair = (from_ref, to_ref)
+        if ref_pair in seen_existing:
             skipped_edges += 1
             continue
-        pair_key = (
-            (str(from_ref), str(to_ref))
-            if from_ref is not None and to_ref is not None
-            else (str(edge.from_id), str(edge.to_id))
-        )
-        if pair_key in seen_planned:
+        if ref_pair in seen_ref_pairs:
             continue
-        seen_planned.add(pair_key)
+        seen_ref_pairs.add(ref_pair)
         edges_to_submit += 1
-    return nodes_to_submit, edges_to_submit, skipped_nodes, skipped_edges
+    return SeedDelta(
+        nodes_to_submit=nodes_to_submit,
+        edges_to_submit=edges_to_submit,
+        skipped_nodes=skipped_nodes,
+        skipped_edges=skipped_edges,
+    )
 
 
 def count_seed_delta(
@@ -133,8 +149,8 @@ def count_seed_delta(
     ledger_path: Path | None,
     *,
     trusted_signers: frozenset[bytes] | None = None,
-) -> tuple[int, int, int, int]:
-    """Return ``(nodes_to_submit, edges_to_submit, skipped_nodes, skipped_edges)``."""
+) -> SeedDelta:
+    """Count net-new and already-committed seed nodes and edges against ``ledger_path``."""
     return _delta_from_scan(packs, _scan_ledger(ledger_path, trusted_signers=trusted_signers))
 
 
@@ -175,7 +191,7 @@ class CometBFTSeedTarget:
 
     def __init__(self, options: SeedTargetOptions) -> None:
         self._options = options
-        self._rpc_client = _CometBFTRPCClient(url=options.rpc_url)
+        self._rpc_client = CometBFTRPCClient(url=options.rpc_url)
         self._chain_id: str | None = None
         self._scan: _LedgerScan | None = None
 
@@ -189,7 +205,7 @@ class CometBFTSeedTarget:
         }
         return ExistingArtifacts(nodes=nodes, edges=scan.subarea_edges)
 
-    def preview_delta(self, packs: Sequence[SeedPack]) -> tuple[int, int, int, int]:
+    def preview_delta(self, packs: Sequence[SeedPack]) -> SeedDelta:
         """Compute net-new and skipped counts using this target's cached ledger scan."""
         return _delta_from_scan(packs, self._load_scan())
 
@@ -211,32 +227,20 @@ class CometBFTSeedTarget:
         """Signs, validates, broadcasts, and awaits block commit for one chunk."""
         if self._chain_id is None:
             self._chain_id = self._rpc_client.fetch_chain_id()
-        if (
-            self._scan is not None
-            and self._scan.chain_ids
-            and self._scan.chain_ids != {self._chain_id}
-        ):
+        scan = self._load_scan()
+        if scan.chain_ids and scan.chain_ids != {self._chain_id}:
             raise ValueError(
-                f"ledger chain_id(s) {sorted(self._scan.chain_ids)} do not match "
+                f"ledger chain_id(s) {sorted(scan.chain_ids)} do not match "
                 f"RPC chain_id {self._chain_id!r}"
             )
-        now = self._options.clock()
         envelopes, created = self._build_envelopes(
             nodes,
             edges,
             resolved=resolved,
             chain_id=self._chain_id,
-            created_at=now,
+            created_at=self._options.clock(),
         )
-        encoded = encode_transaction(
-            sign_transaction(envelopes=envelopes, private_key=self._options.private_key)
-        )
-        try:
-            TRANSACTION_LIMITS.require_artifact_count(len(envelopes))
-            TRANSACTION_LIMITS.require_encoded_size(encoded)
-        except TransactionLimitError as error:
-            raise SubmissionError(str(error)) from error
-
+        encoded = self._encode_transaction(envelopes)
         response = self._rpc_client.broadcast_transaction(encoded)
         expected_hash = sha256(encoded).hexdigest().upper()
         if response.transaction_hash != expected_hash:
@@ -250,6 +254,17 @@ class CometBFTSeedTarget:
         if isinstance(result, SubmitCommitted):
             self._scan = None
         return result
+
+    def _encode_transaction(self, envelopes: tuple[SignedEnvelope, ...]) -> bytes:
+        encoded = encode_transaction(
+            sign_transaction(envelopes=envelopes, private_key=self._options.private_key)
+        )
+        try:
+            TRANSACTION_LIMITS.require_artifact_count(len(envelopes))
+            TRANSACTION_LIMITS.require_encoded_size(encoded)
+        except TransactionLimitError as error:
+            raise SubmissionError(str(error)) from error
+        return encoded
 
     def _build_envelopes(
         self,

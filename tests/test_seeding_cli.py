@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.serialization import (
 
 from discovery_net.entrypoints._seeding_target import (
     CometBFTSeedTarget,
+    SeedDelta,
     SeedTargetOptions,
     count_seed_delta,
 )
@@ -371,13 +372,20 @@ def test_trusted_signers_ignores_spoofed_area_text(tmp_path: Path) -> None:
         ),
     )
 
-    assert count_seed_delta((pack,), ledger_path) == (0, 0, 1, 0)
+    assert count_seed_delta((pack,), ledger_path) == SeedDelta(
+        nodes_to_submit=0,
+        edges_to_submit=0,
+        skipped_nodes=1,
+        skipped_edges=0,
+    )
     trusted_bytes = trusted_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    assert count_seed_delta((pack,), ledger_path, trusted_signers=frozenset({trusted_bytes})) == (
-        1,
-        0,
-        0,
-        0,
+    assert count_seed_delta(
+        (pack,), ledger_path, trusted_signers=frozenset({trusted_bytes})
+    ) == SeedDelta(
+        nodes_to_submit=1,
+        edges_to_submit=0,
+        skipped_nodes=0,
+        skipped_edges=0,
     )
 
 
@@ -408,7 +416,12 @@ def test_count_seed_delta_dedupes_edges_and_chain_id_mismatch_and_cache_invalida
         nodes=(node_a, node_b),
         edges=(edge, edge),
     )
-    assert count_seed_delta((pack,), None) == (2, 1, 0, 0)
+    assert count_seed_delta((pack,), None) == SeedDelta(
+        nodes_to_submit=2,
+        edges_to_submit=1,
+        skipped_nodes=0,
+        skipped_edges=0,
+    )
 
     ledger_path = tmp_path / "other-chain.sqlite"
     other_state = _FakeCometBFTState(chain_id="chain-a", ledger_path=ledger_path)
@@ -435,6 +448,26 @@ def test_count_seed_delta_dedupes_edges_and_chain_id_mismatch_and_cache_invalida
                 poll_interval_seconds=0.01,
             )
         )
-        mismatch_target.resolve_existing(pack)
         with pytest.raises(ValueError, match="do not match RPC chain_id"):
             mismatch_target.submit((node_b,), (), resolved={})
+
+
+def test_cli_seed_translates_rejection_without_uncaught_runtime_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = _FakeCometBFTState(chain_id="seed-reject")
+    state.force_check_tx_code = 7
+    with _mock_rpc_server(state) as rpc_url:
+        code = main(
+            [
+                "seed",
+                "arxiv-math",
+                "--packs-dir",
+                str(_PACKS_ROOT),
+                "--rpc-url",
+                rpc_url,
+                "--ephemeral-key",
+            ]
+        )
+    assert code == 1
+    assert "seed submission rejected for pack 'arxiv-math' (code 7)" in capsys.readouterr().err
