@@ -621,9 +621,25 @@ def test_multichunk_bundle_work_metering_and_stage_abort_cleans_tmp(tmp_path: Pa
         assert list((root / "tmp").iterdir()) == []
         assert _peek(store, key) is None
 
-        assert store.commit(key, big_rec, budget=_budget(work=3)) == big_rec
+        with pytest.raises(BudgetExceeded) as stage_work_err:
+            store.commit(key, big_rec, budget=_budget(work=4))
+        assert stage_work_err.value.cause == "work"
+        assert list((root / "tmp").iterdir()) == []
+        assert store.commit(key, big_rec, budget=_budget(work=5)) == big_rec
         with store.pin(key, budget=_budget(work=3, transient_bytes=200 * 1024)) as seen:
             assert seen == big_rec
+
+
+def test_multichunk_cas_verify_work_metering(tmp_path: Path) -> None:
+    root = tmp_path / "cas_chunks"
+    big_rec = _checked(b"i", b"t", b"x" * (160 * 1024))
+    with DiskCheckStore(root, max_bytes=1024 * 1024, max_entries=4) as store:
+        assert store.commit(CheckKey(b"k1"), big_rec, budget=_budget(work=5)) == big_rec
+        key2 = CheckKey(b"k2")
+        with pytest.raises(BudgetExceeded) as verify_err:
+            store.commit(key2, big_rec, budget=_budget(work=4))
+        assert verify_err.value.cause == "work"
+        assert store.commit(key2, big_rec, budget=_budget(work=5)) == big_rec
 
 
 def _run_reentrant_clock_check(
@@ -646,7 +662,7 @@ def _run_reentrant_clock_check(
     def _clock() -> float:
         if armed.is_set() and not invoked.is_set():
             invoked.set()
-            assert not store._lock.locked()
+            assert not store._state.lock.locked()
             worker = threading.Thread(target=_inner)
             worker.start()
             assert done.wait(timeout=5.0)
@@ -1019,7 +1035,7 @@ def test_aba_eviction_unlink_runs_under_store_lock_preventing_live_blob_deletion
 
         def _traced_unlink(blob_self: Any, sha256: str) -> None:
             if blob_self is store._state.blobs:
-                lock_states.append(store._lock.locked())
+                lock_states.append(store._state.lock.locked())
                 in_unlink.set()
                 assert allow_unlink.wait(timeout=5.0)
             orig_unlink(blob_self, sha256)
@@ -1188,3 +1204,59 @@ def test_pinned_heal_detects_concurrent_contradicting_verdict_swap(
         t_heal.join(timeout=10.0)
         assert out_box == [Dispute(first=r2.checked, second=r1.checked)]
         assert _peek(store, kx) == out_box[0]
+
+
+def test_dropped_store_with_live_pin_keeps_resources_open_until_pin_gc(tmp_path: Path) -> None:
+    root = tmp_path / "live_pin_gc"
+    key = CheckKey(b"k")
+    rec = _checked(b"i", b"t", b"survives-store-gc")
+    with DiskCheckStore(root, max_bytes=4096, max_entries=8) as seed:
+        assert seed.commit(key, rec, budget=_budget()) == rec
+
+    pin_cm: AbstractContextManager[object] | None = DiskCheckStore(root).pin(key, budget=_budget())
+    gc.collect()
+    # Store wrapper was collected, yet _DiskState stays alive while pin_cm exists.
+    with pytest.raises(BlockingIOError):
+        DiskCheckStore(root)
+    assert pin_cm is not None
+    with pin_cm as seen:
+        assert seen == rec
+        with pytest.raises(BlockingIOError):
+            DiskCheckStore(root)
+    pin_cm = None
+    gc.collect()
+    with DiskCheckStore(root) as reopened:
+        assert _peek(reopened, key) == rec
+
+
+def test_empty_bundle_retry_respects_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import discovery_net.verification_v2.storage._disk_commit as disk_commit
+
+    root = tmp_path / "empty_retry"
+    key = CheckKey(b"empty")
+    empty_rec = _checked(b"i", b"t", b"")
+    with DiskCheckStore(root, max_bytes=4096, max_entries=8) as store:
+        monkeypatch.setattr(
+            disk_commit,
+            "_try_cas_or_stage_step",
+            lambda _state, _pending, _budget: disk_commit._COMMIT_RETRY,
+        )
+        with pytest.raises(BudgetExceeded) as work_err:
+            store.commit(key, empty_rec, budget=_budget(work=2))
+        assert work_err.value.cause == "work"
+
+        ticks = 0
+
+        def _advancing_clock() -> float:
+            nonlocal ticks
+            ticks += 1
+            return 0.0 if ticks <= 2 else 100.0
+
+        deadline_budget = Budget(
+            Limits(work=100, transient_bytes=4096, seconds=10.0), _clock=_advancing_clock
+        )
+        with pytest.raises(BudgetExceeded) as dl_err:
+            store.commit(key, empty_rec, budget=deadline_budget)
+        assert dl_err.value.cause == "deadline"

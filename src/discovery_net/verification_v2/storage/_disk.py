@@ -9,10 +9,8 @@ and ``Budget`` operations are always executed outside internal store locks.
 Depends only on the Python standard library and ``verification_v2`` contracts.
 """
 
-import os
-import sqlite3
 import weakref
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager
 from pathlib import Path
 from threading import Lock
 from types import TracebackType
@@ -27,25 +25,18 @@ from ._disk_blobs import (
     read_verified_fd,
     tighten_sqlite_permissions,
 )
-from ._disk_commit import _DiskState, _Handles, _ReadJob, commit_record
-from ._disk_index import open_disk_index
-from ._disk_schema import _IndexedBundle, _IndexedRejected
+from ._disk_commit import _DiskState, _ReadJob, _StoreResources, commit_record
+from ._disk_index import _DiskIndex, open_disk_index
+from ._disk_schema import MAX_SQLITE_INT, _IndexedBundle, _IndexedRejected
 
 _DEFAULT_DISK_MAX_BYTES: Final[int] = 1024 * 1024 * 1024
 _DEFAULT_MAX_ENTRIES: Final[int] = 65_536
 
 
-def _close_handles(handles: _Handles) -> None:
-    conn = handles.conn
-    handles.conn = None
-    if conn is not None:
-        with suppress(sqlite3.Error):
-            conn.close()
-    lock_fd = handles.lock_fd
-    handles.lock_fd = None
-    if lock_fd is not None:
-        with suppress(OSError):
-            os.close(lock_fd)
+def _finalize_resources(resources: _StoreResources) -> None:
+    # No lock acquired: _DiskState is unreachable only once DiskCheckStore, every
+    # _DiskPin, and every in-flight commit_record frame have exited.
+    resources.close(flush=False)
 
 
 def _open_bundle_for_pin_locked(state: _DiskState, entry: _IndexedBundle) -> _ReadJob | None:
@@ -153,7 +144,7 @@ class DiskCheckStore:
     LRU state and release the exclusive lock.
     """
 
-    __slots__ = ("__weakref__", "_finalizer", "_lock", "_state")
+    __slots__ = ("_finalizer", "_state")
 
     def __init__(
         self,
@@ -169,28 +160,29 @@ class DiskCheckStore:
             BlockingIOError: If another handle holds the exclusive lock on ``root``.
             OSError: If ``root`` or its metadata fails security or integrity checks.
         """
-        validated_bytes = validate_positive_int("max_bytes", max_bytes)
-        validated_entries = validate_positive_int("max_entries", max_entries)
+        validated_bytes = validate_positive_int("max_bytes", max_bytes, max_value=MAX_SQLITE_INT)
+        validated_entries = validate_positive_int(
+            "max_entries", max_entries, max_value=MAX_SQLITE_INT
+        )
         blobs, lock_fd = prepare_storage_root(root)
-        conn: sqlite3.Connection | None = None
+        index: _DiskIndex | None = None
         try:
-            index, conn, evicted, live = open_disk_index(
+            index, evicted, live = open_disk_index(
                 blobs.db_path, max_bytes=validated_bytes, max_entries=validated_entries
             )
             tighten_sqlite_permissions(blobs.root)
             blobs.unlink_blobs(evicted)
             blobs.sweep_orphans(live)
         except BaseException:
-            _close_handles(_Handles(conn=conn, lock_fd=lock_fd))
+            _StoreResources(index=index, lock_fd=lock_fd).close(flush=False)
             raise
-        self._lock = Lock()
-        handles = _Handles(conn=conn, lock_fd=lock_fd)
-        self._state = _DiskState(self._lock, blobs, index, handles, validated_bytes)
-        self._finalizer = weakref.finalize(self, _close_handles, handles)
+        resources = _StoreResources(index=index, lock_fd=lock_fd)
+        self._state = _DiskState(Lock(), blobs, index, resources, validated_bytes)
+        self._finalizer = weakref.finalize(self._state, _finalize_resources, resources)
 
     def __enter__(self) -> "DiskCheckStore":
         """Returns this open store for scoped ``with`` management."""
-        with self._lock:
+        with self._state.lock:
             self._state.require_open_locked()
         return self
 
@@ -208,14 +200,11 @@ class DiskCheckStore:
 
         Idempotent. Subsequent ``pin()`` or ``commit()`` calls raise ``RuntimeError``.
         """
-        with self._lock:
+        with self._state.lock:
             if self._state.closed:
                 return
             self._state.closed = True
-            try:
-                self._state.index.flush_and_checkpoint()
-            finally:
-                _close_handles(self._state.handles)
+            self._state.resources.close(flush=True)
         self._finalizer.detach()
 
     def pin(

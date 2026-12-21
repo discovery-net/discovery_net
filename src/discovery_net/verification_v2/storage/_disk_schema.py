@@ -14,8 +14,11 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Final, assert_never
 
-from ..checking.backends import CheckedBundle, CheckKey, Dispute, Record, Verdict
+from ..checking.backends import CheckKey, Dispute, Verdict
 from ..models import Checked, Rejected
+from ._accounting import verdict_bytes
+
+MAX_SQLITE_INT: Final[int] = (1 << 63) - 1
 
 _APP_ID: Final[int] = 0x444E4353
 _SCHEMA_VERSION: Final[int] = 1
@@ -85,7 +88,17 @@ class _IndexedRejected:
     logical_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class _StagedBundle:
+    """Verified ``CheckedBundle`` metadata paired with its content-addressed SHA-256."""
+
+    checked: Checked
+    bundle_size: int
+    sha256: str
+
+
 type _IndexedEntry = _IndexedBundle | _IndexedRejected | Dispute
+type _StagedRecord = _StagedBundle | Rejected
 
 
 # lint-reason: untrusted SQLite row boundary
@@ -113,13 +126,12 @@ def decode_record_row(key: CheckKey, row: tuple[object, ...]) -> _IndexedBundle 
                 raise OSError("corrupt CheckedBundle sha256 in check store")
             if isinstance(bsize, bool) or not isinstance(bsize, int) or bsize < 0:
                 raise OSError("corrupt CheckedBundle bundle_size in check store")
-            logical = len(key) + len(checked.instance) + len(checked.checked_type) + bsize
+            logical = len(key) + verdict_bytes(checked) + bsize
             return _IndexedBundle(checked, sha256, bsize, logical)
         case Rejected() as rej:
             if sha256 is not None or bsize is not None:
                 raise OSError("corrupt Rejected row has non-null blob columns")
-            cause_bytes = len(rej.cause) if rej.cause.isascii() else len(rej.cause.encode("utf-8"))
-            return _IndexedRejected(rej, len(key) + cause_bytes)
+            return _IndexedRejected(rej, len(key) + verdict_bytes(rej))
         case _:
             assert_never(verdict)
 
@@ -155,7 +167,6 @@ def configure_connection(conn: sqlite3.Connection, *, fresh: bool) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA temp_store = MEMORY")
     if fresh:
-        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = FULL")
         conn.execute("BEGIN IMMEDIATE")
@@ -245,13 +256,11 @@ def delete_record_keys(conn: sqlite3.Connection, keys: Sequence[CheckKey]) -> tu
 
 
 def insert_record_sql(
-    conn: sqlite3.Connection, key: CheckKey, record: Record, sha256: str | None, seq: int
+    conn: sqlite3.Connection, key: CheckKey, staged: _StagedRecord, seq: int
 ) -> None:
-    """Inserts one ``CheckedBundle`` or ``Rejected`` row into ``records``."""
-    match record:
-        case CheckedBundle(checked=checked, bundle=bundle):
-            if sha256 is None:
-                raise ValueError("CheckedBundle insert requires sha256")
+    """Inserts one staged bundle or ``Rejected`` row into ``records``."""
+    match staged:
+        case _StagedBundle(checked=checked, bundle_size=bundle_size, sha256=sha256):
             conn.execute(
                 "INSERT INTO records (check_key, kind, instance, checked_type, "
                 "bundle_sha256, bundle_size, cause, last_used_seq) "
@@ -262,7 +271,7 @@ def insert_record_sql(
                     checked.instance,
                     checked.checked_type,
                     sha256,
-                    len(bundle),
+                    bundle_size,
                     seq,
                 ),
             )
@@ -274,7 +283,7 @@ def insert_record_sql(
                 (key, _KIND_REJECTED, cause, seq),
             )
         case _:
-            assert_never(record)
+            assert_never(staged)
 
 
 def upsert_blob_sql(conn: sqlite3.Connection, sha256: str, byte_size: int) -> None:
@@ -289,15 +298,15 @@ def upsert_blob_sql(conn: sqlite3.Connection, sha256: str, byte_size: int) -> No
     )
 
 
-def blob_row_matches(conn: sqlite3.Connection, sha256: str, expected_size: int) -> bool:
-    """Returns whether ``blobs`` currently tracks ``sha256`` with ``expected_size``."""
+def blob_byte_size(conn: sqlite3.Connection, sha256: str) -> int | None:
+    """Returns the tracked byte size for ``sha256`` in ``blobs``, or ``None`` if absent."""
     row = conn.execute("SELECT byte_size FROM blobs WHERE sha256 = ?", (sha256,)).fetchone()
-    return row is not None and row[0] == expected_size
-
-
-def blob_row_exists(conn: sqlite3.Connection, sha256: str) -> bool:
-    """Returns whether ``blobs`` currently contains any row for ``sha256``."""
-    return conn.execute("SELECT 1 FROM blobs WHERE sha256 = ?", (sha256,)).fetchone() is not None
+    if row is None:
+        return None
+    size = row[0]
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise OSError("corrupt blob byte_size in check store")
+    return size
 
 
 def live_sha256s(conn: sqlite3.Connection) -> frozenset[str]:
@@ -310,15 +319,10 @@ def live_sha256s(conn: sqlite3.Connection) -> frozenset[str]:
     return frozenset(result)
 
 
-def _rollback_quietly(conn: sqlite3.Connection) -> None:
-    with suppress(sqlite3.Error):
-        conn.execute("ROLLBACK")
-
-
 def flush_on_close(conn: sqlite3.Connection, dirty_lru: dict[CheckKey, int]) -> None:
     """Best-effort flushes deferred LRU sequence numbers and truncates the WAL."""
-    if dirty_lru:
-        try:
+    try:
+        if dirty_lru:
             conn.execute("BEGIN IMMEDIATE")
             conn.executemany(
                 "UPDATE records SET last_used_seq = ? WHERE check_key = ?",
@@ -326,7 +330,8 @@ def flush_on_close(conn: sqlite3.Connection, dirty_lru: dict[CheckKey, int]) -> 
             )
             conn.execute("COMMIT")
             dirty_lru.clear()
-        except sqlite3.Error:
-            _rollback_quietly(conn)
+    except sqlite3.Error:
+        with suppress(sqlite3.Error):
+            conn.execute("ROLLBACK")
     with suppress(sqlite3.Error):
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

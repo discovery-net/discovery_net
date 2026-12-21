@@ -8,12 +8,11 @@ Depends only on the Python standard library and ``verification_v2`` contracts.
 """
 
 import os
-import sqlite3
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Final
+from typing import Final, assert_never
 
 from ..budget import Budget
 from ..checking.backends import Bundle, CheckedBundle, CheckKey, Dispute, Record, verdict_of
@@ -27,21 +26,33 @@ from ._disk_blobs import (
     verify_blob_fd,
 )
 from ._disk_index import _DiskIndex
-from ._disk_schema import (
-    _IndexedBundle,
-    _IndexedEntry,
-    _IndexedRejected,
-    blob_row_exists,
-    blob_row_matches,
-)
+from ._disk_schema import _IndexedBundle, _IndexedEntry, _IndexedRejected, _StagedBundle
 
 _ESTIMATOR: Final[_LogicalByteEstimator] = _LogicalByteEstimator()
 
 
 @dataclass(slots=True)
-class _Handles:
-    conn: sqlite3.Connection | None
+class _StoreResources:
+    """Raw SQLite index and flock handle closed on explicit close() or _DiskState GC."""
+
+    index: _DiskIndex | None
     lock_fd: int | None
+
+    def close(self, *, flush: bool) -> None:
+        index, self.index = self.index, None
+        lock_fd, self.lock_fd = self.lock_fd, None
+        try:
+            if index is not None:
+                index.close(flush=flush)
+        finally:
+            self._close_lock(lock_fd)
+
+    @staticmethod
+    def _close_lock(lock_fd: int | None) -> None:
+        if lock_fd is None:
+            return
+        with suppress(OSError):
+            os.close(lock_fd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,18 +68,69 @@ class _ReadJob:
 class _PendingBundle:
     key: CheckKey
     record: CheckedBundle
+    staged: _StagedBundle
     logical_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectResolved:
+    outcome: Record | Dispute
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectReadBundle:
+    job: _ReadJob
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectHealPinned:
     sha256: str
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
+class _InspectStageNew:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _CommitDone:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _CommitRetry:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _CasStage:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _CasVerify:
+    fd: int
+    blob_id: tuple[int, int]
+
+
+type _InspectStep = _InspectResolved | _InspectReadBundle | _InspectHealPinned | _InspectStageNew
+type _CommitOutcome = _CommitDone | _CommitRetry
+type _CasStep = _CommitDone | _CommitRetry | _CasStage | _CasVerify
+
+_INSPECT_STAGE_NEW: Final[_InspectStageNew] = _InspectStageNew()
+_COMMIT_DONE: Final[_CommitDone] = _CommitDone()
+_COMMIT_RETRY: Final[_CommitRetry] = _CommitRetry()
+_CAS_STAGE: Final[_CasStage] = _CasStage()
+
+
+@dataclass(slots=True, weakref_slot=True)
 class _DiskState:
     """Shared lock-guarded state coordinating ``_DiskPin`` and commit phases."""
 
     lock: Lock
     blobs: _BlobStore
     index: _DiskIndex
-    handles: _Handles
+    resources: _StoreResources
     max_bytes: int
     closed: bool = False
 
@@ -110,55 +172,57 @@ def _unlink_quietly(path: Path) -> None:
 
 def _open_matching_bundle_locked(
     state: _DiskState, key: CheckKey, entry: _IndexedBundle
-) -> tuple[Record | Dispute | None, _ReadJob | None, str | None]:
+) -> _InspectStep:
     try:
         fd, blob_id = state.blobs.open_for_read(entry.sha256, entry.bundle_size)
-        return None, _ReadJob(fd, entry.checked, entry.sha256, entry.bundle_size, blob_id), None
+        return _InspectReadBundle(
+            _ReadJob(fd, entry.checked, entry.sha256, entry.bundle_size, blob_id)
+        )
     except _BlobCorruptError:
         if state.index.purge_corrupt_blob(entry.sha256):
             state.blobs.unlink_blob(entry.sha256)
         if state.index.lookup(key) is None:
-            return None, None, None
-        return None, None, entry.sha256
+            return _INSPECT_STAGE_NEW
+        return _InspectHealPinned(entry.sha256)
 
 
 def _resolve_existing_locked(
     state: _DiskState, key: CheckKey, entry: _IndexedEntry, record: Record
-) -> tuple[Record | Dispute | None, _ReadJob | None, str | None]:
+) -> _InspectStep:
     incoming = verdict_of(record)
     match entry:
         case Dispute():
-            return entry, None, None
+            return _InspectResolved(entry)
         case _IndexedRejected(rejected=existing):
             if existing == incoming:
                 state.index.touch_record(key)
-                return existing, None, None
+                return _InspectResolved(existing)
             dispute, unlinks = state.index.promote_dispute(key, existing, incoming)
             state.blobs.unlink_blobs(unlinks)
-            return dispute, None, None
+            return _InspectResolved(dispute)
         case _IndexedBundle(checked=existing_c):
             if existing_c != incoming:
                 dispute, unlinks = state.index.promote_dispute(key, existing_c, incoming)
                 state.blobs.unlink_blobs(unlinks)
-                return dispute, None, None
+                return _InspectResolved(dispute)
             return _open_matching_bundle_locked(state, key, entry)
 
 
 def _inspect_commit_locked(
     state: _DiskState, key: CheckKey, record: Record, est_bytes: int | None
-) -> tuple[Record | Dispute | None, _ReadJob | None, str | None]:
+) -> _InspectStep:
     with state.lock:
         state.require_open_locked()
         entry = state.index.lookup(key)
         if entry is not None:
             return _resolve_existing_locked(state, key, entry, record)
         if est_bytes is None or not state.index.can_fit_new(est_bytes):
-            return record, None, None
+            return _InspectResolved(record)
         if isinstance(record, Rejected):
-            unlinks = state.index.insert_record(key, record, est_bytes, None)
+            unlinks = state.index.insert_record(key, record, est_bytes)
             state.blobs.unlink_blobs(unlinks)
-            return record, None, None
-        return None, None, None
+            return _InspectResolved(record)
+        return _INSPECT_STAGE_NEW
 
 
 def _finish_matching_bundle(
@@ -167,14 +231,15 @@ def _finish_matching_bundle(
     with state.lock:
         state.require_open_locked()
         current = state.index.lookup(key)
-        if isinstance(current, Dispute):
-            return current
-        if (
-            isinstance(current, _IndexedBundle)
-            and current.checked == job.checked
-            and current.sha256 == job.sha256
-        ):
-            state.index.touch_record(key)
+        match current:
+            case Dispute():
+                return current
+            case _IndexedBundle(checked=cur_c, sha256=cur_sha) if (
+                cur_c == job.checked and cur_sha == job.sha256
+            ):
+                state.index.touch_record(key)
+            case _:
+                pass
         return CheckedBundle(job.checked, bundle)
 
 
@@ -184,17 +249,17 @@ def _publish_pinned_heal_locked(
     with state.lock:
         state.require_open_locked()
         current = state.index.lookup(key)
-        if isinstance(current, Dispute):
-            return current, True
-        if (
-            isinstance(current, _IndexedBundle)
-            and current.checked == record.checked
-            and current.sha256 == expected_sha
-        ):
-            state.blobs.publish_blob(tmp_path, expected_sha)
-            state.index.touch_record(key)
-            return CheckedBundle(current.checked, record.bundle), False
-        return None, True
+        match current:
+            case Dispute():
+                return current, True
+            case _IndexedBundle(checked=cur_c, sha256=cur_sha) if (
+                cur_c == record.checked and cur_sha == expected_sha
+            ):
+                state.blobs.publish_blob(tmp_path, expected_sha)
+                state.index.touch_record(key)
+                return CheckedBundle(cur_c, record.bundle), False
+            case _:
+                return None, True
 
 
 def _heal_pinned_matching_bundle(
@@ -229,96 +294,101 @@ def _read_matching_or_heal(
 def _commit_existing_step(
     state: _DiskState, key: CheckKey, record: Record, est_bytes: int | None, budget: Budget
 ) -> tuple[bool, Record | Dispute | None]:
-    result, job, heal_sha = _inspect_commit_locked(state, key, record, est_bytes)
-    if heal_sha is not None:
-        healed = _heal_pinned_matching_bundle(state, key, heal_sha, record, budget)
-        return healed is not None, healed
-    if job is None:
-        return True, result
-    outcome = _read_matching_or_heal(state, key, job, record, budget)
-    return outcome is not None, outcome
+    step = _inspect_commit_locked(state, key, record, est_bytes)
+    match step:
+        case _InspectResolved(outcome=outcome):
+            return True, outcome
+        case _InspectStageNew():
+            return True, None
+        case _InspectHealPinned(sha256=sha256):
+            healed = _heal_pinned_matching_bundle(state, key, sha256, record, budget)
+            return healed is not None, healed
+        case _InspectReadBundle(job=job):
+            read_out = _read_matching_or_heal(state, key, job, record, budget)
+            return read_out is not None, read_out
+        case _:
+            assert_never(step)
 
 
 def _commit_existing_or_rejected(
     state: _DiskState, key: CheckKey, record: Record, est_bytes: int | None, budget: Budget
 ) -> Record | Dispute | None:
+    retries = 0
     while True:
+        if retries > 0:
+            budget.charge(1)
         done, outcome = _commit_existing_step(state, key, record, est_bytes, budget)
         if done:
             return outcome
+        retries += 1
 
 
-def _open_cas_candidate_locked(
-    state: _DiskState, pending: _PendingBundle
-) -> tuple[str, tuple[int, tuple[int, int]] | None]:
+def _open_cas_candidate_locked(state: _DiskState, pending: _PendingBundle) -> _CasStep:
     with state.lock:
         state.require_open_locked()
         if state.index.lookup(pending.key) is not None:
-            return "retry", None
+            return _COMMIT_RETRY
         if not state.index.can_fit_new(pending.logical_bytes):
-            return "done", None
-        conn, bsize = state.handles.conn, len(pending.record.bundle)
-        if conn is None or not blob_row_matches(conn, pending.sha256, bsize):
-            return "stage", None
+            return _COMMIT_DONE
+        if state.index.blob_byte_size(pending.staged.sha256) != pending.staged.bundle_size:
+            return _CAS_STAGE
         try:
-            return "verify", state.blobs.open_for_read(pending.sha256, bsize)
+            fd, blob_id = state.blobs.open_for_read(
+                pending.staged.sha256, pending.staged.bundle_size
+            )
+            return _CasVerify(fd, blob_id)
         except _BlobCorruptError:
-            return "stage", None
+            return _CAS_STAGE
 
 
 def _commit_verified_cas_locked(
     state: _DiskState, pending: _PendingBundle, expected_id: tuple[int, int]
-) -> str:
+) -> _CommitOutcome | _CasStage:
     with state.lock:
         state.require_open_locked()
         if state.index.lookup(pending.key) is not None:
-            return "retry"
+            return _COMMIT_RETRY
         if not state.index.can_fit_new(pending.logical_bytes):
-            return "done"
-        conn, bsize = state.handles.conn, len(pending.record.bundle)
+            return _COMMIT_DONE
         if (
-            conn is None
-            or not blob_row_matches(conn, pending.sha256, bsize)
-            or state.blobs.current_blob_identity(pending.sha256) != expected_id
+            state.index.blob_byte_size(pending.staged.sha256) != pending.staged.bundle_size
+            or state.blobs.current_blob_identity(pending.staged.sha256) != expected_id
         ):
-            return "stage"
-        unlinks = state.index.insert_record(
-            pending.key, pending.record, pending.logical_bytes, pending.sha256
-        )
+            return _CAS_STAGE
+        unlinks = state.index.insert_record(pending.key, pending.staged, pending.logical_bytes)
         state.blobs.unlink_blobs(unlinks)
-        return "done"
+        return _COMMIT_DONE
 
 
 def _insert_published_locked(state: _DiskState, pending: _PendingBundle, tmp_path: Path) -> None:
-    conn = state.handles.conn
-    had_row = conn is not None and blob_row_exists(conn, pending.sha256)
-    state.blobs.publish_blob(tmp_path, pending.sha256)
+    had_row = state.index.blob_byte_size(pending.staged.sha256) is not None
+    state.blobs.publish_blob(tmp_path, pending.staged.sha256)
     try:
-        unlinks = state.index.insert_record(
-            pending.key, pending.record, pending.logical_bytes, pending.sha256
-        )
+        unlinks = state.index.insert_record(pending.key, pending.staged, pending.logical_bytes)
     except BaseException:
         if not had_row:
-            state.blobs.unlink_blob(pending.sha256)
+            state.blobs.unlink_blob(pending.staged.sha256)
         raise
     state.blobs.unlink_blobs(unlinks)
 
 
 def _commit_staged_locked(
     state: _DiskState, pending: _PendingBundle, tmp_path: Path
-) -> tuple[str, bool]:
+) -> tuple[_CommitOutcome, bool]:
     with state.lock:
         state.require_open_locked()
         if state.index.lookup(pending.key) is not None:
-            return "retry", True
+            return _COMMIT_RETRY, True
         if not state.index.can_fit_new(pending.logical_bytes):
-            return "done", True
+            return _COMMIT_DONE, True
         _insert_published_locked(state, pending, tmp_path)
-        return "done", False
+        return _COMMIT_DONE, False
 
 
-def _stage_and_commit_bundle(state: _DiskState, pending: _PendingBundle, budget: Budget) -> str:
-    tmp_path = state.blobs.stage_blob(pending.sha256, pending.record.bundle, budget)
+def _stage_and_commit_bundle(
+    state: _DiskState, pending: _PendingBundle, budget: Budget
+) -> _CommitOutcome:
+    tmp_path = state.blobs.stage_blob(pending.staged.sha256, pending.record.bundle, budget)
     remove_tmp = True
     try:
         status, remove_tmp = _commit_staged_locked(state, pending, tmp_path)
@@ -328,27 +398,40 @@ def _stage_and_commit_bundle(state: _DiskState, pending: _PendingBundle, budget:
     return status
 
 
-def _try_cas_or_stage_step(state: _DiskState, pending: _PendingBundle, budget: Budget) -> str:
-    status, opened = _open_cas_candidate_locked(state, pending)
-    if status == "verify" and opened is not None:
-        fd, blob_id = opened
-        if verify_blob_fd(fd, pending.sha256, len(pending.record.bundle), budget):
-            status = _commit_verified_cas_locked(state, pending, blob_id)
-        else:
-            status = "stage"
-    if status == "stage":
-        return _stage_and_commit_bundle(state, pending, budget)
-    return status
+def _try_cas_or_stage_step(
+    state: _DiskState, pending: _PendingBundle, budget: Budget
+) -> _CommitOutcome:
+    step = _open_cas_candidate_locked(state, pending)
+    match step:
+        case _CommitDone() | _CommitRetry():
+            return step
+        case _CasStage():
+            return _stage_and_commit_bundle(state, pending, budget)
+        case _CasVerify(fd=fd, blob_id=blob_id):
+            if not verify_blob_fd(fd, pending.staged.sha256, pending.staged.bundle_size, budget):
+                return _stage_and_commit_bundle(state, pending, budget)
+            verified = _commit_verified_cas_locked(state, pending, blob_id)
+            return (
+                _stage_and_commit_bundle(state, pending, budget)
+                if isinstance(verified, _CasStage)
+                else verified
+            )
+        case _:
+            assert_never(step)
 
 
 def _commit_new_bundle(
     state: _DiskState, key: CheckKey, record: CheckedBundle, est_bytes: int, budget: Budget
 ) -> Record | Dispute:
-    pending = _PendingBundle(key, record, est_bytes, hash_bundle(record.bundle, budget))
+    sha256 = hash_bundle(record.bundle, budget)
+    pending = _PendingBundle(
+        key, record, _StagedBundle(record.checked, len(record.bundle), sha256), est_bytes
+    )
     while True:
-        status = _try_cas_or_stage_step(state, pending, budget)
-        if status == "done":
+        budget.check()  # Prevents unbounded spin on empty Bundle(b"") under contention.
+        if isinstance(_try_cas_or_stage_step(state, pending, budget), _CommitDone):
             return record
+        budget.charge(1)
         outcome = _commit_existing_or_rejected(state, key, record, est_bytes, budget)
         if outcome is not None:
             return outcome

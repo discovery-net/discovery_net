@@ -1,9 +1,9 @@
 """Transactional LRU and pin index backed by SQLite WAL for ``DiskCheckStore``.
 
-Maintains in-memory LRU eviction order, active pin counts, and deferred LRU
-updates synchronized atomically with the SQLite ``blobs``, ``records``, and
-``disputes`` tables via ``BEGIN IMMEDIATE`` transactions and rollback
-re-hydration.
+Maintains sole ownership of the SQLite connection, in-memory LRU eviction order,
+active pin counts, and deferred LRU updates synchronized atomically with the
+SQLite ``blobs``, ``records``, and ``disputes`` tables via ``BEGIN IMMEDIATE``
+transactions and rollback re-hydration.
 
 Depends only on the Python standard library and ``verification_v2`` contracts.
 """
@@ -14,10 +14,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Final, TypeVar
 
-from ..checking.backends import CheckedBundle, CheckKey, Dispute, Record, Verdict
+from ..checking.backends import CheckKey, Dispute, Verdict
 from ._accounting import _LogicalByteEstimator
 from ._disk_schema import (
     _IndexedEntry,
+    _StagedBundle,
+    _StagedRecord,
+    blob_byte_size,
     configure_connection,
     decode_dispute_row,
     decode_key,
@@ -36,8 +39,15 @@ _T = TypeVar("_T")
 _ESTIMATOR: Final[_LogicalByteEstimator] = _LogicalByteEstimator()
 
 
+def _drop_unpinned_records(record_bytes: dict[CheckKey, int], keys: Sequence[CheckKey]) -> int:
+    freed = 0
+    for key in keys:
+        freed += record_bytes.pop(key)
+    return freed
+
+
 class _DiskIndex:
-    """In-memory LRU/pin index backed atomically by an exclusive SQLite WAL database."""
+    """In-memory LRU/pin index owning an exclusive SQLite WAL database connection."""
 
     __slots__ = (
         "_conn",
@@ -65,6 +75,9 @@ class _DiskIndex:
         self._used_bytes = 0
         self._evictable_bytes = 0
         self._lru_seq = 0
+
+    def blob_byte_size(self, sha256: str) -> int | None:
+        return blob_byte_size(self._conn, sha256)
 
     def lookup(self, key: CheckKey) -> _IndexedEntry | None:
         if key in self._dispute_keys:
@@ -126,7 +139,7 @@ class _DiskIndex:
         return self.evict_excess()
 
     def insert_record(
-        self, key: CheckKey, record: Record, logical_bytes: int, sha256: str | None
+        self, key: CheckKey, staged: _StagedRecord, logical_bytes: int
     ) -> tuple[str, ...]:
         victims = self._plan_victims(extra_bytes=logical_bytes, extra_entries=1)
         seq = self._lru_seq + 1
@@ -134,18 +147,18 @@ class _DiskIndex:
             self._dirty_lru.pop(victim, None)
 
         def _op() -> tuple[str, ...]:
-            if isinstance(record, CheckedBundle) and sha256 is not None:
-                upsert_blob_sql(self._conn, sha256, len(record.bundle))
+            if isinstance(staged, _StagedBundle):
+                upsert_blob_sql(self._conn, staged.sha256, staged.bundle_size)
             zero_refs = delete_record_keys(self._conn, victims)
-            insert_record_sql(self._conn, key, record, sha256, seq)
+            insert_record_sql(self._conn, key, staged, seq)
             return zero_refs
 
         zero_refs = self._commit_tx(_op)
-        self._drop_ram(victims)
+        freed = _drop_unpinned_records(self._record_bytes, victims)
         self._record_bytes[key] = logical_bytes
         self._eviction.add_unpinned(key)
-        self._used_bytes += logical_bytes
-        self._evictable_bytes += logical_bytes
+        self._used_bytes += logical_bytes - freed
+        self._evictable_bytes += logical_bytes - freed
         self._lru_seq = seq
         return zero_refs
 
@@ -176,9 +189,10 @@ class _DiskIndex:
         del self._record_bytes[key]
         if was_unpinned:
             self._evictable_bytes -= existing_bytes
-        self._drop_ram(victims)
+        freed = _drop_unpinned_records(self._record_bytes, victims)
         self._dispute_keys.add(key)
-        self._used_bytes += dispute_bytes - existing_bytes
+        self._used_bytes += dispute_bytes - existing_bytes - freed
+        self._evictable_bytes -= freed
         return dispute, zero_refs
 
     def purge_corrupt_blob(self, sha256: str) -> bool:
@@ -193,7 +207,9 @@ class _DiskIndex:
         zero_refs = self._commit_tx(lambda: delete_record_keys(self._conn, unpinned))
         for key in unpinned:
             self._eviction.remove(key)
-        self._drop_ram(unpinned)
+        freed = _drop_unpinned_records(self._record_bytes, unpinned)
+        self._used_bytes -= freed
+        self._evictable_bytes -= freed
         return sha256 in zero_refs
 
     def evict_excess(self) -> tuple[str, ...]:
@@ -203,11 +219,18 @@ class _DiskIndex:
         for victim in victims:
             self._dirty_lru.pop(victim, None)
         zero_refs = self._commit_tx(lambda: delete_record_keys(self._conn, victims))
-        self._drop_ram(victims)
+        freed = _drop_unpinned_records(self._record_bytes, victims)
+        self._used_bytes -= freed
+        self._evictable_bytes -= freed
         return zero_refs
 
-    def flush_and_checkpoint(self) -> None:
-        flush_on_close(self._conn, self._dirty_lru)
+    def close(self, *, flush: bool = True) -> None:
+        try:
+            if flush:
+                flush_on_close(self._conn, self._dirty_lru)
+        finally:
+            with suppress(sqlite3.Error):
+                self._conn.close()
 
     def hydrate(self) -> None:
         self._eviction = _UnpinnedLruPolicy()
@@ -252,12 +275,6 @@ class _DiskIndex:
             projected_entries -= 1
         return victims
 
-    def _drop_ram(self, keys: Sequence[CheckKey]) -> None:
-        for key in keys:
-            size = self._record_bytes.pop(key)
-            self._used_bytes -= size
-            self._evictable_bytes -= size
-
     def _commit_tx(self, op: Callable[[], _T]) -> _T:
         try:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -279,7 +296,7 @@ class _DiskIndex:
 
 def open_disk_index(
     db_path: Path, *, max_bytes: int, max_entries: int
-) -> tuple[_DiskIndex, sqlite3.Connection, tuple[str, ...], frozenset[str]]:
+) -> tuple[_DiskIndex, tuple[str, ...], frozenset[str]]:
     """Opens, validates, hydrates, and compacts the SQLite index for ``DiskCheckStore``."""
     existed = db_path.exists()
     if not existed and (
@@ -302,4 +319,4 @@ def open_disk_index(
     except BaseException:
         conn.close()
         raise
-    return index, conn, evicted, live
+    return index, evicted, live

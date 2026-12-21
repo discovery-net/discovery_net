@@ -236,6 +236,7 @@ def _stream_verify_chunks(
 ) -> bool:
     hasher = hashlib.sha256()
     total = 0
+    chunk_idx = 0
     while True:
         to_read = min(_CHUNK_BYTES, expected_size - total + 1)
         try:
@@ -244,7 +245,8 @@ def _stream_verify_chunks(
             return False
         if not chunk:
             break
-        budget.check()
+        budget.charge(1 if chunk_idx >= 1 else 0)
+        chunk_idx += 1
         total += len(chunk)
         if total > expected_size:
             return False
@@ -362,7 +364,7 @@ class _BlobStore:
         try:
             view = memoryview(bundle)
             for offset in range(0, len(view), _CHUNK_BYTES):
-                budget.check()
+                budget.charge(1 if offset > 0 else 0)
                 _write_slice(fd, view[offset : offset + _CHUNK_BYTES])
             os.fchmod(fd, _FILE_MODE)
             os.fsync(fd)

@@ -128,6 +128,15 @@ def test_constructor_rejects_non_positive_or_bool_limits(bad_value: int) -> None
         MemoryCheckStore(max_entries=bad_value)
 
 
+def test_memory_store_accepts_large_unbounded_positive_limits() -> None:
+    store = MemoryCheckStore(max_bytes=1 << 64, max_entries=1 << 64)
+    key = CheckKey(b"huge-limit")
+    rec = CheckedBundle(Checked(b"i", b"t"), Bundle(b"ok"))
+    assert store.commit(key, rec, budget=_budget()) is rec
+    with store.pin(key, budget=_budget()) as seen:
+        assert seen is rec
+
+
 def test_constructor_defaults_and_keyword_only() -> None:
     sig = inspect.signature(MemoryCheckStore.__init__)
     params = sig.parameters
