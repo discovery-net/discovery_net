@@ -1,42 +1,37 @@
 """External I/O interface for inspecting and seeding a target chain.
 
 Defines ``SeedTarget``, the sole ``Protocol`` seam in ``discovery_net.seeding``.
-Pure pack validation, dependency ordering, and batch slicing live in plain
-functions without protocol indirection.
+Pack validation, dependency ordering, and transaction chunking stay as plain
+functions in the future loader rather than protocol abstractions.
 """
 
 from collections.abc import Mapping
 from typing import Protocol
 
 from discovery_net.seeding.models import (
-    BatchOutcome,
     ExistingArtifacts,
     LogicalId,
-    PackManifest,
     Ref,
-    SeedBatch,
+    SeedEdge,
+    SeedNode,
     SeedPack,
+    SubmitResult,
 )
 
 
 class SeedTarget(Protocol):
-    """Chain boundary for resolving existing seed artifacts and submitting batches."""
-
-    @property
-    def chain_id(self) -> str:
-        """Identifier of the target chain this adapter writes to."""
-        ...
+    """Chain boundary for resolving existing seed artifacts and submitting net-new items."""
 
     def resolve_existing(self, pack: SeedPack) -> ExistingArtifacts:
         """Returns committed nodes and edges already matching ``pack`` or its dependencies."""
         ...
 
-    def submit_batch(
+    def submit(
         self,
-        batch: SeedBatch,
+        nodes: tuple[SeedNode, ...],
+        edges: tuple[SeedEdge, ...],
         *,
-        manifest: PackManifest,
         resolved: Mapping[LogicalId, Ref],
-    ) -> BatchOutcome:
-        """Signs, submits, and awaits commit confirmation for one net-new batch."""
+    ) -> SubmitResult:
+        """Signs, submits, and awaits commit confirmation for one non-empty transaction chunk."""
         ...
