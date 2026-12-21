@@ -13,6 +13,17 @@ _FORBIDDEN = {
     "wire": (*_APPLICATIONS, "node", "verification"),
     "ledger": (*_APPLICATIONS, "node", "verification"),
     "node": (*_APPLICATIONS, "verification"),
+    "seeding": (
+        *_APPLICATIONS,
+        "indexing",
+        "knowledge_graph",
+        "ledger",
+        "node",
+        "query",
+        "submission",
+        "verification",
+        "wire",
+    ),
 }
 _VERIFICATION_ROOT = "discovery_net.verification"
 _VERIFICATION_INTERNAL = (
