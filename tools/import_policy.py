@@ -19,6 +19,7 @@ _V2_ROOT = "discovery_net.verification_v2"
 _V2_INTERNAL = (
     "models",
     "budget",
+    "_lean_syntax",
     "planning",
     "checking",
     "evaluation",
@@ -29,12 +30,13 @@ _V2_INTERNAL = (
 _V2_ALLOWED: dict[str, tuple[str, ...]] = {
     "models": (),
     "budget": (),
+    "_lean_syntax": ("models", "budget"),
     "checking.backends": ("models", "budget"),
-    "planning": ("planning", "models", "budget"),
+    "planning": ("planning", "_lean_syntax", "models", "budget"),
     "checking": ("checking", "models", "budget"),
     "evaluation": ("evaluation", "models", "budget"),
     "storage": ("storage", "models", "budget", "checking.backends"),
-    "lean": ("lean", "models", "budget", "checking.backends"),
+    "lean": ("lean", "_lean_syntax", "models", "budget", "checking.backends"),
     "runtime": _V2_INTERNAL,
     "__init__": ("models", "budget", "evaluation", "runtime"),
 }

@@ -1161,3 +1161,40 @@ def test_linux_live_prlimit_and_lean_dos(linux_checker: LeanArtifactChecker) -> 
             budget=_budget(),
         ) == Incomplete("timeout")
     assert _leaked_cgroups() == []
+
+
+@requires_linux_live
+def test_linux_live_fsize_and_multifile_disk_fill(linux_checker: LeanArtifactChecker) -> None:
+    assert _LEAN_436_BIN is not None
+    tc = linux_checker._toolchain.ensure(_budget())
+    single = (
+        'def fill : IO Unit := do\n  let d := (← IO.getEnv "TMPDIR").getD "/tmp"\n'
+        '  let h ← IO.FS.Handle.mk (d ++ "/junk.bin") .write\n'
+        "  let chunk := ByteArray.mk (Array.replicate 65536 65)\n"
+        "  for _ in [0:32] do h.write chunk; h.flush\n#eval fill\ntheorem bad : True := trivial\n"
+    )
+    cfg_fsize = LeanCheckerConfig(
+        lean_binary=_LEAN_436_BIN,
+        timeout_seconds=15.0,
+        sandbox=SandboxConfig(max_file_size_bytes=512 * 1024),
+    )
+    with LeanArtifactChecker(cfg_fsize, _toolchain_info=tc) as fsize_chk:
+        res1 = fsize_chk.compile_and_check(_proof_req("SingleFill", single), budget=_budget())
+    assert res1 in {Rejected("compile_failed"), Incomplete("file_size_limit")}
+    multi = (
+        'def multiFill : IO Unit := do\n  let d := (← IO.getEnv "TMPDIR").getD "/tmp"\n'
+        "  let chunk := ByteArray.mk (Array.replicate 204800 65)\n"
+        '  for i in [0:40] do IO.FS.writeBinFile (d ++ s!"/f{i}.bin") chunk\n'
+        "#eval multiFill\ntheorem bad : True := trivial\n"
+    )
+    cfg_tmpfs = LeanCheckerConfig(
+        lean_binary=_LEAN_436_BIN,
+        timeout_seconds=15.0,
+        sandbox=SandboxConfig(
+            max_tmpfs_bytes=3 * 1024 * 1024, max_file_size_bytes=64 * 1024 * 1024
+        ),
+    )
+    with LeanArtifactChecker(cfg_tmpfs, _toolchain_info=tc) as tmpfs_chk:
+        res2 = tmpfs_chk.compile_and_check(_proof_req("MultiFill", multi), budget=_budget())
+    assert res2 in {Rejected("compile_failed"), Incomplete("file_size_limit")}
+    assert _leaked_cgroups() == []

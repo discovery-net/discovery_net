@@ -5,7 +5,7 @@ description: Implement, check, package, and verify Lean 4 mathematical artifacts
 
 # Lean 4 for Discovery Net
 
-Use Lean 4 to produce machine-checked definitions, statements, proofs, and refutations that pass Discovery Net's deterministic off-consensus `LeanVerifier`.
+Use Lean 4 to produce machine-checked definitions, statements, proofs, and refutations that pass Discovery Net's deterministic off-consensus `verification_v2` engine (`discovery-net verify`).
 
 ## Theorem alignment
 
@@ -16,7 +16,7 @@ Use Lean 4 to produce machine-checked definitions, statements, proofs, and refut
 
 ## Discovery Net verifier rules
 
-Contributions verified by `discovery-net verify` (`discovery_net.verification.LeanVerifier`) are compiled offline in an isolated, OS-sandboxed throwaway workspace (`-D autoImplicit=false -D relaxedAutoImplicit=false`) and replayed through the Lean 4 kernel (`trustLevel = 0`, `loadExts = false`):
+Contributions verified by `discovery-net verify` (`discovery_net.verification_v2` with `LeanArtifactChecker`) are compiled offline in an isolated, fail-closed OS-sandboxed throwaway workspace (`-D autoImplicit=false -D relaxedAutoImplicit=false`) and replayed through the Lean 4 kernel (`trustLevel = 0`, `loadExts = false`):
 
 - **Pinned toolchain and Mathlib:** Match the pinned Lean toolchain exactly (currently `leanprover/lean4:v4.36.0`, mapped to pinned Mathlib `v4.36.0` commit `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`). Direct external imports are restricted to `Init`, `Std`, and (when `--mathlib-root` is provisioned) `Mathlib`.
 - **ContributionKind ↔ LeanRole coherence:**
@@ -24,7 +24,7 @@ Contributions verified by `discovery-net verify` (`discovery_net.verification.Le
   - `claim` / `axiom` ↔ `statement` (`declaration` required, `target = None`, `type : Prop`)
   - `proof` ↔ `proof` (`declaration` required; optional `target` must be a `claim`, never an `axiom`)
   - `counterexample` ↔ `refutation` (`declaration` and `target` required; kernel-checked proof of `T.{ls...} → False`)
-- **Module naming and inline limits:** Keep inline files within 32 files and 64 KiB total UTF-8 bytes. Use namespaced relative POSIX paths (e.g. `Topic/Defs.lean`), avoid case-insensitive path collisions across transitive dependencies/assumptions, and never use reserved top-level roots (`Init`, `Lean`, `Lake`, `Std`, `DiscoveryVerify`, or any installed Mathlib package root).
+- **Module naming and inline limits:** Keep inline files within 32 files and 64 KiB total UTF-8 bytes, with `.lean` filenames at most 232 UTF-8 bytes. Use namespaced relative POSIX paths (e.g. `Topic/Defs.lean`), avoid case-insensitive path collisions across transitive dependencies/assumptions, reject `_` and `_root_` segments, and never use reserved top-level roots (`Init`, `Lean`, `Lake`, `Std`, `Mathlib`, `DiscoveryVerify`, or any installed Mathlib package root).
 - **Soundness and axiom bans:** Only `{propext, Classical.choice, Quot.sound}` plus explicitly declared `--lean-assumption` statements are permitted. The kernel checker rejects `sorryAx` (except inside an unproven `statement`'s own proof body), `Lean.ofReduceBool` (`native_decide`), `Lean.trustCompiler`, `unsafe`, `opaque`/`partial`, `.quotInfo`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `@[init]`/`initialize`, and undeclared custom axioms.
 - **No deductive relations on Lean nodes:** Encode formal references in `LeanSpec` (`--lean-dependency`, `--lean-assumption`, `--lean-target`), not deductive `ContributionRelation` edges. Link a Lean artifact to an informal counterpart with `formalizes` (same `ContributionKind`).
 
@@ -45,17 +45,19 @@ For a smaller cache, pass specific modules to `lake exe cache get <Module>`. Aft
 discovery-net verify \
   --ledger-path /path/to/artifact-ledger.sqlite \
   --mathlib-root /path/to/mathlib4 \
+  --cache-dir /path/to/verify-cache \
+  --mode reuse \
   --require-verified \
   <artifact_ref>
 ```
 
-Inspect the JSON result's `status`, `role`, `target`, `axioms`, `undischarged_assumptions`, and `reason`:
+Inspect the JSON result's `status`, `role`, `target`, `open_premises`, `conflicts`, `dispute_detected`, and `reason`:
 
 - `verified` — unconditionally discharged proof/refutation, or a `claim` proved by a `verified` proof. Check `role` so a `verified` `refutation` is not mistaken for a proof of `target`.
 - `well_formed` — kernel-checked `context`, `axiom`, or unproven `statement` (exits `0` without `--require-verified`, exits `1` with `--require-verified`).
-- `conditional` — sound proof/refutation/context with remaining `undischarged_assumptions`.
+- `conditional` — sound proof/refutation with remaining `open_premises`.
 - `failed` — compilation, kernel replay, soundness, definitional type equality, or refuted-assumption failure.
-- `unverifiable` — operational/environment inability (missing `lean`, missing/unpinned `--mathlib-root`, toolchain mismatch, sandbox error, or timeout).
+- `unverifiable` — operational/environment inability (missing `lean`, missing/unpinned `--mathlib-root`, toolchain mismatch, sandbox error, uncached `--mode replay`, or timeout). Treat any non-empty `conflicts` or `dispute_detected: true` as a critical anomaly.
 
 ## External computation
 

@@ -612,6 +612,9 @@ def test_invalid_artifact_fields_and_duplicate_ref_in_init() -> None:
         "Foo.Bar.lean",
         "_.lean",
         "A/_.lean",
+        "_root_.lean",
+        "A/_root_.lean",
+        "_root_/A.lean",
         "1Foo.lean",
         "A/2Bar.lean",
         "Init/Core.lean",
@@ -631,6 +634,24 @@ def test_path_to_module_rejects_invalid_and_reserved_paths(bad_path: str) -> Non
     with pytest.raises(ModuleError) as exc_info:
         path_to_module(bad_path)
     assert exc_info.value.cause == "invalid_artifact"
+
+
+def test_path_to_module_enforces_232_byte_filename_limit() -> None:
+    exact_ascii = "A" * 227 + ".lean"
+    over_ascii = "A" * 228 + ".lean"
+    assert path_to_module(f"Dir/{exact_ascii}") == f"Dir.{'A' * 227}"
+    with pytest.raises(ModuleError) as exc_ascii:
+        path_to_module(f"Dir/{over_ascii}")
+    assert exc_ascii.value.cause == "invalid_artifact"
+    # Multibyte UTF-8: 'é' is 2 UTF-8 bytes; 113 * 2 + 1 + 5 = 232 OK, 114 * 2 + 5 = 233 rejected.
+    exact_utf8 = "é" * 113 + "a.lean"
+    over_utf8 = "é" * 114 + ".lean"
+    assert len(exact_utf8.encode("utf-8")) == 232
+    assert len(over_utf8.encode("utf-8")) == 233
+    assert path_to_module(f"Dir/{exact_utf8}") == f"Dir.{'é' * 113}a"
+    with pytest.raises(ModuleError) as exc_utf8:
+        path_to_module(f"Dir/{over_utf8}")
+    assert exc_utf8.value.cause == "invalid_artifact"
 
 
 def test_library_reserved_and_radix_trie_primitives() -> None:

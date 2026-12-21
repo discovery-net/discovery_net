@@ -1,12 +1,19 @@
 """Pure leaf constants, path/module hygiene, JSON integer guards, and SHA-256 helpers."""
 
 import hashlib
-import re
 import struct
 from pathlib import Path
 from typing import Final, Literal
 from unicodedata import normalize
 
+from .._lean_syntax import (
+    RESERVED_ROOTS,
+    is_valid_lean_filename,
+    is_valid_module_segment,
+)
+from .._lean_syntax import (
+    is_valid_utf8 as is_valid_utf8,
+)
 from ..budget import Budget
 
 type ArtifactRole = Literal["definition", "claim", "axiom", "proof", "refutation"]
@@ -36,10 +43,6 @@ SEALED_SIDECAR_SPECS: Final[tuple[tuple[BundleFileKind, str], ...]] = (
     ("sealed_private", ".olean.private"),
 )
 
-_RESERVED_ROOTS: Final[frozenset[str]] = frozenset(
-    {"init", "std", "lean", "lake", "mathlib", "discoveryverify"}
-)
-_SEGMENT_RE: Final = re.compile(r"[^\W\d][\w']*\Z")
 _KIND_SUFFIX: Final[dict[BundleFileKind, str]] = {
     "self_olean": ".olean",
     "self_server": ".olean.server",
@@ -63,17 +66,6 @@ class BundleError(Exception):
 def folded_module_name(module: str) -> str:
     """Returns canonical NFC case-folded identity matching APFS collision rules."""
     return module.lower() if module.isascii() else normalize("NFC", module.casefold())
-
-
-def is_valid_utf8(text: str) -> bool:
-    """Returns whether ``text`` encodes cleanly as UTF-8."""
-    if text.isascii():
-        return True
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
 
 
 def is_clean_text(text: str) -> bool:
@@ -103,19 +95,20 @@ def has_valid_module_segments(module: str) -> bool:
         or not is_valid_utf8(module)
     ):
         return False
-    segments = module.split(".")
-    return all(seg and seg != "_" and _SEGMENT_RE.match(seg) is not None for seg in segments)
+    return all(is_valid_module_segment(seg) for seg in module.split("."))
 
 
 def has_reserved_root(module: str, extra_reserved: frozenset[str] = frozenset()) -> bool:
     """Returns whether ``module``'s top-level segment falls in a reserved root namespace."""
     root = folded_module_name(module.partition(".")[0])
-    return root in _RESERVED_ROOTS or root in extra_reserved
+    return root in RESERVED_ROOTS or root in extra_reserved
 
 
 def is_valid_module_name(module: str) -> bool:
-    """Returns whether ``module`` is a valid, non-reserved Lean module name."""
-    return has_valid_module_segments(module) and not has_reserved_root(module)
+    """Returns whether ``module`` is a valid, non-reserved, filename-bounded Lean module name."""
+    if not has_valid_module_segments(module) or has_reserved_root(module):
+        return False
+    return is_valid_lean_filename(f"{module.rsplit('.', 1)[-1]}.lean")
 
 
 def normalize_toolchain_version(toolchain: str) -> str:
@@ -131,6 +124,8 @@ def normalize_toolchain_version(toolchain: str) -> str:
 def path_to_module(path: str) -> str:
     """Validates a relative ``.lean`` POSIX path and returns its Lean module name."""
     if "\x00" in path or "\\" in path or not path.endswith(".lean") or not is_valid_utf8(path):
+        raise BundleError("invalid_artifact")
+    if not is_valid_lean_filename(path):
         raise BundleError("invalid_artifact")
     stem = path[:-5]
     if not stem or "." in stem:

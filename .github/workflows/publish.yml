@@ -66,20 +66,77 @@ jobs:
           python -m venv wheel-venv
           wheel-venv/bin/pip install --quiet "$WHEEL_PATH"
           wheel-venv/bin/discovery-net --help >/dev/null
+          wheel-venv/bin/discovery-net verify --help >/dev/null
           wheel-venv/bin/discovery-inspector --help >/dev/null
           wheel-venv/bin/python - <<'PY'
+          import tempfile
           from importlib import resources
+          from pathlib import Path
+
+          import discovery_net.verification_v2
+          import discovery_net.verification_v2.lean
+          import discovery_net.verification_v2.storage
+          from discovery_net.verification_v2.budget import Budget, Limits
+          from discovery_net.verification_v2.checking.backends import CheckKey
+          from discovery_net.verification_v2.lean import LeanArtifactChecker
+          from discovery_net.verification_v2.models import Rejected
+          from discovery_net.verification_v2.storage import DiskCheckStore
+
           static = resources.files("discovery_net.inspector").joinpath("static")
           assert static.joinpath("index.html").is_file()
           assert static.joinpath("vendor/katex/katex.min.css").is_file()
           assert static.joinpath("vendor/katex/fonts/KaTeX_Main-Regular.woff2").is_file()
+          checker_lean = resources.files("discovery_net.verification_v2.lean").joinpath(
+              "_discovery_verify.lean"
+          )
+          assert checker_lean.is_file()
+          assert len(LeanArtifactChecker().policy_fingerprint) == 32
+          with tempfile.TemporaryDirectory() as tmp:
+              store_dir = Path(tmp) / "cache"
+              budget = Budget(Limits(work=100, transient_bytes=1024 * 1024, seconds=5.0))
+              key = CheckKey(b"\x01" * 32)
+              record = Rejected("smoke_check")
+              with DiskCheckStore(store_dir) as store:
+                  assert store.commit(key, record, budget=budget) == record
+              with DiskCheckStore(store_dir) as reopened, reopened.pin(key, budget=budget) as pinned:
+                  assert pinned == record
           print("Wheel smoke test passed")
           PY
 
           python -m venv sdist-venv
           sdist-venv/bin/pip install --quiet "$SDIST_PATH"
           sdist-venv/bin/discovery-net --help >/dev/null
-          echo "Sdist smoke test passed"
+          sdist-venv/bin/discovery-net verify --help >/dev/null
+          sdist-venv/bin/python - <<'PY'
+          import tempfile
+          from importlib import resources
+          from pathlib import Path
+
+          import discovery_net.verification_v2
+          import discovery_net.verification_v2.lean
+          import discovery_net.verification_v2.storage
+          from discovery_net.verification_v2.budget import Budget, Limits
+          from discovery_net.verification_v2.checking.backends import CheckKey
+          from discovery_net.verification_v2.lean import LeanArtifactChecker
+          from discovery_net.verification_v2.models import Rejected
+          from discovery_net.verification_v2.storage import DiskCheckStore
+
+          checker_lean = resources.files("discovery_net.verification_v2.lean").joinpath(
+              "_discovery_verify.lean"
+          )
+          assert checker_lean.is_file()
+          assert len(LeanArtifactChecker().policy_fingerprint) == 32
+          with tempfile.TemporaryDirectory() as tmp:
+              store_dir = Path(tmp) / "cache"
+              budget = Budget(Limits(work=100, transient_bytes=1024 * 1024, seconds=5.0))
+              key = CheckKey(b"\x02" * 32)
+              record = Rejected("smoke_check")
+              with DiskCheckStore(store_dir) as store:
+                  assert store.commit(key, record, budget=budget) == record
+              with DiskCheckStore(store_dir) as reopened, reopened.pin(key, budget=budget) as pinned:
+                  assert pinned == record
+          print("Sdist smoke test passed")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: dist

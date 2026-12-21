@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from discovery_net.verification_v2._lean_syntax import MAX_LEAN_FILENAME_BYTES
 from discovery_net.verification_v2.budget import Budget, BudgetExceeded, Limits
 from discovery_net.verification_v2.checking import open_session
 from discovery_net.verification_v2.checking.backends import (
@@ -344,9 +345,35 @@ def test_bundle_path_helpers_and_digests() -> None:
     assert module_to_rel_path("Foo.Bar", ".olean.private") == Path("Foo/Bar.olean.private")
     assert folded_module_name("Foo.Bar") == "foo.bar"
     assert is_valid_module_name("Alpha.Beta_1'")
-    for bad in ("Init.Foo", "init", "Lean.Core", "Std.Data", "Mathlib.A", "../X", "A/B", "_"):
+    for bad in (
+        "Init.Foo",
+        "init",
+        "Lean.Core",
+        "Std.Data",
+        "Mathlib.A",
+        "../X",
+        "A/B",
+        "_",
+        "_root_",
+        "A._root_",
+        "_root_.A",
+        "A" * 228,
+    ):
         assert not is_valid_module_name(bad)
-    for bad_path in ("../A.lean", "A/../B.lean", "/A.lean", "A\\B.lean", "A.txt", "Init/X.lean"):
+    assert is_valid_module_name("A" * 227)
+    assert path_to_module(f"Dir/{'A' * 227}.lean") == f"Dir.{'A' * 227}"
+    for bad_path in (
+        "../A.lean",
+        "A/../B.lean",
+        "/A.lean",
+        "A\\B.lean",
+        "A.txt",
+        "Init/X.lean",
+        "_root_.lean",
+        "A/_root_.lean",
+        f"Dir/{'A' * 228}.lean",
+        f"Dir/{'é' * 114}.lean",
+    ):
         with pytest.raises(BundleError, match="invalid_artifact"):
             path_to_module(bad_path)
     d1 = compute_instance_digest(_FAKE_FP, b"abc", budget=_budget())
@@ -949,6 +976,80 @@ def test_toolchain_native_timeout_skips_interpreted_fallback(
     assert len(native_calls) == 1
 
 
+def test_toolchain_noexec_mount_falls_back_to_interpreted_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "leanc").write_bytes(b"")
+
+    class _OkRunner:
+        def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
+            budget.charge(1)
+            calls.append(spec.args)
+            return _ProcessExited(0, b"", b"", 0)
+
+    @dataclass(frozen=True, slots=True)
+    class _FakeStatVfs:
+        f_flag: int
+
+    monkeypatch.setattr(os, "ST_NOEXEC", 8, raising=False)
+    monkeypatch.setattr(os, "statvfs", lambda _p: _FakeStatVfs(f_flag=8))
+    mgr = _ToolchainManager(
+        LeanCheckerConfig(lean_binary="/fake/lean", allow_unsandboxed=True),
+        checker_source=b"",
+        workspace_base=tmp_path,
+    )
+    monkeypatch.setattr(mgr, "_runner", _OkRunner())
+    mgr._discovered = _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/fake/lean")
+    info = mgr.ensure(_budget())
+    try:
+        assert info.checker_executable is None
+        assert len(calls) == 1 and "-o" in calls[0]
+        assert not any("leanc" in arg for call in calls for arg in call)
+    finally:
+        mgr.close()
+
+
+def test_toolchain_unexecutable_native_binary_falls_back_to_interpreted_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "leanc").write_bytes(b"")
+
+    class _EaccesSmokeRunner:
+        def run(self, spec: _HostCommandSpec, *, budget: Budget) -> _ProcessOutcome:
+            budget.charge(1)
+            calls.append(spec.args)
+            if "-o" in spec.args and "leanc" in spec.args[0]:
+                out_path = Path(spec.args[spec.args.index("-o") + 1])
+                out_path.write_bytes(b"#!/bin/sh\n")
+                out_path.chmod(0o700)
+                return _ProcessExited(0, b"", b"", 0)
+            if spec.args[0].endswith("discovery_verify_checker"):
+                return _ProcessSpawnError("Permission denied")
+            return _ProcessExited(0, b"", b"", 0)
+
+    mgr = _ToolchainManager(
+        LeanCheckerConfig(lean_binary="/fake/lean", allow_unsandboxed=True),
+        checker_source=b"",
+        workspace_base=tmp_path,
+    )
+    monkeypatch.setattr(mgr, "_runner", _EaccesSmokeRunner())
+    mgr._discovered = _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/fake/lean")
+    info = mgr.ensure(_budget())
+    try:
+        assert info.checker_executable is None
+        assert not (info.checker_dir / "discovery_verify_checker").exists()
+        assert any(call[0].endswith("discovery_verify_checker") for call in calls)
+        assert any("-o" in call and call[-1].endswith("Checker.lean") for call in calls)
+    finally:
+        mgr.close()
+
+
 def test_warm_up_fail_closed_closed_and_config_utf8_guard(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="lean_binary"):
         LeanCheckerConfig(lean_binary="\ud800")
@@ -1124,21 +1225,23 @@ def test_lean_import_allowlist_and_stdlib_only_isolation() -> None:
     lean_dir = Path(__file__).resolve().parents[1] / "src/discovery_net/verification_v2/lean"
     allowed = (
         "discovery_net.verification_v2.lean",
+        "discovery_net.verification_v2._lean_syntax",
         "discovery_net.verification_v2.models",
         "discovery_net.verification_v2.budget",
         "discovery_net.verification_v2.checking.backends",
     )
     for py_file in sorted(lean_dir.glob("*.py")):
         _assert_file_imports_allowed(py_file, allowed)
-    pkg_root = Path(__file__).resolve().parents[1] / "src" / "discovery_net"
+    src_root = Path(__file__).resolve().parents[1] / "src"
     script = (
-        "import sys, types\n"
-        "root = sys.argv[1]\n"
-        "pkg = types.ModuleType('discovery_net'); pkg.__path__ = [root]\n"
-        "sys.modules['discovery_net'] = pkg\n"
-        "v2 = types.ModuleType('discovery_net.verification_v2')\n"
-        "v2.__path__ = [root + '/verification_v2']\n"
-        "sys.modules['discovery_net.verification_v2'] = v2\n"
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import discovery_net.verification_v2\n"
+        "import discovery_net.verification_v2.lean\n"
+        "import discovery_net.verification_v2.storage\n"
+        "bad = [m for m in sys.modules if m.startswith('discovery_net.') "
+        "and not m.startswith('discovery_net.verification_v2')]\n"
+        "assert not bad, bad\n"
         "from discovery_net.verification_v2.lean import (\n"
         "    LeanArtifactChecker,\n"
         "    LeanCheckerConfig,\n"
@@ -1149,7 +1252,7 @@ def test_lean_import_allowlist_and_stdlib_only_isolation() -> None:
         ") == 32\n"
     )
     proc = subprocess.run(
-        [sys.executable, "-I", "-S", "-c", script, str(pkg_root)],
+        [sys.executable, "-I", "-S", "-c", script, str(src_root)],
         capture_output=True,
         text=True,
         check=False,
@@ -2097,3 +2200,145 @@ def test_live_multifile_claim_post_entrypoint_helper(live_checker: LeanArtifactC
     assert live_checker.compile_and_check(
         _mk_req("cx", b"import A\naxiom zEvil : False\n"), budget=_budget()
     ) == Rejected("unexpected_axiom_declaration")
+
+
+@requires_lean_436
+def test_live_review_7_copy_pasted_helpers_and_post_theorem_lemma(
+    live_checker: LeanArtifactChecker,
+) -> None:
+    claim_src = (
+        b"def localInc (n : Nat) : Nat := n + 1\ntheorem claim : localInc 2 = 3 := by sorry\n"
+    )
+    stmt = _compile_claim(live_checker, "r7s", "Review7/Claim.lean", claim_src, "claim")
+    binding = (Binding(Ref("r7s"), "target", stmt.checked, stmt.bundle),)
+
+    def _mk_req(ref_id: str, code: bytes) -> CheckRequest:
+        src = Source("Review7/Claim.lean", code)
+        art = Proof(
+            ref=Ref(ref_id),
+            toolchain=_TOOLCHAIN,
+            entrypoint=src.path,
+            sources=(src,),
+            declaration="claim",
+            target=Ref("r7s"),
+        )
+        return CheckRequest(art, (src,), binding)
+
+    good_req = _mk_req(
+        "r7p",
+        b"def localInc (n : Nat) : Nat := n + 1\ntheorem claim : localInc 2 = 3 := rfl\n"
+        b"theorem afterClaim : localInc 2 + 1 = 4 := by rw [claim]\n",
+    )
+    good_res = live_checker.compile_and_check(good_req, budget=_budget())
+    assert isinstance(good_res, CheckedBundle)
+    assert live_checker.replay(good_req, good_res.bundle, budget=_budget()) == good_res.checked
+    bad_req = _mk_req(
+        "r7b", b"def localInc (n : Nat) : Nat := 3\ntheorem claim : localInc 2 = 3 := rfl\n"
+    )
+    assert live_checker.compile_and_check(bad_req, budget=_budget()) == Rejected(
+        "conflicting_module"
+    )
+
+
+@requires_lean_436
+def test_live_review_9_defeq_unfolding_proofs_and_rejection(
+    live_checker: LeanArtifactChecker,
+) -> None:
+    s5 = _compile_claim(
+        live_checker, "r9_5", "Review9/S5.lean", b"theorem s5 : (5 : Nat) = 5 := by sorry\n", "s5"
+    )
+    p2p3 = _proof_against("P2p3", b"theorem p2p3 : 2 + 3 = 5 := rfl\n", "p2p3", Ref("r9_5"), s5)
+    assert isinstance(live_checker.compile_and_check(p2p3, budget=_budget()), CheckedBundle)
+    slen = _compile_claim(
+        live_checker,
+        "r9_len",
+        "Review9/SLen.lean",
+        b"theorem slen : ([1, 2] : List Nat).length = 2 := by sorry\n",
+        "slen",
+    )
+    plen = _proof_against(
+        "PLen", b"theorem plen : (2 : Nat) = 2 := rfl\n", "plen", Ref("r9_len"), slen
+    )
+    assert isinstance(live_checker.compile_and_check(plen, budget=_budget()), CheckedBundle)
+    wrong = _proof_against(
+        "PWrong", b"theorem pwrong : (6 : Nat) = 6 := rfl\n", "pwrong", Ref("r9_5"), s5
+    )
+    assert live_checker.compile_and_check(wrong, budget=_budget()) == Rejected("type_mismatch")
+
+
+@requires_lean_436
+def test_live_review_9_defeq_unfolding_refutation(live_checker: LeanArtifactChecker) -> None:
+    sfalse = _compile_claim(
+        live_checker,
+        "r9_f",
+        "Review9/SFalse.lean",
+        b"theorem sfalse : (1 : Nat) = 2 := by sorry\n",
+        "sfalse",
+    )
+    r_src = Source("Review9/RUnfold.lean", b"theorem runfold : (0 + 1 = 2) -> False := by decide\n")
+    r_art = Refutation(
+        ref=Ref("r9_r"),
+        toolchain=_TOOLCHAIN,
+        entrypoint=r_src.path,
+        sources=(r_src,),
+        declaration="runfold",
+        target=Ref("r9_f"),
+    )
+    req = CheckRequest(
+        r_art, (r_src,), (Binding(Ref("r9_f"), "target", sfalse.checked, sfalse.bundle),)
+    )
+    assert isinstance(live_checker.compile_and_check(req, budget=_budget()), CheckedBundle)
+
+
+@requires_lean_436
+def test_live_review_15_max_length_232_filename_plain_and_module(
+    live_checker: LeanArtifactChecker,
+) -> None:
+    stem_len = MAX_LEAN_FILENAME_BYTES - len(".lean")
+    plain_path = f"Review15/{'P' * stem_len}.lean"
+    mod_path = f"Review15/{'M' * stem_len}.lean"
+    over_path = f"Review15/{'X' * (stem_len + 1)}.lean"
+    plain_req = _live_proof_req(
+        "R15P", "theorem ok : True := trivial\n", decl="ok", path=plain_path
+    )
+    plain_res = live_checker.compile_and_check(plain_req, budget=_budget())
+    assert isinstance(plain_res, CheckedBundle)
+    assert live_checker.replay(plain_req, plain_res.bundle, budget=_budget()) == plain_res.checked
+    mod_req = _live_proof_req(
+        "R15M", "module\n\npublic theorem okMod : True := trivial\n", decl="okMod", path=mod_path
+    )
+    mod_res = live_checker.compile_and_check(mod_req, budget=_budget())
+    assert isinstance(mod_res, CheckedBundle)
+    assert live_checker.replay(mod_req, mod_res.bundle, budget=_budget()) == mod_res.checked
+    over_req = _live_proof_req("R15X", "theorem ok : True := trivial\n", decl="ok", path=over_path)
+    assert live_checker.compile_and_check(over_req, budget=_budget()) == Rejected(
+        "invalid_artifact"
+    )
+
+
+@requires_lean_436
+def test_live_review_1_attack2_eval_overwrite_ro_deps_blocked(
+    live_checker: LeanArtifactChecker,
+) -> None:
+    dep = _compile_def(live_checker, "r1d", "Review1/Dep.lean", b"def keepVal : Nat := 1\n")
+    tamper_src = Source(
+        "Review1/Tamper.lean",
+        (
+            b"#eval do\n"
+            b'  let p := System.FilePath.mk "../ro_deps/Review1/Dep.olean"\n'
+            b"  IO.FS.writeBinFile p ByteArray.empty\n"
+            b"theorem ok : True := trivial\n"
+        ),
+    )
+    tamper_art = Proof(
+        ref=Ref("r1t"),
+        toolchain=_TOOLCHAIN,
+        entrypoint=tamper_src.path,
+        sources=(tamper_src,),
+        declaration="ok",
+        dependencies=(Ref("r1d"),),
+    )
+    req = CheckRequest(
+        tamper_art, (tamper_src,), (Binding(Ref("r1d"), "dependency", dep.checked, dep.bundle),)
+    )
+    assert live_checker.compile_and_check(req, budget=_budget()) == Rejected("compile_failed")
