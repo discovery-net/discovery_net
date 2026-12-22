@@ -34,7 +34,7 @@ import tempfile
 import time
 import tracemalloc
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal, Protocol, cast
@@ -46,6 +46,7 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
+from benchmarks._stats import quartiles  # noqa: E402
 from discovery_net.verification.budget import Budget, Limits  # noqa: E402
 from discovery_net.verification.checking.backends import (  # noqa: E402
     Binding,
@@ -689,17 +690,6 @@ def _git_metadata() -> tuple[str, str, bool]:
     return sha, branch, bool(_run(["status", "--porcelain"]))
 
 
-def _percentile(sorted_values: Sequence[float], fraction: float) -> float:
-    if len(sorted_values) == 1:
-        return sorted_values[0]
-    pos = fraction * (len(sorted_values) - 1)
-    lower, upper = math.floor(pos), math.ceil(pos)
-    if lower == upper:
-        return sorted_values[lower]
-    weight = pos - lower
-    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
-
-
 def _measure_samples(builder: _Builder, size: int, settings: RunSettings) -> list[float]:
     samples: list[float] = []
     gc_was_enabled = gc.isenabled()
@@ -752,81 +742,33 @@ def _run_scenario(scenario: ScenarioName, settings: RunSettings) -> ScenarioResu
     small_samples = _measure_samples(builder, size_small, settings)
     large_samples = _measure_samples(builder, size_large, settings)
     peak_bytes, retained_bytes = _measure_allocations(builder, size_large)
-    ordered = sorted(large_samples)
+    timing = quartiles(large_samples)
     small_med = statistics.median(small_samples)
-    large_med = statistics.median(ordered)
-    ratio = large_med / small_med if small_med > 0.0 else 0.0
+    ratio = timing.median / small_med if small_med > 0.0 else 0.0
     return ScenarioResult(
         scenario=scenario,
         size_small=size_small,
         size_large=size_large,
-        trials=len(ordered),
+        trials=len(large_samples),
         small_median_ms=round(small_med, 3),
-        median_ms=round(large_med, 3),
-        p25_ms=round(_percentile(ordered, 0.25), 3),
-        p75_ms=round(_percentile(ordered, 0.75), 3),
-        min_ms=round(ordered[0], 3),
-        max_ms=round(ordered[-1], 3),
+        median_ms=round(timing.median, 3),
+        p25_ms=round(timing.p25, 3),
+        p75_ms=round(timing.p75, 3),
+        min_ms=round(min(large_samples), 3),
+        max_ms=round(max(large_samples), 3),
         scaling_ratio=round(ratio, 2),
         peak_alloc_bytes=peak_bytes,
         retained_alloc_bytes=retained_bytes,
     )
 
 
-def _result_to_dict(item: ScenarioResult) -> dict[str, object]:
-    return {
-        "scenario": item.scenario,
-        "size_small": item.size_small,
-        "size_large": item.size_large,
-        "trials": item.trials,
-        "small_median_ms": item.small_median_ms,
-        "median_ms": item.median_ms,
-        "p25_ms": item.p25_ms,
-        "p75_ms": item.p75_ms,
-        "min_ms": item.min_ms,
-        "max_ms": item.max_ms,
-        "scaling_ratio": item.scaling_ratio,
-        "peak_alloc_bytes": item.peak_alloc_bytes,
-        "retained_alloc_bytes": item.retained_alloc_bytes,
-    }
-
-
-def _report_to_dict(report: BenchmarkReport) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "schema_version": report.schema_version,
-        "label": report.label,
-        "timestamp_utc": report.timestamp_utc,
-        "git_sha": report.git_sha,
-        "git_branch": report.git_branch,
-        "git_dirty": report.git_dirty,
-        "python_version": report.python_version,
-        "platform_info": report.platform_info,
-        "cpu_count": report.cpu_count,
-        "scale": report.scale,
-        "warmup_trials": report.warmup_trials,
-        "measured_trials": report.measured_trials,
-        "results": [_result_to_dict(r) for r in report.results],
-    }
-    if report.live_lean is not None:
-        payload["live_lean"] = {
-            "lean_binary": report.live_lean.lean_binary,
-            "trials": report.live_lean.trials,
-            "compile_median_ms": report.live_lean.compile_median_ms,
-            "replay_median_ms": report.live_lean.replay_median_ms,
-            "speedup": report.live_lean.speedup,
-            "sandbox_policy_tag": report.live_lean.sandbox_policy_tag,
-            "sandbox_probe_ms": report.live_lean.sandbox_probe_ms,
-            "sandboxed_compile_median_ms": report.live_lean.sandboxed_compile_median_ms,
-            "sandboxed_replay_median_ms": report.live_lean.sandboxed_replay_median_ms,
-            "sandboxed_speedup": report.live_lean.sandboxed_speedup,
-        }
-    return payload
-
-
 def _write_report(out_path: Path, report: BenchmarkReport) -> None:
+    payload = asdict(report)
+    if report.live_lean is None:
+        del payload["live_lean"]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
-    tmp_path.write_text(json.dumps(_report_to_dict(report), indent=2) + "\n", encoding="utf-8")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(out_path)
 
 

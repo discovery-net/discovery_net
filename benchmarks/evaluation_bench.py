@@ -20,7 +20,6 @@ import argparse
 import gc
 import itertools
 import json
-import math
 import os
 import platform
 import statistics
@@ -29,16 +28,19 @@ import sys
 import time
 import tracemalloc
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = _REPO_ROOT / "src"
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
+from benchmarks._stats import quartiles  # noqa: E402
 from discovery_net.verification.budget import Budget, BudgetExceeded, Limits  # noqa: E402
 from discovery_net.verification.evaluation import (  # noqa: E402
     AssessmentStatus,
@@ -439,17 +441,6 @@ def _git_metadata() -> tuple[str, str, bool]:
     return sha, branch, dirty
 
 
-def _percentile(sorted_values: Sequence[float], fraction: float) -> float:
-    if len(sorted_values) == 1:
-        return sorted_values[0]
-    pos = fraction * (len(sorted_values) - 1)
-    lower, upper = math.floor(pos), math.ceil(pos)
-    if lower == upper:
-        return sorted_values[lower]
-    weight = pos - lower
-    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
-
-
 def _measure_trial_ms(fn: _CallableTrial, warmup: int, trials: int) -> list[float]:
     samples: list[float] = []
     gc_was_enabled = gc.isenabled()
@@ -465,7 +456,7 @@ def _measure_trial_ms(fn: _CallableTrial, warmup: int, trials: int) -> list[floa
     finally:
         if gc_was_enabled:
             gc.enable()
-    return sorted(samples)
+    return samples
 
 
 def _measure_allocations(fn: _CallableTrial) -> tuple[int, int]:
@@ -491,18 +482,18 @@ def _run_scenario(scenario: ScenarioName, run_settings: RunSettings) -> Scenario
     samples_n = _measure_trial_ms(fn_n, run_settings.warmup, run_settings.trials)
     samples_2n = _measure_trial_ms(fn_2n, run_settings.warmup, run_settings.trials)
     peak_bytes, retained_bytes = _measure_allocations(fn_n)
-    med_n = statistics.median(samples_n)
+    timing = quartiles(samples_n)
     med_2n = statistics.median(samples_2n)
-    ratio = med_2n / med_n if med_n > 0.0 else 0.0
+    ratio = med_2n / timing.median if timing.median > 0.0 else 0.0
     return ScenarioResult(
         scenario=scenario,
         size=run_settings.size,
         trials=len(samples_n),
-        median_ms=round(med_n, 3),
-        p25_ms=round(_percentile(samples_n, 0.25), 3),
-        p75_ms=round(_percentile(samples_n, 0.75), 3),
-        min_ms=round(samples_n[0], 3),
-        max_ms=round(samples_n[-1], 3),
+        median_ms=round(timing.median, 3),
+        p25_ms=round(timing.p25, 3),
+        p75_ms=round(timing.p75, 3),
+        min_ms=round(min(samples_n), 3),
+        max_ms=round(max(samples_n), 3),
         median_2n_ms=round(med_2n, 3),
         scaling_ratio=round(ratio, 2),
         peak_alloc_bytes=peak_bytes,
@@ -510,45 +501,10 @@ def _run_scenario(scenario: ScenarioName, run_settings: RunSettings) -> Scenario
     )
 
 
-def _result_to_dict(result: ScenarioResult) -> dict[str, object]:
-    return {
-        "scenario": result.scenario,
-        "size": result.size,
-        "trials": result.trials,
-        "median_ms": result.median_ms,
-        "p25_ms": result.p25_ms,
-        "p75_ms": result.p75_ms,
-        "min_ms": result.min_ms,
-        "max_ms": result.max_ms,
-        "median_2n_ms": result.median_2n_ms,
-        "scaling_ratio": result.scaling_ratio,
-        "peak_alloc_bytes": result.peak_alloc_bytes,
-        "retained_alloc_bytes": result.retained_alloc_bytes,
-    }
-
-
-def _report_to_dict(report: BenchmarkReport) -> dict[str, object]:
-    return {
-        "schema_version": report.schema_version,
-        "label": report.label,
-        "timestamp_utc": report.timestamp_utc,
-        "git_sha": report.git_sha,
-        "git_branch": report.git_branch,
-        "git_dirty": report.git_dirty,
-        "python_version": report.python_version,
-        "platform_info": report.platform_info,
-        "cpu_count": report.cpu_count,
-        "size_requested": report.size_requested,
-        "warmup_trials": report.warmup_trials,
-        "measured_trials": report.measured_trials,
-        "results": [_result_to_dict(item) for item in report.results],
-    }
-
-
 def _write_report(out_path: Path, report: BenchmarkReport) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
-    tmp_path.write_text(json.dumps(_report_to_dict(report), indent=2) + "\n", encoding="utf-8")
+    tmp_path.write_text(json.dumps(asdict(report), indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(out_path)
 
 

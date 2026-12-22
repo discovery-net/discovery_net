@@ -28,7 +28,7 @@ import time
 import tracemalloc
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -42,6 +42,7 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from benchmarks._reporting import BenchmarkCLI, git_metadata  # noqa: E402
+from benchmarks._stats import quartiles  # noqa: E402
 from discovery_net.verification.budget import Budget, Limits  # noqa: E402
 from discovery_net.verification.checking.backends import (  # noqa: E402
     Bundle,
@@ -626,15 +627,6 @@ def _measure_allocs(name: ScenarioName, builder: _Builder, size: int) -> tuple[i
     return max(0, peak - baseline), max(0, current - baseline)
 
 
-def _percentile(ordered: Sequence[float], frac: float) -> float:
-    if len(ordered) == 1:
-        return ordered[0]
-    pos = (len(ordered) - 1) * frac
-    lo = math.floor(pos)
-    hi = math.ceil(pos)
-    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
-
-
 def _run_scenario(name: ScenarioName, settings: RunSettings) -> ScenarioResult:
     spec = _SPECS[name]
     size_small = max(4, round(spec.size_small * settings.scale))
@@ -643,67 +635,42 @@ def _run_scenario(name: ScenarioName, settings: RunSettings) -> ScenarioResult:
     small_samples = _measure_samples(builder, size_small, settings.warmup, settings.trials)
     large_samples = _measure_samples(builder, size_large, settings.warmup, settings.trials)
     peak_bytes, retained_bytes = _measure_allocs(name, builder, size_large)
-    ordered = sorted(large_samples)
+    timing = quartiles(large_samples)
     small_med = statistics.median(small_samples)
-    large_med = statistics.median(ordered)
-    ratio = (large_med / small_med) if small_med > 0.0 else 0.0
+    ratio = (timing.median / small_med) if small_med > 0.0 else 0.0
     return ScenarioResult(
         scenario=name,
         size_small=size_small,
         size_large=size_large,
         trials=settings.trials,
         small_median_ms=small_med,
-        median_ms=large_med,
-        p25_ms=_percentile(ordered, 0.25),
-        p75_ms=_percentile(ordered, 0.75),
-        min_ms=ordered[0],
-        max_ms=ordered[-1],
+        median_ms=timing.median,
+        p25_ms=timing.p25,
+        p75_ms=timing.p75,
+        min_ms=min(large_samples),
+        max_ms=max(large_samples),
         scaling_ratio=ratio,
         peak_alloc_bytes=peak_bytes,
         retained_alloc_bytes=retained_bytes,
     )
 
 
-def _result_to_dict(item: ScenarioResult) -> dict[str, object]:
-    return {
-        "scenario": item.scenario,
-        "size_small": item.size_small,
-        "size_large": item.size_large,
-        "trials": item.trials,
-        "small_median_ms": round(item.small_median_ms, 4),
-        "median_ms": round(item.median_ms, 4),
-        "p25_ms": round(item.p25_ms, 4),
-        "p75_ms": round(item.p75_ms, 4),
-        "min_ms": round(item.min_ms, 4),
-        "max_ms": round(item.max_ms, 4),
-        "scaling_ratio": round(item.scaling_ratio, 4),
-        "peak_alloc_bytes": item.peak_alloc_bytes,
-        "retained_alloc_bytes": item.retained_alloc_bytes,
-    }
-
-
-def _report_to_dict(report: BenchmarkReport) -> dict[str, object]:
-    return {
-        "schema_version": report.schema_version,
-        "label": report.label,
-        "timestamp_utc": report.timestamp_utc,
-        "git_sha": report.git_sha,
-        "git_branch": report.git_branch,
-        "git_dirty": report.git_dirty,
-        "python_version": report.python_version,
-        "platform_info": report.platform_info,
-        "cpu_count": report.cpu_count,
-        "scale": report.scale,
-        "warmup_trials": report.warmup_trials,
-        "measured_trials": report.measured_trials,
-        "results": [_result_to_dict(item) for item in report.results],
-    }
-
-
 def _write_report(out_path: Path, report: BenchmarkReport) -> None:
+    payload = asdict(report)
+    for item in payload["results"]:
+        for field in (
+            "small_median_ms",
+            "median_ms",
+            "p25_ms",
+            "p75_ms",
+            "min_ms",
+            "max_ms",
+            "scaling_ratio",
+        ):
+            item[field] = round(item[field], 4)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
-    tmp_path.write_text(json.dumps(_report_to_dict(report), indent=2) + "\n", encoding="utf-8")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(out_path)
 
 
