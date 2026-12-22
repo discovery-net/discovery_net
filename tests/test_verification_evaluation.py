@@ -11,6 +11,7 @@ from dataclasses import FrozenInstanceError, fields, is_dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, TypeAliasType, get_args, get_type_hints
+from unittest.mock import patch
 
 import pytest
 
@@ -21,6 +22,7 @@ from discovery_net.verification.evaluation import (
     AssessmentStatus,
     DerivationResult,
     DerivationStatus,
+    _solver,
     assess,
     check_derivation,
 )
@@ -645,6 +647,24 @@ def _check_one_envelope(
         poss = _all_completions_statuses(claims, tuple(fixed), tuple(optional), root, budget)
         if got is not AssessmentStatus.UNVERIFIABLE:
             assert poss == {got}
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_completion_bounds_use_one_fixed_point(pending: bool) -> None:
+    possible = _solver.Program(1, (_solver.Rule(head=0),))
+    required = _solver.Program(1, () if pending else possible.rules)
+    with patch.object(_solver, "_solve_single", wraps=_solver._solve_single) as solve_single:
+        bounds = _solver.solve(required, possible, budget=_budget())
+
+    solve_single.assert_called_once()
+    assert solve_single.call_args.args[0].atom_count == (2 if pending else 1)
+    assert bounds.lower == (_solver.Truth.FALSE if pending else _solver.Truth.TRUE,)
+    assert bounds.upper == (_solver.Truth.TRUE,)
+
+    # Both tiny programs finish in a partial batch. The final flush must charge it.
+    with pytest.raises(BudgetExceeded) as exc:
+        _solver.solve(required, possible, budget=_budget(work=1))
+    assert (exc.value.scope, exc.value.cause) == ("operation", "work")
 
 
 def test_completion_soundness_small_envelopes() -> None:
@@ -1403,11 +1423,16 @@ def _find_min_work(req: VerificationRequest, obs: dict[Ref, Observation]) -> int
     return lo
 
 
-def test_budget_work_cut_point_sweep_and_no_refund() -> None:
+@pytest.mark.parametrize("pending", [False, True])
+def test_budget_work_cut_point_sweep_and_no_refund(pending: bool) -> None:
     req = _req(tuple(_rfc_section2_artifacts().values()), "C")
     obs = _rfc_section2_obs()
+    if pending:
+        del obs[Ref("S")]
     min_work = _find_min_work(req, obs)
     assert min_work > 1
+    expected = AssessmentStatus.UNVERIFIABLE if pending else AssessmentStatus.VERIFIED
+    assert assess(req, obs, budget=_budget(work=min_work)) == AssessmentResult(expected, (), ())
     for cut in (1, max(1, min_work // 2), min_work - 1):
         b = _budget(work=cut)
         with pytest.raises(BudgetExceeded) as exc:

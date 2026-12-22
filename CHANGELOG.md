@@ -13,6 +13,10 @@ All notable changes to Discovery Net are documented in this file.
 - **Interactive chain setup wizard (`discovery-net init`):** Added a split-pane Textual TUI setup wizard (optional `tui` extra: `pip install 'discovery-net[tui]'`) and scripted intent CLI (`--yes`, `--taxonomy`, `--statements`, `--dry-run`, `--write-config`, `--config <path.json>`, `--accept-license`, `--reuse-existing`, `--json`) to configure, provision, and seed isolated local Docker Compose chains without exposing internal seed pack IDs.
 - **Fast seed pack catalog & shared key/license primitives:** Added zero-corpus-parse pack discovery (`discovery_net.seeding.catalog.discover_seed_catalog`), intent-based seeding with automatic mapping-pack linking (`discovery_net.setup.intent`), shared public SPDX/license helpers in `discovery_net.seeding` (`PUBLIC_DOMAIN_LICENSE`, `parse_spdx_terms`, `license_allowed`, `check_seed_licenses`), and hardened Ed25519 PEM loading in `discovery_net.wire.keys.load_ed25519_private_key` (enforcing `O_NOFOLLOW`, regular-file, POSIX `0o077`, and 64 KiB size checks).
 
+### Changed
+
+- Verification skips a redundant solver pass when witnesses are pending. Some requests that previously exhausted their work budget can now finish under the same limit.
+
 ### Fixed
 
 - Discovery Net’s CometBFT build waits for the peer address book to finish saving on graceful shutdown. A restarted node can reconnect to peers it learned before its original bootstrap peer went offline. Rebuild the node image to pick up the fix.
