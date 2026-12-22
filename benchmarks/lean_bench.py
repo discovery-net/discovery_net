@@ -41,6 +41,8 @@ from typing import Final, Literal, Protocol, cast
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = _REPO_ROOT / "src"
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
@@ -90,6 +92,7 @@ from discovery_net.verification.models import (  # noqa: E402
     Ref,
     Source,
 )
+from tools.lean_toolchain import find_lean_436  # noqa: E402
 
 type ScenarioName = Literal[
     "bundle_decode_large_payload",
@@ -577,27 +580,6 @@ _BUILDERS: Final[dict[ScenarioName, _Builder]] = {
 }
 
 
-def _find_pinned_lean_436() -> str | None:
-    """Elan-safe pinned Lean 4.36.0 detector (never invokes ~/.elan/bin/lean)."""
-    candidates: list[Path] = []
-    env_bin = os.environ.get("DISCOVERY_NET_LEAN_436")
-    if env_bin:
-        candidates.append(Path(env_bin))
-    candidates.append(
-        Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.36.0" / "bin" / "lean"
-    )
-    which_bin = shutil.which("lean")
-    if which_bin and ".elan/bin" not in which_bin and Path(which_bin).resolve().name != "elan":
-        candidates.append(Path(which_bin))
-    for cand in candidates:
-        if not cand.is_file():
-            continue
-        res = subprocess.run([str(cand), "--version"], capture_output=True, text=True, check=False)
-        if res.returncode == 0 and "4.36.0" in res.stdout:
-            return str(cand)
-    return None
-
-
 def _prepare_live_proof_request(checker: LeanArtifactChecker) -> CheckRequest:
     d_src = Source(
         "BenchDefs.lean",
@@ -654,7 +636,7 @@ def _measure_live_pair(
 
 
 def _run_live_lean_benchmark(trials: int) -> LiveLeanSummary:
-    lean_bin = _find_pinned_lean_436()
+    lean_bin = find_lean_436()
     if lean_bin is None:
         raise RuntimeError("Pinned Lean 4.36.0 toolchain not found for --live-lean")
     unsandboxed_cfg = LeanCheckerConfig(

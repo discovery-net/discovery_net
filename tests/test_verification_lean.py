@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import random
-import shutil
 import stat
 import struct
 import subprocess
@@ -115,6 +114,8 @@ from discovery_net.verification.models import (
     Source,
 )
 from discovery_net.verification.storage import MemoryCheckStore
+from tests.lean_test_support import LEAN_436_BIN as _LEAN_436_BIN
+from tests.lean_test_support import requires_lean_436
 
 _FAKE_FP = b"\xab" * 32
 _FAKE_FP_HEX = _FAKE_FP.hex()
@@ -241,33 +242,6 @@ def _valid_manifest_dict(body: bytes = _FAKE_OLEAN) -> dict[str, object]:
             }
         ],
     }
-
-
-def _find_lean_436() -> str | None:
-    """Elan-safe pinned Lean 4.36.0 detector (never invokes ~/.elan/bin/lean)."""
-    candidates: list[Path] = []
-    env_bin = os.environ.get("DISCOVERY_NET_LEAN_436")
-    if env_bin:
-        candidates.append(Path(env_bin))
-    candidates.append(
-        Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.36.0" / "bin" / "lean"
-    )
-    which_bin = shutil.which("lean")
-    if which_bin and ".elan/bin" not in which_bin and Path(which_bin).resolve().name != "elan":
-        candidates.append(Path(which_bin))
-    for cand in candidates:
-        if not cand.is_file():
-            continue
-        res = subprocess.run([str(cand), "--version"], capture_output=True, text=True, check=False)
-        if res.returncode == 0 and "4.36.0" in res.stdout:
-            return str(cand)
-    return None
-
-
-_LEAN_436_BIN = _find_lean_436()
-requires_lean_436 = pytest.mark.skipif(
-    _LEAN_436_BIN is None, reason="Pinned Lean 4.36.0 toolchain not installed"
-)
 
 
 # ---------------------------------------------------------------------------

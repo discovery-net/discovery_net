@@ -75,6 +75,11 @@ exclude = [
   "/Makefile",
 ]
 
+# The standalone Lean benchmark in the source archive needs its finder.
+[tool.hatch.build.targets.sdist.force-include]
+"tools/__init__.py" = "tools/__init__.py"
+"tools/lean_toolchain.py" = "tools/lean_toolchain.py"
+
 [tool.pytest.ini_options]
 addopts = "-q"
 testpaths = ["tests"]
