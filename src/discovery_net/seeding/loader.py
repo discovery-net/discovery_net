@@ -134,22 +134,42 @@ def apply_seed_packs(
     return tuple(commits)
 
 
-def _license_allowed(expression: str, allowed_licenses: Collection[str]) -> bool:
-    """Evaluates a single SPDX ID or flat uppercase `` AND `` conjunction; fails closed."""
+def _parse_spdx_terms(expression: str) -> tuple[str, ...]:
+    """Parse a single SPDX ID or flat uppercase `` AND `` conjunction; fails closed."""
     normalized = " ".join(expression.split())
     if not normalized:
         raise ValueError("license expression must not be blank")
-    raw_tokens = normalized.split(" ")
-    for token in raw_tokens:
+    for token in normalized.split(" "):
         if token in _UNSUPPORTED_SPDX_TOKENS:
             raise ValueError(f"unsupported SPDX operator {token!r} in license {expression!r}")
         if "(" in token or ")" in token or token.startswith("LicenseRef-"):
             raise ValueError(f"unsupported SPDX syntax {token!r} in license {expression!r}")
-    parts = [part.strip() for part in normalized.split(" AND ")]
+    parts = tuple(part.strip() for part in normalized.split(" AND "))
     if any(not part or " " in part for part in parts):
         raise ValueError(f"malformed SPDX AND expression: {expression!r}")
-    allowed = set(allowed_licenses)
-    return all(part in allowed for part in parts)
+    return parts
+
+
+def license_allowed(expression: str, allowed_licenses: Collection[str]) -> bool:
+    """Evaluate a single SPDX ID or flat uppercase `` AND `` conjunction; fails closed.
+
+    Each entry in ``allowed_licenses`` may be either an individual SPDX identifier
+    (e.g. ``"Apache-2.0"``) or a flat uppercase `` AND `` conjunction matching a
+    pack's ``manifest.license`` (e.g. ``"Apache-2.0 AND CC-BY-4.0"``). Partial
+    acceptance never unlocks missing constituent terms.
+    """
+    required_terms = _parse_spdx_terms(expression)
+    allowed_terms: set[str] = set()
+    for entry in allowed_licenses:
+        try:
+            allowed_terms.update(_parse_spdx_terms(entry))
+        except ValueError:
+            continue
+    return all(term in allowed_terms for term in required_terms)
+
+
+# Internal alias retained for existing loader unit tests.
+_license_allowed = license_allowed
 
 
 def _load_closure_ordered(packs_root: Path, pack_ids: Sequence[str]) -> tuple[SeedPack, ...]:
@@ -201,7 +221,7 @@ def _validate_transitive_licenses(
             required_by.setdefault(dep, pack.manifest.pack_id)
     for pack in packs:
         pack_id = pack.manifest.pack_id
-        if _license_allowed(pack.manifest.license, allowed_licenses):
+        if license_allowed(pack.manifest.license, allowed_licenses):
             continue
         owner = required_by.get(pack_id)
         if owner is not None and pack_id not in requested_ids:

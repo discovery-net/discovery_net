@@ -16,13 +16,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints._cli_parser import build_argument_parser
-from discovery_net.entrypoints._seeding_target import (
-    CometBFTSeedTarget,
-    SeedDelta,
-    SeedTargetOptions,
-    check_seed_licenses,
-    count_seed_delta,
-)
+from discovery_net.entrypoints._init import run_init
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
     VerificationCliResult,
@@ -42,6 +36,13 @@ from discovery_net.knowledge_graph import (
 from discovery_net.node import ArtifactLedgerSnapshot
 from discovery_net.query import KnowledgeGraphQueries
 from discovery_net.seeding import SeedPack, apply_seed_packs, load_seed_packs
+from discovery_net.setup.seeding_targets import (
+    CometBFTSeedTarget,
+    SeedDelta,
+    SeedTargetOptions,
+    check_seed_licenses,
+    count_seed_delta,
+)
 from discovery_net.submission import (
     ArtifactSubmitter,
     IncomingRelation,
@@ -179,6 +180,8 @@ _argument_parser = build_argument_parser
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run one Discovery Net command and return its process exit code."""
     parsed = _argument_parser().parse_args(arguments)
+    if parsed.command == "init":
+        return run_init(parsed)
     try:
         if parsed.command == "submit":
             return _submit(parsed)

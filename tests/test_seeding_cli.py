@@ -23,12 +23,6 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
-from discovery_net.entrypoints._seeding_target import (
-    CometBFTSeedTarget,
-    SeedDelta,
-    SeedTargetOptions,
-    count_seed_delta,
-)
 from discovery_net.entrypoints.cli import main
 from discovery_net.knowledge_graph import Contribution, ContributionKind
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerEntry, LocalArtifactLedger
@@ -43,6 +37,12 @@ from discovery_net.seeding import (
     SubmitCommitted,
     SubmitRejected,
     load_seed_packs,
+)
+from discovery_net.setup.seeding_targets import (
+    CometBFTSeedTarget,
+    SeedDelta,
+    SeedTargetOptions,
+    count_seed_delta,
 )
 from discovery_net.submission import SubmissionError
 from discovery_net.wire import (
@@ -471,3 +471,38 @@ def test_cli_seed_translates_rejection_without_uncaught_runtime_error(
         )
     assert code == 1
     assert "seed submission rejected for pack 'arxiv-math' (code 7)" in capsys.readouterr().err
+
+
+def test_cli_seed_unified_compound_and_constituent_license_acceptance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger = tmp_path / "ledger.sqlite"
+    state = _FakeCometBFTState(chain_id="seed-fc", ledger_path=ledger)
+    base = [
+        "seed",
+        "formal-conjectures-arxiv",
+        "--packs-dir",
+        str(_PACKS_ROOT),
+        "--ledger-path",
+        str(ledger),
+        "--ephemeral-key",
+    ]
+    with _mock_rpc_server(state) as rpc_url:
+        assert main([*base, "--rpc-url", rpc_url, "--accept-license", "Apache-2.0"]) == 1
+        assert "Apache-2.0 AND CC-BY-4.0" in capsys.readouterr().err
+        code1 = main([*base, "--rpc-url", rpc_url, "--accept-license", "Apache-2.0 AND CC-BY-4.0"])
+        assert code1 == 0
+        assert json.loads(capsys.readouterr().out)["nodes_to_submit"] == 2
+        code2 = main(
+            [
+                *base,
+                "--rpc-url",
+                rpc_url,
+                "--accept-license",
+                "Apache-2.0",
+                "--accept-license",
+                "CC-BY-4.0",
+            ]
+        )
+        assert code2 == 0
+        assert json.loads(capsys.readouterr().out)["skipped_nodes"] == 2

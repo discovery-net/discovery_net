@@ -14,10 +14,12 @@ development or tests.
 
 from ._checker import LeanArtifactChecker
 from ._config import DEFAULT_MATHLIB_VERSION, LeanCheckerConfig, SandboxConfig
+from ._elan import build_discovery_env
 
 __all__ = [
     "DEFAULT_MATHLIB_VERSION",
     "LeanArtifactChecker",
     "LeanCheckerConfig",
     "SandboxConfig",
+    "build_discovery_env",
 ]

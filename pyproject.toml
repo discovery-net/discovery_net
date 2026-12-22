@@ -25,6 +25,7 @@ dependencies = [
   "pydantic>=2.12,<3",
   "protobuf>=7.35.1,<8",
   "strawberry-graphql>=0.284,<1",
+  "textual>=8.0,<9",
   "tomlkit>=0.13,<1",
 ]
 

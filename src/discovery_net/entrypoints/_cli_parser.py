@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 from typing import Final
 
+from discovery_net.entrypoints._init import add_init_command
 from discovery_net.knowledge_graph import ArtifactRef, ContributionKind, LeanRole, RelationKind
 from discovery_net.wire import parse_artifact_ref
 
@@ -24,6 +25,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     _add_graphql_command(commands)
     _add_verify_command(commands)
     _add_seed_command(commands)
+    add_init_command(commands)
     return parser
 
 
