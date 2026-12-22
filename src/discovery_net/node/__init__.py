@@ -20,12 +20,14 @@ from discovery_net.node.store import (
     SQLiteArtifactLedgerStore,
 )
 from discovery_net.node.transaction_validator import (
+    MAX_TRANSACTION_REASON_LENGTH,
     TransactionCode,
     TransactionResult,
     TransactionValidator,
 )
 
 __all__ = [
+    "MAX_TRANSACTION_REASON_LENGTH",
     "ABCIGRPCServer",
     "AppendOutcome",
     "ArtifactLedgerEntry",

@@ -84,11 +84,12 @@ def test_transport_runs_the_supported_consensus_lifecycle(
         last_block_app_hash=initial_hash,
     )
     assert client.CheckTx(abci.RequestCheckTx(tx=encoded)) == abci.ResponseCheckTx(
-        code=TransactionCode.ACCEPTED
+        code=TransactionCode.ACCEPTED,
+        log="",
     )
-    assert client.CheckTx(abci.RequestCheckTx(tx=b"not-an-envelope")) == abci.ResponseCheckTx(
-        code=TransactionCode.INVALID_TRANSACTION
-    )
+    rejected = client.CheckTx(abci.RequestCheckTx(tx=b"not-an-envelope"))
+    assert rejected.code == TransactionCode.INVALID_TRANSACTION
+    assert rejected.log == "transaction must be valid UTF-8 JSON"
     assert tuple(
         client.PrepareProposal(
             abci.RequestPrepareProposal(

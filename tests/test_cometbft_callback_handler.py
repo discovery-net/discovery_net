@@ -135,7 +135,9 @@ def test_check_tx_and_finalize_block_enforce_identical_resource_limits() -> None
         committed = handler.commit()
 
         assert checked.code is expected_code
-        assert finalized.transaction_results == (TransactionResult(code=expected_code),)
+        assert checked.reason
+        assert len(finalized.transaction_results) == 1
+        assert finalized.transaction_results[0] == checked
         assert committed == ()
         assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=())
 
@@ -373,16 +375,18 @@ def test_finalize_block_executes_transactions_in_order_without_persisting() -> N
         )
         assert outcome is AppendOutcome.ACCEPTED
 
-    assert result == FinalizeBlockResult(
-        transaction_results=(
-            TransactionResult(code=TransactionCode.ACCEPTED),
-            TransactionResult(code=TransactionCode.INVALID_TRANSACTION),
-            TransactionResult(code=TransactionCode.WRONG_CHAIN),
-            TransactionResult(code=TransactionCode.INVALID_SIGNATURE),
-            TransactionResult(code=TransactionCode.DUPLICATE),
-            TransactionResult(code=TransactionCode.ACCEPTED),
-        ),
-        state_hash=expected_ledger.state_hash(),
+    assert result.state_hash == expected_ledger.state_hash()
+    assert tuple(item.code for item in result.transaction_results) == (
+        TransactionCode.ACCEPTED,
+        TransactionCode.INVALID_TRANSACTION,
+        TransactionCode.WRONG_CHAIN,
+        TransactionCode.INVALID_SIGNATURE,
+        TransactionCode.DUPLICATE,
+        TransactionCode.ACCEPTED,
+    )
+    assert all(
+        item.reason == "" if item.code is TransactionCode.ACCEPTED else bool(item.reason)
+        for item in result.transaction_results
     )
     assert store.save_calls == 0
     assert store.snapshot is None
@@ -440,9 +444,9 @@ def test_finalize_block_discards_an_entire_transaction_with_a_missing_endpoint()
     result = handler.finalize_block(height=1, transactions=(encoded,))
     committed = handler.commit()
 
-    assert result.transaction_results == (
-        TransactionResult(code=TransactionCode.MISSING_REFERENCE),
-    )
+    assert len(result.transaction_results) == 1
+    assert result.transaction_results[0].code is TransactionCode.MISSING_REFERENCE
+    assert str(artifact_ref(missing_area)) in result.transaction_results[0].reason
     assert committed == ()
     assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=())
 
@@ -461,7 +465,9 @@ def test_commit_persists_then_promotes_pending_state() -> None:
         transaction_index=0,
     )
     assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=committed_entries)
-    assert handler.check_tx(encoded) == TransactionResult(code=TransactionCode.DUPLICATE)
+    duplicate_check = handler.check_tx(encoded)
+    assert duplicate_check.code is TransactionCode.DUPLICATE
+    assert duplicate_check.reason
 
 
 def test_empty_block_advances_committed_height_without_changing_state_hash() -> None:
@@ -531,7 +537,9 @@ def test_failed_persistence_preserves_pending_and_committed_state_for_retry() ->
 
     assert store.save_calls == 2
     assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=committed_entries)
-    assert handler.check_tx(encoded) == TransactionResult(code=TransactionCode.DUPLICATE)
+    duplicate_check = handler.check_tx(encoded)
+    assert duplicate_check.code is TransactionCode.DUPLICATE
+    assert duplicate_check.reason
 
 
 def test_handler_recovers_committed_state_from_store() -> None:
@@ -542,7 +550,9 @@ def test_handler_recovers_committed_state_from_store() -> None:
 
     recovered, _ = callback_handler(store)
 
-    assert recovered.check_tx(first) == TransactionResult(code=TransactionCode.DUPLICATE)
+    duplicate_check = recovered.check_tx(first)
+    assert duplicate_check.code is TransactionCode.DUPLICATE
+    assert duplicate_check.reason
     second = transaction("Second")
     result = recovered.finalize_block(height=2, transactions=(second,))
     assert result.transaction_results == (TransactionResult(code=TransactionCode.ACCEPTED),)
