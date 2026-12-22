@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sqlite3
 import subprocess
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +27,9 @@ from cryptography.hazmat.primitives.serialization import (
 )
 
 from discovery_net.entrypoints.cli import main
+from discovery_net.inspector.seed import seed_ledger_snapshot
+from discovery_net.inspector.sources import ArtifactLedgerUpdate
+from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
 from discovery_net.knowledge_graph import Contribution, ContributionKind
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerEntry, LocalArtifactLedger
 from discovery_net.node.store.sqlite_store import SQLiteArtifactLedgerStore
@@ -37,6 +42,7 @@ from discovery_net.seeding import (
     SeedPack,
     SubmitCommitted,
     SubmitRejected,
+    apply_seed_packs,
     load_seed_packs,
 )
 from discovery_net.setup.seeding_targets import (
@@ -527,3 +533,142 @@ def test_cli_seed_unified_compound_and_constituent_license_acceptance(
         )
         assert code2 == 0
         assert json.loads(capsys.readouterr().out)["skipped_nodes"] == 2
+
+
+type _SeedRPC = tuple[_FakeCometBFTState, SeedTargetOptions]
+
+
+@pytest.fixture
+def seed_rpc(tmp_path: Path) -> Iterator[_SeedRPC]:
+    path = tmp_path / "ledger.sqlite"
+    state = _FakeCometBFTState(chain_id="seed-local", ledger_path=path)
+    state.pending_polls_before_commit = 0
+    key = Ed25519PrivateKey.generate()
+    with _mock_rpc_server(state) as url:
+        yield (
+            state,
+            SeedTargetOptions(
+                rpc_url=url,
+                ledger_path=path,
+                private_key=key,
+                trusted_signers=frozenset({key.public_key().public_bytes_raw()}),
+            ),
+        )
+
+
+def _area_pack(index: int) -> SeedPack:
+    node = SeedNode(logical_id=LogicalId(f"area:{index}"), title=f"Area {index}", body="Scope.")
+    return SeedPack(
+        manifest=SeedManifest(schema_version=1, pack_id=f"pack-{index}", license="CC0-1.0"),
+        nodes=(node,),
+        edges=(),
+    )
+
+
+def test_seed_apply_reads_each_local_row_once_across_chunks_and_reapply(
+    seed_rpc: _SeedRPC, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, options = seed_rpc
+    packs = tuple(_area_pack(i) for i in range(8))
+    assert len(apply_seed_packs(packs[:2], CometBFTSeedTarget(options))) == 2
+
+    reads: list[tuple[int, int]] = []
+    original = SQLiteArtifactLedgerReader.updates_after
+
+    def record_read(reader: SQLiteArtifactLedgerReader, height: int) -> ArtifactLedgerUpdate:
+        update = original(reader, height)
+        reads.append((height, len(update.entries)))
+        return update
+
+    monkeypatch.setattr(SQLiteArtifactLedgerReader, "updates_after", record_read)
+    target = CometBFTSeedTarget(options)
+    assert target.preview_delta(packs).skipped_nodes == 2
+    assert len(apply_seed_packs(packs, target)) == 6
+    # Two pre-existing rows and the first five commits. The sixth is read on reapply.
+    assert sum(rows for _, rows in reads) == 7
+    assert apply_seed_packs(packs, target) == ()
+    assert state.broadcast_count == 8
+    assert [read for read in reads if read[1]] == [(0, 2), *((h, 1) for h in range(2, 8))]
+
+
+def test_seed_refresh_waits_for_local_rows_and_filters_intervening_writes(
+    seed_rpc: _SeedRPC,
+) -> None:
+    state, options = seed_rpc
+    target = CometBFTSeedTarget(options)
+    first, second = _area_pack(1), _area_pack(2)
+    store, state.store = state.store, None
+    assert store is not None
+    commit = target.submit(first.nodes, (), resolved={})
+    assert isinstance(commit, SubmitCommitted)
+    assert not target.resolve_existing(first).nodes
+
+    store.append_block(height=state.height, new_entries=state.ledger.entries())
+    state.store = store
+    existing = target.resolve_existing(first)
+    assert existing.nodes == commit.node_refs
+
+    outsider = CometBFTSeedTarget(replace(options, private_key=Ed25519PrivateKey.generate()))
+    source, dest = second.nodes[0].logical_id, first.nodes[0].logical_id
+    edge = SeedEdge(from_id=source, to_id=dest)
+    result = outsider.submit(second.nodes, (edge,), resolved=existing.nodes)
+    assert isinstance(result, SubmitCommitted)
+    refreshed = target.resolve_existing(second)
+    assert not refreshed.nodes
+    assert refreshed.edges == {(result.node_refs[source], existing.nodes[dest], edge.kind)}
+    assert not existing.edges
+
+
+def test_seed_retry_observes_commit_even_after_bad_rpc_response(seed_rpc: _SeedRPC) -> None:
+    state, options = seed_rpc
+    target = CometBFTSeedTarget(options)
+    packs = (_area_pack(1),)
+    state.corrupt_broadcast_hash = True
+    with pytest.raises(SubmissionError, match="different transaction"):
+        apply_seed_packs(packs, target)
+    state.corrupt_broadcast_hash = False
+    assert apply_seed_packs(packs, target) == ()
+    assert state.broadcast_count == 1
+
+
+@pytest.mark.parametrize("replace_file", [False, True])
+def test_seed_submit_rechecks_chain_after_append_or_same_height_replacement(
+    seed_rpc: _SeedRPC, replace_file: bool
+) -> None:
+    state, options = seed_rpc
+    target = CometBFTSeedTarget(options)
+    pack = _area_pack(1)
+    assert len(apply_seed_packs((pack,), target)) == 1
+    assert target.preview_delta((pack,)).skipped_nodes == 1
+
+    foreign = seed_ledger_snapshot().entries[0]
+    if replace_file:
+        path = options.ledger_path
+        assert path is not None
+        other = path.with_name("other.sqlite")
+        SQLiteArtifactLedgerStore(path=other).append_block(height=1, new_entries=(foreign,))
+        other.replace(path)
+    else:
+        assert state.store is not None
+        state.store.append_block(height=2, new_entries=(replace(foreign, height=2),))
+
+    with pytest.raises(ValueError, match="do not match RPC chain_id"):
+        target.submit(_area_pack(2).nodes, (), resolved={})
+    assert state.broadcast_count == 1
+    assert target.preview_delta((pack,)).skipped_nodes == (0 if replace_file else 1)
+
+
+def test_seed_refresh_rebuilds_from_remaining_rows_after_rollback(seed_rpc: _SeedRPC) -> None:
+    _, options = seed_rpc
+    path = options.ledger_path
+    assert path is not None
+    target = CometBFTSeedTarget(options)
+    packs = (_area_pack(1), _area_pack(2))
+    commits = apply_seed_packs(packs, target)
+    assert target.preview_delta(packs).skipped_nodes == 2
+
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DELETE FROM artifact_ledger_entries WHERE height > 1")
+        connection.execute("UPDATE artifact_ledger_state SET committed_height = 1")
+    assert target.resolve_existing(packs[0]).nodes == commits[0].node_refs
+    assert not target.resolve_existing(packs[1]).nodes

@@ -12,9 +12,10 @@ and ``count_seed_delta`` into ``discovery_net.submission`` once a neutral
 
 from __future__ import annotations
 
+import os
 import time
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence, Set
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
@@ -107,11 +108,39 @@ _RELATION_KIND_MAP: dict[RelationKind, SeedEdgeKind] = {
 }
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, kw_only=True)
 class _LedgerScan:
-    node_refs_by_key: Mapping[tuple[SeedNodeKind, str, str], Ref]
-    edges: frozenset[tuple[Ref, Ref, SeedEdgeKind]]
-    chain_ids: frozenset[str]
+    """Index through the last observed local height, never the RPC commit height.
+
+    Within one file the store appends immutable blocks. A rollback or a different
+    file invalidates this cursor. Rewriting history in place is unsupported.
+    """
+
+    source: os.stat_result | None = None
+    height: int = 0
+    node_refs_by_key: dict[tuple[SeedNodeKind, str, str], Ref] = field(default_factory=dict)
+    edges: set[tuple[Ref, Ref, SeedEdgeKind]] = field(default_factory=set)
+    chain_ids: set[str] = field(default_factory=set)
+
+    def add_envelope(
+        self, envelope: SignedEnvelope, trusted_signers: frozenset[bytes] | None
+    ) -> None:
+        artifact = decode_payload(envelope.payload_type, envelope.payload)
+        if (
+            isinstance(artifact, Contribution)
+            and (seed_kind := _CONTRIBUTION_KIND_MAP.get(artifact.kind)) is not None
+            and (trusted_signers is None or envelope.signer_public_key in trusted_signers)
+        ):
+            self.node_refs_by_key.setdefault(
+                (seed_kind, artifact.title, artifact.body), Ref(artifact_ref(envelope))
+            )
+        elif (
+            isinstance(artifact, ContributionRelation)
+            and (edge_kind := _RELATION_KIND_MAP.get(artifact.kind)) is not None
+        ):
+            self.edges.add(
+                (Ref(artifact.from_contribution), Ref(artifact.to_contribution), edge_kind)
+            )
 
 
 def _delta_from_scan(packs: Sequence[SeedPack], scan: _LedgerScan) -> SeedDelta:
@@ -135,7 +164,7 @@ def _delta_from_scan(packs: Sequence[SeedPack], scan: _LedgerScan) -> SeedDelta:
 def _count_edge_delta(
     packs: Sequence[SeedPack],
     resolved: Mapping[LogicalId, Ref],
-    existing_edges: frozenset[tuple[Ref, Ref, SeedEdgeKind]],
+    existing_edges: Set[tuple[Ref, Ref, SeedEdgeKind]],
 ) -> tuple[int, int]:
     seen_ref_keys: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
     seen_logical_keys: set[tuple[LogicalId, LogicalId, SeedEdgeKind]] = set()
@@ -171,38 +200,34 @@ def count_seed_delta(
 def _scan_ledger(
     ledger_path: Path | None,
     *,
-    trusted_signers: frozenset[bytes] | None = None,
+    trusted_signers: frozenset[bytes] | None,
+    previous: _LedgerScan | None = None,
 ) -> _LedgerScan:
     if ledger_path is None or not ledger_path.is_file():
-        return _LedgerScan(node_refs_by_key={}, edges=frozenset(), chain_ids=frozenset())
+        return _LedgerScan()
 
     # Lazy import keeps discovery_net.setup decoupled from node/grpc/protobuf (#101, #111).
     from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
 
-    update = SQLiteArtifactLedgerReader(path=ledger_path).updates_after(0)
-    node_refs: dict[tuple[SeedNodeKind, str, str], Ref] = {}
-    edges: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
-    chain_ids = {entry.transaction.chain_id for entry in update.entries}
-    for envelope in (env for entry in update.entries for env in entry.transaction.envelopes):
-        artifact = decode_payload(envelope.payload_type, envelope.payload)
-        if (
-            isinstance(artifact, Contribution)
-            and (seed_kind := _CONTRIBUTION_KIND_MAP.get(artifact.kind)) is not None
-            and (trusted_signers is None or envelope.signer_public_key in trusted_signers)
-        ):
-            node_refs.setdefault(
-                (seed_kind, artifact.title, artifact.body), Ref(artifact_ref(envelope))
-            )
-        elif (
-            isinstance(artifact, ContributionRelation)
-            and (edge_kind := _RELATION_KIND_MAP.get(artifact.kind)) is not None
-        ):
-            edges.add((Ref(artifact.from_contribution), Ref(artifact.to_contribution), edge_kind))
-    return _LedgerScan(
-        node_refs_by_key=node_refs,
-        edges=frozenset(edges),
-        chain_ids=frozenset(chain_ids),
-    )
+    source = ledger_path.stat()
+    scan = previous
+    if scan is None or scan.source is None or not os.path.samestat(scan.source, source):
+        scan = _LedgerScan(source=source)
+
+    reader = SQLiteArtifactLedgerReader(path=ledger_path)
+    update = reader.updates_after(scan.height)
+    if update.height < scan.height:
+        scan = _LedgerScan(source=source)
+        update = reader.updates_after(0)
+    if not os.path.samestat(source, ledger_path.stat()):
+        raise ValueError("artifact ledger was replaced during the scan")
+
+    for entry in update.entries:
+        scan.chain_ids.add(entry.transaction.chain_id)
+        for envelope in entry.transaction.envelopes:
+            scan.add_envelope(envelope, trusted_signers)
+    scan.height = update.height
+    return scan
 
 
 class CometBFTSeedTarget:
@@ -222,18 +247,20 @@ class CometBFTSeedTarget:
             for node in pack.nodes
             if (ref := scan.node_refs_by_key.get((node.kind, node.title, node.body))) is not None
         }
-        return ExistingArtifacts(nodes=nodes, edges=scan.edges)
+        return ExistingArtifacts(nodes=nodes, edges=frozenset(scan.edges))
 
     def preview_delta(self, packs: Sequence[SeedPack]) -> SeedDelta:
-        """Compute net-new and skipped counts using this target's cached ledger scan."""
+        """Compute net-new and skipped counts through the latest local ledger height."""
         return _delta_from_scan(packs, self._load_scan())
 
     def _load_scan(self) -> _LedgerScan:
-        if self._scan is None:
-            self._scan = _scan_ledger(
-                self._options.ledger_path,
-                trusted_signers=self._options.trusted_signers,
-            )
+        # A failed read or decode must never leave a partially updated index in use.
+        previous, self._scan = self._scan, None
+        self._scan = _scan_ledger(
+            self._options.ledger_path,
+            trusted_signers=self._options.trusted_signers,
+            previous=previous,
+        )
         return self._scan
 
     def submit(
@@ -270,10 +297,8 @@ class CometBFTSeedTarget:
                 reason="CheckTx rejected seed transaction",
             )
         result = self._await_commit(expected_hash, created)
-        if isinstance(result, SubmitCommitted):
-            self._scan = None
-            if self._options.on_chunk_submitted is not None:
-                self._options.on_chunk_submitted(len(nodes), len(edges), result.tx_hash)
+        if isinstance(result, SubmitCommitted) and self._options.on_chunk_submitted is not None:
+            self._options.on_chunk_submitted(len(nodes), len(edges), result.tx_hash)
         return result
 
     def _encode_transaction(self, envelopes: tuple[SignedEnvelope, ...]) -> bytes:
