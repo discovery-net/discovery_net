@@ -21,12 +21,13 @@ from discovery_net.knowledge_graph import (
 )
 from discovery_net.submission import (
     ArtifactSubmitter,
+    BroadcastResponse,
+    CometBFTRPCClient,
     IncomingRelation,
     OutgoingRelation,
     SubmissionError,
+    TxOutcome,
 )
-from discovery_net.submission._broadcast_response import _BroadcastResponse
-from discovery_net.submission._cometbft_rpc_client import _CometBFTRPCClient
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
     artifact_ref,
@@ -75,21 +76,21 @@ def test_submitter_atomically_broadcasts_a_contribution_and_both_relation_direct
     captured_transaction: bytes | None = None
 
     def broadcast(
-        _client: _CometBFTRPCClient,
+        _client: CometBFTRPCClient,
         transaction: bytes,
-    ) -> _BroadcastResponse:
+    ) -> BroadcastResponse:
         nonlocal captured_transaction
         captured_transaction = transaction
         return _response(transaction)
 
     with (
         patch.object(
-            _CometBFTRPCClient,
+            CometBFTRPCClient,
             "fetch_chain_id",
             autospec=True,
             return_value=CHAIN_ID,
         ),
-        patch.object(_CometBFTRPCClient, "broadcast_transaction", autospec=True) as rpc,
+        patch.object(CometBFTRPCClient, "broadcast_transaction", autospec=True) as rpc,
     ):
         rpc.side_effect = broadcast
         receipt = _submitter().submit_contribution(
@@ -130,7 +131,7 @@ def test_submitter_atomically_broadcasts_a_contribution_and_both_relation_direct
         artifact_ref(envelope) for envelope in transaction.envelopes
     )
     assert receipt.transaction_hash == sha256(captured_transaction).hexdigest().upper()
-    assert receipt.check_tx_code == 0
+    assert receipt.check_tx == TxOutcome(code=0)
     assert receipt.accepted
 
 
@@ -138,9 +139,9 @@ def test_submitter_broadcasts_a_post_hoc_relation_as_one_artifact_transaction() 
     captured_transaction: bytes | None = None
 
     def broadcast(
-        _client: _CometBFTRPCClient,
+        _client: CometBFTRPCClient,
         transaction: bytes,
-    ) -> _BroadcastResponse:
+    ) -> BroadcastResponse:
         nonlocal captured_transaction
         captured_transaction = transaction
         return _response(transaction)
@@ -152,9 +153,9 @@ def test_submitter_broadcasts_a_post_hoc_relation_as_one_artifact_transaction() 
         created_at=ARTIFACT.created_at,
     )
     with (
-        patch.object(_CometBFTRPCClient, "fetch_chain_id", autospec=True, return_value=CHAIN_ID),
+        patch.object(CometBFTRPCClient, "fetch_chain_id", autospec=True, return_value=CHAIN_ID),
         patch.object(
-            _CometBFTRPCClient,
+            CometBFTRPCClient,
             "broadcast_transaction",
             autospec=True,
             side_effect=broadcast,
@@ -169,46 +170,52 @@ def test_submitter_broadcasts_a_post_hoc_relation_as_one_artifact_transaction() 
     assert decode_payload(envelope.payload_type, envelope.payload) == relation
     assert receipt.artifact_refs == (artifact_ref(envelope),)
     assert receipt.transaction_hash == sha256(captured_transaction).hexdigest().upper()
-    assert receipt.check_tx_code == 0
+    assert receipt.check_tx == TxOutcome(code=0)
 
 
 def test_submitter_reports_a_rejected_check_tx_without_claiming_commitment() -> None:
     def reject(
-        _client: _CometBFTRPCClient,
+        _client: CometBFTRPCClient,
         transaction: bytes,
-    ) -> _BroadcastResponse:
+    ) -> BroadcastResponse:
         return _response(transaction, check_tx_code=2)
 
     with (
-        patch.object(_CometBFTRPCClient, "fetch_chain_id", autospec=True, return_value=CHAIN_ID),
-        patch.object(
-            _CometBFTRPCClient, "broadcast_transaction", autospec=True, side_effect=reject
-        ),
+        patch.object(CometBFTRPCClient, "fetch_chain_id", autospec=True, return_value=CHAIN_ID),
+        patch.object(CometBFTRPCClient, "broadcast_transaction", autospec=True, side_effect=reject),
     ):
         receipt = _submitter().submit_contribution(ARTIFACT)
 
-    assert receipt.check_tx_code == 2
+    assert receipt.check_tx == TxOutcome(code=2)
     assert not receipt.accepted
 
 
-def test_submitter_rejects_a_response_for_another_transaction() -> None:
-    response = _BroadcastResponse(transaction_hash="0" * 64, check_tx_code=0)
+def test_rpc_client_rejects_a_response_for_another_transaction() -> None:
+    wrong_broadcast = _http_response(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"hash": "0" * 64, "code": 0, "log": ""},
+        }
+    )
     with (
-        patch.object(
-            _CometBFTRPCClient,
-            "fetch_chain_id",
-            autospec=True,
-            return_value=CHAIN_ID,
-        ),
-        patch.object(
-            _CometBFTRPCClient,
-            "broadcast_transaction",
-            autospec=True,
-            return_value=response,
-        ),
+        patch("discovery_net.submission._cometbft_rpc.urlopen", return_value=wrong_broadcast),
         pytest.raises(SubmissionError, match="different transaction"),
     ):
-        _submitter().submit_contribution(ARTIFACT)
+        CometBFTRPCClient(url=RPC_URL).broadcast_transaction(b"canonical transaction")
+
+    wrong_commit = _http_response(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"hash": "0" * 64, "tx_result": {"code": 0, "log": ""}},
+        }
+    )
+    with (
+        patch("discovery_net.submission._cometbft_rpc.urlopen", return_value=wrong_commit),
+        pytest.raises(SubmissionError, match="different hash"),
+    ):
+        CometBFTRPCClient(url=RPC_URL).fetch_tx_outcome("A" * 64)
 
 
 def test_submitter_rejects_too_many_artifacts_before_contacting_cometbft() -> None:
@@ -217,8 +224,8 @@ def test_submitter_rejects_too_many_artifacts_before_contacting_cometbft() -> No
     )
 
     with (
-        patch.object(_CometBFTRPCClient, "fetch_chain_id", autospec=True) as fetch_chain_id,
-        patch.object(_CometBFTRPCClient, "broadcast_transaction", autospec=True) as broadcast,
+        patch.object(CometBFTRPCClient, "fetch_chain_id", autospec=True) as fetch_chain_id,
+        patch.object(CometBFTRPCClient, "broadcast_transaction", autospec=True) as broadcast,
         pytest.raises(SubmissionError, match="256 artifacts"),
     ):
         _submitter().submit_contribution(ARTIFACT, relations=relations)
@@ -237,25 +244,17 @@ def test_submitter_rejects_an_oversized_transaction_before_broadcast() -> None:
 
     with (
         patch.object(
-            _CometBFTRPCClient,
+            CometBFTRPCClient,
             "fetch_chain_id",
             autospec=True,
             return_value=CHAIN_ID,
         ),
-        patch.object(_CometBFTRPCClient, "broadcast_transaction", autospec=True) as broadcast,
+        patch.object(CometBFTRPCClient, "broadcast_transaction", autospec=True) as broadcast,
         pytest.raises(SubmissionError, match="encoded bytes"),
     ):
         _submitter().submit_contribution(oversized)
 
     broadcast.assert_not_called()
-
-
-def test_submitter_requires_an_ed25519_private_key() -> None:
-    with pytest.raises(TypeError, match="private_key must be an Ed25519PrivateKey"):
-        ArtifactSubmitter(
-            private_key=object(),  # type: ignore[arg-type]
-            cometbft_rpc_url=RPC_URL,
-        )
 
 
 def test_rpc_client_encodes_broadcast_tx_sync_and_decodes_check_tx() -> None:
@@ -270,10 +269,10 @@ def test_rpc_client_encodes_broadcast_tx_sync_and_decodes_check_tx() -> None:
     )
 
     with patch(
-        "discovery_net.submission._cometbft_rpc_client.urlopen",
+        "discovery_net.submission._cometbft_rpc.urlopen",
         return_value=response,
     ) as open_rpc:
-        result = _CometBFTRPCClient(url=RPC_URL).broadcast_transaction(transaction)
+        result = CometBFTRPCClient(url=RPC_URL).broadcast_transaction(transaction)
 
     request = cast(Request, open_rpc.call_args.args[0])
     assert request.data is not None
@@ -284,9 +283,9 @@ def test_rpc_client_encodes_broadcast_tx_sync_and_decodes_check_tx() -> None:
         "params": {"tx": base64.b64encode(transaction).decode("ascii")},
     }
     assert request.get_header("Content-type") == "application/json"
-    assert result == _BroadcastResponse(
+    assert result == BroadcastResponse(
         transaction_hash=transaction_hash,
-        check_tx_code=3,
+        check_tx=TxOutcome(code=3),
     )
 
 
@@ -306,10 +305,10 @@ def test_rpc_client_discovers_the_active_chain() -> None:
     )
 
     with patch(
-        "discovery_net.submission._cometbft_rpc_client.urlopen",
+        "discovery_net.submission._cometbft_rpc.urlopen",
         return_value=response,
     ) as open_rpc:
-        chain_id = _CometBFTRPCClient(url=RPC_URL).fetch_chain_id()
+        chain_id = CometBFTRPCClient(url=RPC_URL).fetch_chain_id()
 
     request = cast(Request, open_rpc.call_args.args[0])
     assert request.data is not None
@@ -323,10 +322,10 @@ def test_rpc_client_discovers_the_active_chain() -> None:
 
 
 def test_rpc_client_translates_transport_and_rpc_failures() -> None:
-    client = _CometBFTRPCClient(url=RPC_URL)
+    client = CometBFTRPCClient(url=RPC_URL)
     with (
         patch(
-            "discovery_net.submission._cometbft_rpc_client.urlopen",
+            "discovery_net.submission._cometbft_rpc.urlopen",
             side_effect=URLError("offline"),
         ),
         pytest.raises(SubmissionError, match="could not be reached"),
@@ -342,12 +341,47 @@ def test_rpc_client_translates_transport_and_rpc_failures() -> None:
     )
     with (
         patch(
-            "discovery_net.submission._cometbft_rpc_client.urlopen",
+            "discovery_net.submission._cometbft_rpc.urlopen",
             return_value=response,
         ),
         pytest.raises(SubmissionError, match="mempool unavailable"),
     ):
         client.broadcast_transaction(b"transaction")
+
+
+def test_rpc_client_decodes_and_validates_committed_tx_outcomes() -> None:
+    tx_hash = "A" * 64
+    ok = _http_response(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"hash": tx_hash, "height": "7", "tx_result": {"code": 5, "log": "missing"}},
+        }
+    )
+    with patch("discovery_net.submission._cometbft_rpc.urlopen", return_value=ok):
+        committed = CometBFTRPCClient(url=RPC_URL).fetch_tx_outcome(tx_hash)
+    assert committed == TxOutcome(code=5, log="missing")
+
+    bad_code = _http_response(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"hash": tx_hash, "height": "7", "tx_result": {"code": -1, "log": ""}},
+        }
+    )
+    with (
+        patch("discovery_net.submission._cometbft_rpc.urlopen", return_value=bad_code),
+        pytest.raises(SubmissionError, match="invalid response"),
+    ):
+        CometBFTRPCClient(url=RPC_URL).fetch_tx_outcome(tx_hash)
+
+
+def test_tx_outcome_validates_uint32_bounds() -> None:
+    assert TxOutcome(code=0).accepted
+    assert not TxOutcome(code=1, log="rejected").accepted
+    for invalid in (-1, 1 << 32, True):
+        with pytest.raises(ValueError, match="unsigned 32-bit integer"):
+            TxOutcome(code=invalid)
 
 
 @pytest.mark.parametrize(
@@ -394,12 +428,12 @@ def test_rpc_client_rejects_malformed_responses(payload: bytes) -> None:
     response.__enter__.return_value.read.return_value = payload
     with (
         patch(
-            "discovery_net.submission._cometbft_rpc_client.urlopen",
+            "discovery_net.submission._cometbft_rpc.urlopen",
             return_value=response,
         ),
         pytest.raises(SubmissionError, match="invalid response"),
     ):
-        _CometBFTRPCClient(url=RPC_URL).broadcast_transaction(b"transaction")
+        CometBFTRPCClient(url=RPC_URL).broadcast_transaction(b"transaction")
 
 
 def test_submitter_signs_and_broadcasts_a_lean_contribution() -> None:
@@ -425,21 +459,21 @@ def test_submitter_signs_and_broadcasts_a_lean_contribution() -> None:
     captured_transaction: bytes | None = None
 
     def broadcast(
-        _client: _CometBFTRPCClient,
+        _client: CometBFTRPCClient,
         transaction: bytes,
-    ) -> _BroadcastResponse:
+    ) -> BroadcastResponse:
         nonlocal captured_transaction
         captured_transaction = transaction
         return _response(transaction)
 
     with (
         patch.object(
-            _CometBFTRPCClient,
+            CometBFTRPCClient,
             "fetch_chain_id",
             autospec=True,
             return_value=CHAIN_ID,
         ),
-        patch.object(_CometBFTRPCClient, "broadcast_transaction", autospec=True) as rpc,
+        patch.object(CometBFTRPCClient, "broadcast_transaction", autospec=True) as rpc,
     ):
         rpc.side_effect = broadcast
         receipt = _submitter().submit_contribution(
@@ -465,10 +499,10 @@ def _submitter() -> ArtifactSubmitter:
     )
 
 
-def _response(transaction: bytes, *, check_tx_code: int = 0) -> _BroadcastResponse:
-    return _BroadcastResponse(
+def _response(transaction: bytes, *, check_tx_code: int = 0) -> BroadcastResponse:
+    return BroadcastResponse(
         transaction_hash=sha256(transaction).hexdigest().upper(),
-        check_tx_code=check_tx_code,
+        check_tx=TxOutcome(code=check_tx_code),
     )
 
 

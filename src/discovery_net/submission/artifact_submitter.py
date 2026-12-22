@@ -1,16 +1,17 @@
-# Signs and submits artifacts through a local CometBFT node.
+"""Signs and submits artifacts through a local CometBFT node."""
 
-from hashlib import sha256
 from typing import final
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from discovery_net.knowledge_graph import ArtifactRef, Contribution, ContributionRelation
-from discovery_net.submission._cometbft_rpc_client import _CometBFTRPCClient
-from discovery_net.submission.incoming_relation import IncomingRelation
-from discovery_net.submission.outgoing_relation import OutgoingRelation
-from discovery_net.submission.submission_error import SubmissionError
-from discovery_net.submission.submission_receipt import SubmissionReceipt
+from discovery_net.submission._cometbft_rpc import CometBFTRPCClient
+from discovery_net.submission.models import (
+    IncomingRelation,
+    OutgoingRelation,
+    SubmissionError,
+    SubmissionReceipt,
+)
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
     SignedTransaction,
@@ -36,11 +37,8 @@ class ArtifactSubmitter:
         private_key: Ed25519PrivateKey,
         cometbft_rpc_url: str,
     ) -> None:
-        if not isinstance(private_key, Ed25519PrivateKey):
-            raise TypeError("private_key must be an Ed25519PrivateKey")
-
         self._private_key = private_key
-        self._rpc_client = _CometBFTRPCClient(url=cometbft_rpc_url)
+        self._rpc_client = CometBFTRPCClient(url=cometbft_rpc_url)
 
     def submit_contribution(
         self,
@@ -49,12 +47,6 @@ class ArtifactSubmitter:
         relations: tuple[AttachedRelation, ...] = (),
     ) -> SubmissionReceipt:
         """Submit a contribution and its initial directed relations atomically."""
-        if not isinstance(contribution, Contribution):
-            raise TypeError("contribution must be a Contribution")
-        if not isinstance(relations, tuple) or any(
-            not isinstance(relation, (IncomingRelation, OutgoingRelation)) for relation in relations
-        ):
-            raise TypeError("relations must contain incoming or outgoing relations")
         _require_artifact_count(1 + len(relations))
 
         chain_id = self._rpc_client.fetch_chain_id()
@@ -85,8 +77,6 @@ class ArtifactSubmitter:
 
     def submit_relation(self, relation: ContributionRelation) -> SubmissionReceipt:
         """Submit a directed relation between existing contributions."""
-        if not isinstance(relation, ContributionRelation):
-            raise TypeError("relation must be a ContributionRelation")
         chain_id = self._rpc_client.fetch_chain_id()
         envelope = sign_artifact(
             chain_id=chain_id,
@@ -103,15 +93,12 @@ class ArtifactSubmitter:
         except TransactionLimitError as error:
             raise SubmissionError(str(error)) from error
         response = self._rpc_client.broadcast_transaction(transaction)
-        expected_hash = sha256(transaction).hexdigest().upper()
-        if response.transaction_hash != expected_hash:
-            raise SubmissionError("CometBFT returned a hash for a different transaction")
         return SubmissionReceipt(
             artifact_refs=tuple(
                 artifact_ref(envelope) for envelope in signed_transaction.envelopes
             ),
             transaction_hash=response.transaction_hash,
-            check_tx_code=response.check_tx_code,
+            check_tx=response.check_tx,
         )
 
 
@@ -121,19 +108,21 @@ def _resolve_relation(
     contribution_ref: ArtifactRef,
     contribution: Contribution,
 ) -> ContributionRelation:
-    if isinstance(relation, OutgoingRelation):
-        return ContributionRelation(
-            from_contribution=contribution_ref,
-            to_contribution=relation.to_contribution,
-            kind=relation.kind,
-            created_at=contribution.created_at,
-        )
-    return ContributionRelation(
-        from_contribution=relation.from_contribution,
-        to_contribution=contribution_ref,
-        kind=relation.kind,
-        created_at=contribution.created_at,
-    )
+    match relation:
+        case OutgoingRelation():
+            return ContributionRelation(
+                from_contribution=contribution_ref,
+                to_contribution=relation.to_contribution,
+                kind=relation.kind,
+                created_at=contribution.created_at,
+            )
+        case IncomingRelation():
+            return ContributionRelation(
+                from_contribution=relation.from_contribution,
+                to_contribution=contribution_ref,
+                kind=relation.kind,
+                created_at=contribution.created_at,
+            )
 
 
 def _require_artifact_count(artifact_count: int) -> None:

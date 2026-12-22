@@ -17,7 +17,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from hashlib import sha256
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -45,7 +44,7 @@ from discovery_net.seeding import (
     SubmitRejected,
     SubmitResult,
 )
-from discovery_net.submission import CometBFTRPCClient, CommittedTx, SubmissionError
+from discovery_net.submission import CometBFTRPCClient, SubmissionError, TxOutcome
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
     SignedEnvelope,
@@ -261,15 +260,12 @@ class CometBFTSeedTarget:
         )
         encoded = self._encode_transaction(envelopes)
         response = self._rpc_client.broadcast_transaction(encoded)
-        expected_hash = sha256(encoded).hexdigest().upper()
-        if response.transaction_hash != expected_hash:
-            raise SubmissionError("CometBFT returned a hash for a different transaction")
-        if response.check_tx_code != 0:
+        if not response.check_tx.accepted:
             return SubmitRejected(
-                code=response.check_tx_code,
+                code=response.check_tx.code,
                 reason="CheckTx rejected seed transaction",
             )
-        result = self._await_commit(expected_hash, created)
+        result = self._await_commit(response.transaction_hash, created)
         if isinstance(result, SubmitCommitted):
             self._scan = None
             if self._options.on_chunk_submitted is not None:
@@ -338,13 +334,11 @@ class CometBFTSeedTarget:
 
 
 def _interpret_tx_outcome(
-    outcome: CommittedTx,
+    outcome: TxOutcome,
     tx_hash: str,
     created: dict[LogicalId, Ref],
 ) -> SubmitResult:
-    if outcome.transaction_hash != tx_hash:
-        raise SubmissionError("CometBFT returned commit info for a different hash")
-    if outcome.code != 0:
+    if not outcome.accepted:
         return SubmitRejected(
             code=outcome.code,
             reason=outcome.log or "FinalizeBlock rejected seed transaction",
