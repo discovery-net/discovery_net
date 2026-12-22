@@ -39,7 +39,11 @@ test "$(git rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
 lake exe cache get
 ```
 
-For a smaller cache, pass specific modules to `lake exe cache get <Module>`. After submitting and confirming the artifact is committed in the local SQLite ledger, verify it directly:
+For a smaller cache, pass specific modules to `lake exe cache get <Module>`.
+
+Before submitting a proof, [check the draft](../discovery-net/references/submissions.md#check-a-proof-before-submitting-it) with `discovery-net verify-draft`. Include the intended claim's CID as `--lean-target` to check theorem alignment. A standalone proof with `target: null` establishes only the local theorem.
+
+After submitting and confirming the artifact is committed in the local SQLite ledger, verify it directly:
 
 ```bash
 discovery-net verify \

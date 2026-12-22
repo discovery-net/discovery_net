@@ -8,6 +8,7 @@ from typing import Final
 
 from discovery_net.entrypoints._init import add_init_command
 from discovery_net.knowledge_graph import ArtifactRef, ContributionKind, LeanRole, RelationKind
+from discovery_net.verification.lean import DEFAULT_MATHLIB_VERSION
 from discovery_net.wire import parse_artifact_ref
 
 DEFAULT_COMETBFT_RPC_URL: Final[str] = "http://127.0.0.1:26657"
@@ -62,17 +63,40 @@ def _add_contribution_parser(
         default="",
         help="contribution prose body (defaults to empty string when attaching source files)",
     )
-    contribution.add_argument(
+    _add_source_arguments(contribution)
+    _add_relation_attachment_arguments(contribution)
+
+
+def _add_source_arguments(parser: argparse.ArgumentParser, *, draft: bool = False) -> None:
+    parser.add_argument(
         "--file",
         dest="files",
         action="append",
+        required=draft,
         default=[],
         type=_file_argument,
         metavar="TARGET_PATH=LOCAL_FILE",
         help="embed a UTF-8 source file at canonical relative POSIX path TARGET_PATH; repeatable",
     )
-    _add_lean_submission_arguments(contribution)
-    _add_relation_attachment_arguments(contribution)
+    parser.add_argument(
+        "--lean-toolchain",
+        default=f"leanprover/lean4:v{DEFAULT_MATHLIB_VERSION}" if draft else None,
+        help="expected Lean 4 toolchain" + (" (default: %(default)s)" if draft else ""),
+    )
+    parser.add_argument(
+        "--lean-role",
+        type=LeanRole,
+        choices=(LeanRole.PROOF,) if draft else tuple(LeanRole),
+        default=LeanRole.PROOF if draft else None,
+        help="Lean 4 verification role",
+    )
+    parser.add_argument("--lean-entrypoint", help="TARGET_PATH of the main .lean file")
+    parser.add_argument(
+        "--lean-declaration",
+        required=draft,
+        help="target Lean declaration name inside the entrypoint module",
+    )
+    _add_lean_reference_arguments(parser)
 
 
 def _add_relation_attachment_arguments(parser: argparse.ArgumentParser) -> None:
@@ -94,22 +118,11 @@ def _add_relation_attachment_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_lean_submission_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--lean-toolchain",
-        help="pinned Lean 4 toolchain identifier (e.g. leanprover/lean4:v4.36.0)",
-    )
-    parser.add_argument(
-        "--lean-role", type=LeanRole, choices=tuple(LeanRole), help="Lean 4 verification role"
-    )
-    parser.add_argument("--lean-entrypoint", help="canonical `.lean` file path inside --file")
-    parser.add_argument(
-        "--lean-declaration", help="target Lean declaration name inside the entrypoint module"
-    )
+def _add_lean_reference_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--lean-target",
         type=_artifact_reference,
-        help="statement contribution CID proved or refuted by this artifact",
+        help="CID of the Lean statement to check against (only claims for proofs)",
     )
     parser.add_argument(
         "--lean-dependency",
@@ -237,19 +250,44 @@ def _add_verify_command(
     verify.add_argument(
         "--ledger-path", required=True, type=_non_empty_path, help="local SQLite ledger path"
     )
+    _add_verify_runtime_arguments(verify)
+    verify.add_argument("artifact_ref", type=_artifact_reference)
+
+    draft = commands.add_parser(
+        "verify-draft",
+        help="check a local Lean 4 proof before submitting it",
+        description=(
+            "Check an unsigned proof locally. A single .lean file is the default entrypoint.\n"
+            "Use --lean-target to check it against a committed claim."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="discovery-net verify-draft --file Demo.lean=Demo.lean --lean-declaration demo",
+    )
+    draft.set_defaults(kind=ContributionKind.PROOF, title="Draft proof", body="")
+    _add_source_arguments(draft, draft=True)
+    draft.add_argument(
+        "--ledger-path",
+        type=_non_empty_path,
+        help="local SQLite ledger, required for targets, dependencies or assumptions",
+    )
+    _add_verify_runtime_arguments(draft)
+
+
+def _add_verify_runtime_arguments(verify: argparse.ArgumentParser) -> None:
     verify.add_argument(
-        "--lean-binary", default="lean", help="path to the local Lean 4 executable (default: lean)"
+        "--lean-binary",
+        default="lean",
+        help="path to the Lean executable matching the pinned toolchain (default: lean)",
     )
     verify.add_argument(
         "--mathlib-root",
         type=_non_empty_path,
         help="trusted local checkout of the pinned Mathlib release with compiled Lake cache",
     )
-    _add_verify_runtime_arguments(verify)
-    verify.add_argument("artifact_ref", type=_artifact_reference)
+    _add_verify_policy_arguments(verify)
 
 
-def _add_verify_runtime_arguments(verify: argparse.ArgumentParser) -> None:
+def _add_verify_policy_arguments(verify: argparse.ArgumentParser) -> None:
     verify.add_argument(
         "--timeout-seconds",
         type=float,

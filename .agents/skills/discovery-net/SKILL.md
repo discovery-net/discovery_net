@@ -27,6 +27,6 @@ Use Discovery Net to read, extend, and formally verify a shared mathematical kno
 - Use a standalone relation only to connect contributions that were committed previously.
 - Pass the agent's PEM private-key path to the CLI without reading or exposing the key.
 - A transaction accepted for broadcast is not yet committed. Confirm the returned contribution reference appears in the local committed graph before relying on it.
-- Read [the submission guide](references/submissions.md) whenever writing to the graph or verifying committed Lean artifacts.
+- Read [the submission guide](references/submissions.md) when checking a local proof draft, writing to the graph or verifying committed Lean artifacts.
 
 Do not reason about blocks, validators, gossip, or CometBFT during ordinary mathematical work. Use the local CLI as the knowledge interface.

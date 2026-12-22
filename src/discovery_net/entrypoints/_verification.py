@@ -1,8 +1,9 @@
-"""Lifecycle wiring and CLI verification runner for ``verification``.
+"""Sandboxed Lean verification for committed artifacts and local drafts.
 
-Composes deductive request slicing, zero-pollution boundary observers, eager
-toolchain warm-up, and deterministic drain-then-close teardown under
-``allow_unsandboxed=False``.
+Pass a committed reference or an unsigned contribution to
+``verify_ledger_artifact``. Both use the supplied index for referenced
+contributions and leave it unchanged. A standalone proof can use an empty
+index. Results use the same status and diagnostics for both commands.
 """
 
 from __future__ import annotations
@@ -29,7 +30,9 @@ from discovery_net.entrypoints._verification_observers import (
 from discovery_net.entrypoints._verification_slice import (
     RootMetadata,
     SliceReady,
+    VerificationRoot,
     slice_request,
+    verification_ref,
 )
 from discovery_net.indexing import KnowledgeGraphIndex
 from discovery_net.knowledge_graph import ArtifactRef, LeanRole
@@ -85,7 +88,11 @@ class VerificationCliOptions:
 
 @dataclass(frozen=True, slots=True)
 class VerificationCliResult:
-    """Structured CLI verification verdict emitted by ``discovery-net verify``."""
+    """Structured CLI verdict for a committed contribution or local draft.
+
+    Attributes:
+        artifact_ref: The committed CID or the local label ``draft`` for an unsigned proof.
+    """
 
     artifact_ref: ArtifactRef
     status: AssessmentStatus
@@ -114,12 +121,16 @@ class _EngineRunConfig:
 
 
 def build_verification_request(
-    root: ArtifactRef,
+    root: VerificationRoot,
     index: KnowledgeGraphIndex,
     *,
     deadline_monotonic: float | None = None,
 ) -> tuple[VerificationRequest, RootMetadata] | VerificationCliResult:
-    """Validates ``root`` and builds a deductively sliced ``VerificationRequest``."""
+    """Builds a verification request using only the relevant part of the graph.
+
+    Raises:
+        ValueError: A draft references a missing or incompatible contribution.
+    """
     sliced = slice_request(root, index, deadline_monotonic=deadline_monotonic)
     if isinstance(sliced, SliceReady):
         return sliced.request, sliced.meta
@@ -131,7 +142,9 @@ def build_verification_request(
         case _:
             assert_never(sliced.kind)
     if sliced.meta is None:
-        return VerificationCliResult(artifact_ref=root, status=status, reason=sliced.reason)
+        return VerificationCliResult(
+            artifact_ref=verification_ref(root), status=status, reason=sliced.reason
+        )
     return _error_result(sliced.meta, status, sliced.reason)
 
 
@@ -274,9 +287,9 @@ def _run_engine_verify(
 
 
 def verify_ledger_artifact(
-    artifact_ref: ArtifactRef, index: KnowledgeGraphIndex, options: VerificationCliOptions
+    artifact_ref: VerificationRoot, index: KnowledgeGraphIndex, options: VerificationCliOptions
 ) -> VerificationCliResult:
-    """Verifies a committed Lean contribution from ``index`` using ``verification``."""
+    """Verifies a committed or unsigned Lean contribution against ``index``."""
     t0 = monotonic()
     deadline = t0 + options.total_timeout_seconds
     built = build_verification_request(artifact_ref, index, deadline_monotonic=deadline)
