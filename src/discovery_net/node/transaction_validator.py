@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import IntEnum
+from graphlib import CycleError, TopologicalSorter
 
 from discovery_net.knowledge_graph import (
     ACYCLIC_RELATION_KINDS,
@@ -269,7 +270,7 @@ def _validate_lean_references(
 
 
 def _has_same_tx_lean_cycle(included_contributions: dict[ArtifactRef, Contribution]) -> bool:
-    adjacency: dict[ArtifactRef, tuple[ArtifactRef, ...]] = {}
+    sorter: TopologicalSorter[ArtifactRef] = TopologicalSorter()
     for reference, contribution in included_contributions.items():
         spec = contribution.lean
         if spec is None:
@@ -284,23 +285,13 @@ def _has_same_tx_lean_cycle(included_contributions: dict[ArtifactRef, Contributi
             if ref in included_contributions
         )
         if neighbors:
-            adjacency[reference] = neighbors
+            sorter.add(reference, *neighbors)
 
-    # 0 = unvisited, 1 = visiting, 2 = visited
-    state: dict[ArtifactRef, int] = {}
-
-    def dfs(node: ArtifactRef) -> bool:
-        state[node] = 1
-        for neighbor in adjacency.get(node, ()):
-            neighbor_state = state.get(neighbor, 0)
-            if neighbor_state == 1:
-                return True
-            if neighbor_state == 0 and dfs(neighbor):
-                return True
-        state[node] = 2
-        return False
-
-    return any(state.get(node, 0) == 0 and dfs(node) for node in adjacency)
+    try:
+        sorter.prepare()
+    except CycleError:
+        return True
+    return False
 
 
 def _creates_acyclic_relation_cycle(
