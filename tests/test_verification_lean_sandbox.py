@@ -77,6 +77,7 @@ from discovery_net.verification.models import (
     Rejected,
     Source,
 )
+from tests.lean_test_support import LEAN_436_BIN as _LEAN_436_BIN
 
 _TOOLCHAIN = "v4.36.0"
 _FAKE_OLEAN = OLEAN_MAGIC + b"\x00" * 27
@@ -88,27 +89,6 @@ def _budget(seconds: float = 60.0) -> Budget:
     return Budget(Limits(work=100_000, transient_bytes=128 * 1024 * 1024, seconds=seconds))
 
 
-def _find_lean_436() -> str | None:
-    """Elan-safe pinned Lean 4.36.0 detector (never invokes ~/.elan/bin/lean)."""
-    candidates: list[Path] = []
-    env_bin = os.environ.get("DISCOVERY_NET_LEAN_436")
-    if env_bin:
-        candidates.append(Path(env_bin))
-    candidates.append(
-        Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.36.0" / "bin" / "lean"
-    )
-    which_bin = shutil.which("lean")
-    if which_bin and ".elan/bin" not in which_bin and Path(which_bin).resolve().name != "elan":
-        candidates.append(Path(which_bin))
-    for cand in candidates:
-        if not cand.is_file():
-            continue
-        res = subprocess.run([str(cand), "--version"], capture_output=True, text=True, check=False)
-        if res.returncode == 0 and "4.36.0" in res.stdout:
-            return str(cand)
-    return None
-
-
 def _has_active_cgroup_root() -> bool:
     raw = os.environ.get("DISCOVERY_NET_CGROUP_ROOT", "").strip()
     if not raw:
@@ -117,7 +97,6 @@ def _has_active_cgroup_root() -> bool:
     return root.is_dir() and (root / "cgroup.controllers").is_file()
 
 
-_LEAN_436_BIN = _find_lean_436()
 _HAS_MACOS_LIVE = (
     sys.platform == "darwin"
     and _LEAN_436_BIN is not None

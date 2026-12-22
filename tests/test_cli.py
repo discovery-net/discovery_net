@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
-import shutil
 import subprocess
 import sys
 import time
@@ -94,40 +92,14 @@ from discovery_net.verification.lean import LeanArtifactChecker, LeanCheckerConf
 from discovery_net.verification.models import Axiom, Checked, Incomplete, Rejected
 from discovery_net.verification.storage import DiskCheckStore, MemoryCheckStore
 from discovery_net.wire import artifact_ref, encode_transaction, sign_artifact, sign_transaction
+from tests.lean_test_support import LEAN_436_BIN as _LEAN_436_BIN
+from tests.lean_test_support import requires_lean_436
 
 PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 TRANSACTION_HASH = "A" * 64
 PARENT_REF = ArtifactRef("bafkreiheoeszncz3oecj7pciali6ictr5ijvtxwpvowpoczulcadpvh7bq")
 OTHER_REF = ArtifactRef("bafkreickvwi5x3dzjh5ap7qa5onmiusawgdigfdufxph4v5ubzgku2aymm")
-_LEAN_VERSION_RE = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)")
-
-
-def _resolve_lean_436() -> tuple[str, str] | None:
-    """Finds a pinned Lean 4.36.0 executable without invoking ``~/.elan/bin/lean``."""
-    candidates: list[Path] = []
-    env_bin = os.environ.get("DISCOVERY_NET_LEAN_436")
-    if env_bin:
-        candidates.append(Path(env_bin))
-    candidates.append(
-        Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.36.0" / "bin" / "lean"
-    )
-    which_bin = shutil.which("lean")
-    if which_bin and ".elan/bin" not in which_bin and Path(which_bin).resolve().name != "elan":
-        candidates.append(Path(which_bin))
-    for cand in candidates:
-        if not cand.is_file():
-            continue
-        res = subprocess.run([str(cand), "--version"], capture_output=True, text=True, check=False)
-        match = _LEAN_VERSION_RE.search(res.stdout) if res.returncode == 0 else None
-        if match is not None and match.group(1) == "4.36.0":
-            return str(cand), f"leanprover/lean4:v{match.group(1)}"
-    return None
-
-
-_LEAN_436 = _resolve_lean_436()
-requires_lean_436 = pytest.mark.skipif(
-    _LEAN_436 is None, reason="Pinned Lean 4.36.0 executable is not installed"
-)
+_LEAN_436 = (_LEAN_436_BIN, "leanprover/lean4:v4.36.0") if _LEAN_436_BIN is not None else None
 
 
 class _FakeChecker:
@@ -756,14 +728,15 @@ def test_mathlib_statement_and_proof_on_existing_ledger_format(
     root = os.environ.get("DISCOVERY_NET_TEST_MATHLIB")
     if not root:
         pytest.skip("set DISCOVERY_NET_TEST_MATHLIB to the pinned checkout for kernel replay")
+    if _LEAN_436 is None:
+        pytest.skip("Pinned Lean 4.36.0 executable is not installed")
     ledger_path = _save_entries(tmp_path / "mathlib.sqlite", (statement, proof))
     ref = artifact_ref(proof.transaction.envelopes[0])
-    lean_args = (f"--lean-binary={_LEAN_436[0]}",) if _LEAN_436 is not None else ()
     args = (
         "verify",
         "--require-verified",
         f"--ledger-path={ledger_path}",
-        *lean_args,
+        f"--lean-binary={_LEAN_436[0]}",
         f"--mathlib-root={root}",
         ref,
     )
