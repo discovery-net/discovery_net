@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.serialization import (
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
     VerificationCliResult,
+    _checker_cache_dir,
     _EngineRunConfig,
     _open_store,
     _run_engine_verify,
@@ -736,6 +737,11 @@ def test_draft_rejects_ambiguous_entrypoint_and_missing_or_invalid_references(
     assert f"--lean-dependency {PARENT_REF}" in capsys.readouterr().err
     assert main((*linked, "--lean-assumption", ref, "--lean-toolchain=other")) == 1
     assert "does not match" in capsys.readouterr().err
+
+
+def test_undecodable_cache_home_disables_default_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", "/cache/\udcff")
+    assert _checker_cache_dir() is None
 
 
 @pytest.mark.parametrize("use_checker_cache", [False, True])

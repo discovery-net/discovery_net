@@ -64,11 +64,13 @@ _MIN_CACHE_BUNDLE_MULTIPLIER: Final[int] = 4
 def _checker_cache_dir() -> Path | None:
     """Returns the per-user checker location without creating any directories."""
     base = Path(os.environ.get("XDG_CACHE_HOME", ""))
-    if not base.is_absolute():
-        try:
+    try:
+        if not base.is_absolute():
             base = Path.home() / ".cache"
-        except (RuntimeError, KeyError):
-            return None
+        # POSIX environment variables may contain bytes the checker config cannot encode.
+        str(base).encode("utf-8")
+    except (RuntimeError, KeyError, UnicodeEncodeError):
+        return None
     return base / "discovery-net" / "checker" if base.is_absolute() else None
 
 
