@@ -303,7 +303,7 @@ def _submit(arguments: argparse.Namespace) -> int:
         _SubmissionOutput(
             artifact_refs=receipt.artifact_refs,
             transaction_hash=receipt.transaction_hash,
-            check_tx_code=receipt.check_tx_code,
+            check_tx_code=receipt.check_tx.code,
             accepted_for_broadcast=receipt.accepted,
         )
     )

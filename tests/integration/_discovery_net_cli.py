@@ -32,7 +32,7 @@ _CLI_TIMEOUT_SECONDS = 15
 
 
 class _SubmissionOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
     artifact_refs: tuple[StrictStr, ...]
     transaction_hash: StrictStr

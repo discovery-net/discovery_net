@@ -71,6 +71,7 @@ from discovery_net.submission import (
     IncomingRelation,
     OutgoingRelation,
     SubmissionReceipt,
+    TxOutcome,
 )
 from discovery_net.verification import (
     AssessmentStatus,
@@ -227,7 +228,7 @@ def test_cli_returns_failure_when_check_tx_rejects_the_contribution(
     submitter.submit_contribution.return_value = SubmissionReceipt(
         artifact_refs=(ArtifactRef("bafy-rejected"),),
         transaction_hash=TRANSACTION_HASH,
-        check_tx_code=2,
+        check_tx=TxOutcome(code=2),
     )
     args = (
         "submit",
@@ -258,7 +259,7 @@ def test_cli_submits_a_post_hoc_relation_between_existing_contributions(
     submitter.submit_relation.return_value = SubmissionReceipt(
         artifact_refs=(ArtifactRef("bafy-relation"),),
         transaction_hash=TRANSACTION_HASH,
-        check_tx_code=0,
+        check_tx=TxOutcome(code=0),
     )
     args = (
         "submit",
@@ -1473,7 +1474,7 @@ def _mock_submitter(ref_id: str, check_tx_code: int) -> MagicMock:
     submitter.submit_contribution.return_value = SubmissionReceipt(
         artifact_refs=(ArtifactRef(ref_id),),
         transaction_hash=TRANSACTION_HASH,
-        check_tx_code=check_tx_code,
+        check_tx=TxOutcome(code=check_tx_code),
     )
     return submitter
 
