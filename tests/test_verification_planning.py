@@ -961,7 +961,7 @@ def test_unclosed_comment_checks_deadline_after_exact_work_batch() -> None:
 
     budget = ExpiringBudget(Limits.default(seconds=1.0), _clock=clock)
     with pytest.raises(BudgetExceeded) as exc_info:
-        extract_imports(Source("Main.lean", b"/-" * 32), budget=budget)
+        extract_imports(Source("Main.lean", b"/- " * 32), budget=budget)
     assert exc_info.value.cause == "deadline"
 
 
