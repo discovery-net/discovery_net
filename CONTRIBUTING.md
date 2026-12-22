@@ -40,7 +40,7 @@ Use **3 orthogonal axes**, aiming for **2–3 labels per issue**. Avoid creating
 | Axis | Labels | Rule |
 |---|---|---|
 | **Kind** | `bug`, `enhancement`, `refactor`, `rfc`, `documentation`, `question` | Choose **one**. |
-| **Area** | `area:protocol` *(wire, schemas, grammar)*, `area:consensus` *(node, ABCI, storage, governance)*, `area:verification` *(Lean 4, Mathlib, sandbox)*, `area:graph` *(indexing, truth propagation, queries, GraphQL, CLI)*, `area:inspector` *(UI, HTTP server, demo)*, `area:packaging` *(PyPI, CI, localnet, releases)* | Choose **one** primary area when routing helps. |
+| **Area** | `area:protocol` *(wire, schemas, grammar)*, `area:consensus` *(node, ABCI, storage, governance)*, `area:verification` *(Lean 4, Mathlib, sandbox)*, `area:graph` *(indexing, truth propagation, queries, GraphQL, CLI)*, `area:inspector` *(UI, HTTP server, demo)*, `area:packaging` *(PyPI, CI, Docker, releases)* | Choose **one** primary area when routing helps. |
 | **Priority** | `priority:P0`, `priority:P1`, `priority:P2`, `priority:P3` | Choose **one** on triaged bugs and committed work. |
 | **Modifiers** *(sparse)* | `security`, `breaking-change`, `good first issue`, `help wanted`, `duplicate`, `invalid`, `wontfix` | Apply only when true. |
 

@@ -25,23 +25,24 @@ pip install 'discovery-net[tui]'
 
 Pure-Python commands (`discovery-net`, `discovery-inspector`, the Python SDK, and local Strawberry GraphQL queries) work directly after `pip install`. Running a local validator node also requires Docker (below) or a `cometbft` v0.40 binary.
 
-Run `discovery-inspector --demo` for a local example without starting a node. To follow the Docker walkthrough below, check out the matching release first. The Docker files live in the repository.
+Run `discovery-inspector --demo` for a local example without starting a node. Use the same checkout for the CLI and Docker files. The commands below include changes since v0.3.0.
 
 ```bash
-git clone --branch v0.3.0 --depth 1 https://github.com/discovery-net/discovery_net.git
+git clone --depth 1 https://github.com/discovery-net/discovery_net.git
 cd discovery_net
+python -m pip install -e .
 ```
 
 ### Keeping learned peers across restarts
 
-Discovery Net’s build of CometBFT v0.40.0 waits for the final address book write during graceful shutdown. The original v0.3.0 tag predates this fix. From a checkout containing `localnet/cometbft/build.sh`, choose the build for your node.
+Discovery Net’s build of CometBFT v0.40.0 waits for the final address book write during graceful shutdown. The original v0.3.0 tag predates this fix. Choose the build for your node from the current checkout.
 
-- **Docker** — Run `bash localnet/localnet.sh build` and recreate your containers with their existing data directories.
-- **Native** — With Go 1.25, run `localnet/cometbft/build.sh ./cometbft` and pass `--cometbft-binary "$PWD/cometbft"` to `discovery-cometbft`.
+- **Docker** — Run `docker build -f deploy/docker/Dockerfile -t discovery-net-node:local .` and recreate your containers with their existing data directories.
+- **Native** — With Go 1.25, run `build/cometbft/build.sh ./cometbft` and pass `--cometbft-binary "$PWD/cometbft"` to `discovery-cometbft`.
 
 ## Quick start with `discovery-net init`
 
-From a repository checkout with Docker available, run the interactive setup wizard (requires `pip install 'discovery-net[tui]'`):
+From a repository checkout with Docker available, run the interactive setup wizard (requires `python -m pip install -e '.[tui]'`):
 
 ```bash
 discovery-net init
@@ -70,190 +71,52 @@ Supported `--taxonomy` values are `none`, `arxiv`, `msc2020-l1`, `msc2020-l2`, a
 
 ## Start a new one-validator network
 
-Build the node image and prepare local directories:
+Run the CLI from the checkout with Docker Compose v2 available. For a new chain, choose an unused chain ID and a fresh data directory. This starts one validator with RPC on loopback and an internal Docker P2P network.
 
 ```bash
-docker build \
-  -t discovery-net-node:local \
-  -f localnet/Dockerfile \
-  .
-
-ROOT="$(pwd)/run/discovery-demo-v030"
-mkdir -p \
-  "$ROOT/node-a/cometbft-data" \
-  "$ROOT/node-a/ledger-data"
+ROOT="$PWD/run/demo"
+discovery-net init --yes --chain-id demo --moniker node-a --data-dir "$ROOT"
+curl -fsS http://127.0.0.1:26657/status
 ```
 
-Create the validator home and export its public descriptor:
-
-```bash
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  --mount "type=bind,source=$ROOT,target=/work" \
-  discovery-net-node:local \
-  discovery-network initialize-validator \
-  --home /work/node-a/cometbft-data/cometbft
-
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  --mount "type=bind,source=$ROOT,target=/work" \
-  discovery-net-node:local \
-  discovery-network export-validator \
-  --home /work/node-a/cometbft-data/cometbft \
-  --output /work/validator-a.json \
-  --name validator-a
-```
-
-Create and install genesis:
-
-```bash
-CHAIN_ID="discovery-local-v030"
-
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  --mount "type=bind,source=$ROOT,target=/work" \
-  discovery-net-node:local \
-  discovery-network create-genesis \
-  --output /work/genesis.json \
-  --chain-id "$CHAIN_ID" \
-  --genesis-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  --validator /work/validator-a.json
-
-GENESIS_SHA256="$(shasum -a 256 "$ROOT/genesis.json" | awk '{print $1}')"
-
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  --mount "type=bind,source=$ROOT,target=/work" \
-  discovery-net-node:local \
-  discovery-network install-genesis \
-  --home /work/node-a/cometbft-data/cometbft \
-  --genesis /work/genesis.json \
-  --chain-id "$CHAIN_ID" \
-  --genesis-sha256 "$GENESIS_SHA256"
-```
-
-Create the local P2P transport:
-
-```bash
-docker network create --internal discovery-net-p2p-v030
-```
-
-Create `$ROOT/node-a.env`:
-
-```bash
-cat > "$ROOT/node-a.env" <<EOF
-COMPOSE_PROJECT_NAME=discovery-node-a-v030
-DISCOVERY_NET_IMAGE=discovery-net-node:local
-DISCOVERY_NET_UID=$(id -u)
-DISCOVERY_NET_GID=$(id -g)
-
-NODE_NAME=node-a
-CHAIN_ID=$CHAIN_ID
-GENESIS_FILE=$ROOT/genesis.json
-GENESIS_SHA256=$GENESIS_SHA256
-
-COMETBFT_DATA_DIRECTORY=$ROOT/node-a/cometbft-data
-LEDGER_DATA_DIRECTORY=$ROOT/node-a/ledger-data
-
-P2P_NETWORK=discovery-net-p2p-v030
-P2P_ALIAS=node-a
-PERSISTENT_PEERS=
-
-RPC_PORT=26657
-EOF
-```
-
-Start the node:
-
-```bash
-docker compose \
-  --env-file "$ROOT/node-a.env" \
-  -f localnet/compose.yaml \
-  up -d
-```
-
-Verify it:
-
-```bash
-curl http://127.0.0.1:26657/status
-```
-
-Get its node ID for future peers:
-
-```bash
-docker compose \
-  --env-file "$ROOT/node-a.env" \
-  -f localnet/compose.yaml \
-  exec -T cometbft \
-  cometbft show-node-id \
-  --home /var/lib/discovery-net/cometbft
-```
-
-For multiple genesis validators, each operator runs `initialize-validator` and `export-validator`. Include every resulting descriptor in the single `create-genesis` command.
+`init` builds the node image if missing. It writes `chain-setup.json`, `genesis.json` and `node-a.env` under `$ROOT`. Keep the validator home private. For a multi-validator genesis, each operator should run `discovery-network initialize-validator` and `export-validator`, then combine the public descriptors in a single `create-genesis` invocation and install that genesis on each validator.
 
 ## Join an existing network
 
-Obtain these values from the network operator:
+The following example adds a non-voting peer to the demo on the same Docker host. It reads the peer ID and expected digest from the validator you just started.
 
 ```bash
-CHAIN_ID="discovery-local-v030"
-GENESIS_FILE="/absolute/path/to/genesis.json"
-GENESIS_SHA256="<trusted-sha256>"
-BOOTSTRAP_PEER="<node-id>@node-a:26656"
-P2P_NETWORK="discovery-net-p2p-v030"
+NODE_ID=$(curl -fsS http://127.0.0.1:26657/status | \
+  python -c 'import json, sys; print(json.load(sys.stdin)["result"]["node_info"]["id"])')
+DIGEST=$(sed -n 's/^GENESIS_SHA256=//p' "$ROOT/node-a.env")
+
+discovery-net join --chain-id demo --moniker node-b --data-dir "$ROOT" \
+  --peer "$NODE_ID@node-a:26656" --genesis "$ROOT/genesis.json" \
+  --genesis-sha256 "$DIGEST" --rpc-port 26667
+
+curl -fsS http://127.0.0.1:26667/status
+curl -fsS http://127.0.0.1:26667/net_info
 ```
 
-The bootstrap hostname, such as `node-a`, must be reachable through the specified Docker network.
+For another operator's chain, obtain the chain ID, genesis document, expected SHA-256 and peer address through a trusted channel. Keep the genesis file at the supplied path for future starts. Use `--p2p-network NAME` if the operator uses a custom Docker network. Choose a unique moniker and a free RPC port.
 
-Prepare the joining node:
+The launcher creates persistent node keys. Contributor signing keys are separate. A successful command means the local RPC reports the expected chain. Check the peer list, block height and `catching_up` in the RPC responses to confirm synchronization.
+
+For a remote peer, use `--egress` with a dedicated Docker network and a reachable peer address. Use `--advertise HOST` when the remote address book requires a routable host. This allows outbound connections without publishing a P2P port. The [GCP deployment](deploy/gcp/single-node/README.md) documents inbound peer access and IP allowlisting.
+
+## Manage an existing node
+
+Use the node's saved environment file with Docker Compose. This also works with files written by the former shell script. Keep the original paths, project name, image and network. Before switching the Compose file path, stop the old stack using its original checkout. Unset exported Compose settings that could override the saved values when running Compose directly.
 
 ```bash
-ROOT="$(pwd)/run/discovery-demo-v030"
-
-mkdir -p \
-  "$ROOT/node-b/cometbft-data" \
-  "$ROOT/node-b/ledger-data"
+docker compose --env-file "$ROOT/node-b.env" -f deploy/docker/compose.yaml logs --tail 50
+docker compose --env-file "$ROOT/node-b.env" -f deploy/docker/compose.yaml down
+docker compose --env-file "$ROOT/node-b.env" -f deploy/docker/compose.yaml up -d
 ```
 
-Create `$ROOT/node-b.env`:
+Restart a peer with `up -d`. The `join` command refuses an existing node directory, environment file or Compose project.
 
-```bash
-cat > "$ROOT/node-b.env" <<EOF
-COMPOSE_PROJECT_NAME=discovery-node-b-v030
-DISCOVERY_NET_IMAGE=discovery-net-node:local
-DISCOVERY_NET_UID=$(id -u)
-DISCOVERY_NET_GID=$(id -g)
-
-NODE_NAME=node-b
-CHAIN_ID=$CHAIN_ID
-GENESIS_FILE=$GENESIS_FILE
-GENESIS_SHA256=$GENESIS_SHA256
-
-COMETBFT_DATA_DIRECTORY=$ROOT/node-b/cometbft-data
-LEDGER_DATA_DIRECTORY=$ROOT/node-b/ledger-data
-
-P2P_NETWORK=$P2P_NETWORK
-P2P_ALIAS=node-b
-PERSISTENT_PEERS=$BOOTSTRAP_PEER
-
-RPC_PORT=26667
-EOF
-```
-
-Start and verify it:
-
-```bash
-docker compose \
-  --env-file "$ROOT/node-b.env" \
-  -f localnet/compose.yaml \
-  up -d
-
-curl http://127.0.0.1:26667/status
-```
-
-The joining node needs no validator initialization. On its first start, the launcher creates a persistent node identity, verifies the supplied genesis, connects to the bootstrap peer, and synchronizes the chain.
-
-This Docker workflow currently supports peers sharing a Docker host and external Docker P2P network. Connecting nodes on different physical machines still needs a deliberate P2P port exposure or gateway increment. A node that dials a cloud peer from behind NAT can still join as an outbound-only leaf with `localnet.sh join ... --advertise <public IP>` (`P2P_ADVERTISED` in the env file), because a peer with a strict address book rejects an advertised Docker alias it cannot resolve.
+When migrating automation, use `--data-dir` for the former `--root` and `--moniker` for the node name. Use a fresh directory for a new chain. To use a custom build for new nodes, tag it as `discovery-net-node:local`. For individual seed pack IDs, use `discovery-net seed` after setup.
 
 ## Contributing
 

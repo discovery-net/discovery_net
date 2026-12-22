@@ -1,7 +1,7 @@
 """Dependency-inversion seam and shared result types for ``discovery_net.setup``.
 
 Defines ``SetupError``, ``ChainProvisioner`` for chain runtime provisioning
-(Docker localnet, test fakes), plus structured progress and partial-failure
+(Docker Compose, test fakes), plus structured progress and partial-failure
 state types.
 """
 

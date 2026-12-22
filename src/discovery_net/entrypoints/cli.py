@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints._cli_parser import build_argument_parser
 from discovery_net.entrypoints._init import run_init
+from discovery_net.entrypoints._join import run_join
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
     verify_ledger_artifact,
@@ -177,6 +178,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     if parsed.command == "init":
         return run_init(parsed)
     try:
+        if parsed.command == "join":
+            return run_join(parsed)
         if parsed.command == "submit":
             return _submit(parsed)
         if parsed.command == "query":

@@ -33,7 +33,7 @@ from discovery_net.setup.preflight import probe_environment
 from discovery_net.setup.runner import ProvisionOptions, ProvisionOutcome, provision_chain
 from discovery_net.setup.spec import (
     ChainSetupSpec,
-    DockerLocalnetBackend,
+    DockerBackend,
     InspectorSpec,
     KeyPolicy,
     SeedingSpec,
@@ -165,7 +165,7 @@ def _add_source_and_backend_args(init: argparse.ArgumentParser) -> None:
     init.add_argument("--chain-id", help="chain ID (<= 50 chars)")
     init.add_argument("--moniker", help="validator node moniker")
     init.add_argument("--data-dir", type=Path, help="directory for chain state and config")
-    init.add_argument("--compose-file", type=Path, help="override path to localnet/compose.yaml")
+    init.add_argument("--compose-file", type=Path, help="override deploy/docker/compose.yaml")
     init.add_argument("--rpc-port", type=int, help="host TCP port for CometBFT RPC")
 
 
@@ -318,9 +318,7 @@ def _build_spec_from_options(options: _InitCliOptions) -> ChainSetupSpec:
         moniker = ov.moniker if ov.moniker is not None else "node-a"
         raw_dir = ov.data_dir if ov.data_dir is not None else Path.cwd() / "run" / chain_id
         spec = ChainSetupSpec(chain_id=chain_id, moniker=moniker, data_dir=raw_dir.resolve())
-    backend = (
-        DockerLocalnetBackend(rpc_port=ov.rpc_port) if ov.rpc_port is not None else spec.backend
-    )
+    backend = DockerBackend(rpc_port=ov.rpc_port) if ov.rpc_port is not None else spec.backend
     insp_host = ov.inspector_host if ov.inspector_host is not None else spec.inspector.listen_host
     insp_port = ov.inspector_port if ov.inspector_port is not None else spec.inspector.listen_port
     return ChainSetupSpec(

@@ -12,11 +12,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from discovery_net.setup.docker_localnet import (
-    DockerLocalnetProvisioner,
+from discovery_net.setup.docker import (
+    DockerProvisioner,
     _ensure_p2p_network,
     compose_down_command,
-    render_compose_env,
+    compose_environment,
 )
 from discovery_net.setup.intent import SeedIntent
 from discovery_net.setup.interfaces import (
@@ -302,40 +302,38 @@ def test_multi_chain_compose_env_is_distinct_and_absolute(tmp_path: Path) -> Non
         data_dir=tmp_path / "b",
         backend=DockerLocalnetBackend(rpc_port=26667),
     )
-    env_a = render_compose_env(
+    env_a = compose_environment(
         spec_a,
         genesis_path=spec_a.data_dir / "genesis.json",
         genesis_sha256="1" * 64,
         uid=1000,
         gid=1000,
     )
-    env_b = render_compose_env(
+    env_b = compose_environment(
         spec_b,
         genesis_path=spec_b.data_dir / "genesis.json",
         genesis_sha256="2" * 64,
         uid=1000,
         gid=1000,
     )
-    parsed_a = dict(line.split("=", 1) for line in env_a.splitlines() if "=" in line)
-    parsed_b = dict(line.split("=", 1) for line in env_b.splitlines() if "=" in line)
-    assert parsed_a["COMPOSE_PROJECT_NAME"] != parsed_b["COMPOSE_PROJECT_NAME"]
-    assert parsed_a["P2P_NETWORK"] != parsed_b["P2P_NETWORK"]
-    assert parsed_a["DISCOVERY_NET_IMAGE"] == "discovery-net-node:local"
-    assert Path(parsed_a["GENESIS_FILE"]).is_absolute()
-    assert Path(parsed_a["LEDGER_DATA_DIRECTORY"]).is_absolute()
-    assert Path(parsed_a["COMETBFT_DATA_DIRECTORY"]).is_absolute()
+    assert env_a["COMPOSE_PROJECT_NAME"] != env_b["COMPOSE_PROJECT_NAME"]
+    assert env_a["P2P_NETWORK"] != env_b["P2P_NETWORK"]
+    assert env_a["DISCOVERY_NET_IMAGE"] == "discovery-net-node:local"
+    assert Path(env_a["GENESIS_FILE"]).is_absolute()
+    assert Path(env_a["LEDGER_DATA_DIRECTORY"]).is_absolute()
+    assert Path(env_a["COMETBFT_DATA_DIRECTORY"]).is_absolute()
 
 
 def test_docker_provisioner_check_ready_and_p2p_internal_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spec = ChainSetupSpec(chain_id="chain-alpha", data_dir=tmp_path / "a")
-    prov = DockerLocalnetProvisioner(compose_file=tmp_path / "missing.yaml")
+    prov = DockerProvisioner(compose_file=tmp_path / "missing.yaml")
     issues = prov.check_ready(spec, ready_env())
     assert any("compose.yaml" in msg for msg in issues)
 
     monkeypatch.setattr(
-        "discovery_net.setup.docker_localnet.subprocess.run",
+        "discovery_net.setup.docker.subprocess.run",
         lambda *_a, **_kw: _completed(0, stdout="false\n"),
     )
     with pytest.raises(SetupError, match=r"Internal=false.*Internal=true"):
@@ -351,7 +349,7 @@ def test_setup_package_lazy_exports_and_dir() -> None:
         setup_pkg.__getattr__("does_not_exist_symbol")
 
 
-def test_docker_localnet_provisioner_provision_happy_path_mocked(
+def test_docker_provisioner_provision_happy_path_mocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data_dir = tmp_path / "local-1"
@@ -371,14 +369,14 @@ def test_docker_localnet_provisioner_provision_happy_path_mocked(
             (data_dir / "genesis.json").write_text('{"chain_id":"local-1"}\n', encoding="utf-8")
         return _completed(0)
 
-    monkeypatch.setattr("discovery_net.setup.docker_localnet.subprocess.run", _fake_run)
+    monkeypatch.setattr("discovery_net.setup.docker.subprocess.run", _fake_run)
     monkeypatch.setattr(
-        "discovery_net.setup.docker_localnet.CometBFTRPCClient.fetch_chain_id",
+        "discovery_net.setup.docker.CometBFTRPCClient.fetch_chain_id",
         lambda _self: "local-1",
     )
 
     progress: list[str] = []
-    chain = DockerLocalnetProvisioner(compose_file=COMPOSE_FILE).provision(
+    chain = DockerProvisioner(compose_file=COMPOSE_FILE).provision(
         spec, on_progress=progress.append
     )
     assert chain.chain_id == "local-1"
@@ -390,7 +388,7 @@ def test_docker_localnet_provisioner_provision_happy_path_mocked(
     assert progress
 
 
-def test_docker_localnet_provisioner_mid_formation_failure_recovers_state(
+def test_docker_provisioner_mid_formation_failure_recovers_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mid_dir = tmp_path / "mid-fail"
@@ -401,9 +399,9 @@ def test_docker_localnet_provisioner_mid_formation_failure_recovers_state(
             return _completed(1, stderr="container boom")
         return _completed(0)
 
-    monkeypatch.setattr("discovery_net.setup.docker_localnet.subprocess.run", _fail_formation)
+    monkeypatch.setattr("discovery_net.setup.docker.subprocess.run", _fail_formation)
     with pytest.raises(ProvisioningInterruptedError, match="container boom") as mid_exc:
-        DockerLocalnetProvisioner(compose_file=COMPOSE_FILE).provision(mid_spec)
+        DockerProvisioner(compose_file=COMPOSE_FILE).provision(mid_spec)
     assert mid_exc.value.interrupted is False
     assert mid_exc.value.state.data_dir == mid_dir.resolve()
     assert mid_exc.value.state.compose_file == COMPOSE_FILE.resolve()
@@ -411,7 +409,7 @@ def test_docker_localnet_provisioner_mid_formation_failure_recovers_state(
     assert mid_exc.value.state.stop_command is None
 
 
-def test_docker_localnet_provisioner_rpc_mismatch_sets_stop_command(
+def test_docker_provisioner_rpc_mismatch_sets_stop_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rpc_dir = tmp_path / "rpc-fail"
@@ -424,13 +422,13 @@ def test_docker_localnet_provisioner_rpc_mismatch_sets_stop_command(
             (rpc_dir / "genesis.json").write_text('{"chain_id":"rpc-fail"}\n', encoding="utf-8")
         return _completed(0)
 
-    monkeypatch.setattr("discovery_net.setup.docker_localnet.subprocess.run", _succeed_until_rpc)
+    monkeypatch.setattr("discovery_net.setup.docker.subprocess.run", _succeed_until_rpc)
     monkeypatch.setattr(
-        "discovery_net.setup.docker_localnet.CometBFTRPCClient.fetch_chain_id",
+        "discovery_net.setup.docker.CometBFTRPCClient.fetch_chain_id",
         lambda _self: "wrong-chain",
     )
     with pytest.raises(ProvisioningInterruptedError, match="wrong-chain") as rpc_exc:
-        DockerLocalnetProvisioner(compose_file=COMPOSE_FILE).provision(rpc_spec)
+        DockerProvisioner(compose_file=COMPOSE_FILE).provision(rpc_spec)
     assert rpc_exc.value.interrupted is False
     assert rpc_exc.value.state.containers_started is True
     assert rpc_exc.value.state.env_file == (rpc_dir / "node-a.env").resolve()

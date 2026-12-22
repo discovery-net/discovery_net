@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -346,30 +345,5 @@ def test_init_partial_failure_resume_accepts_license_and_uses_stop_command(
 def test_preflight_probe_and_ports() -> None:
     report = probe_environment(start_dir=REPO_ROOT)
     assert report.packs_dir == PACKS_ROOT.resolve()
-    assert report.compose_file == (REPO_ROOT / "localnet" / "compose.yaml").resolve()
+    assert report.compose_file == (REPO_ROOT / "deploy" / "docker" / "compose.yaml").resolve()
     assert is_port_available("127.0.0.1", find_available_port(41234)) is True
-
-
-@pytest.mark.docker
-@pytest.mark.skipif(
-    os.environ.get("DISCOVERY_NET_RUN_DOCKER_TESTS") != "1",
-    reason="live Docker smoke test requires DISCOVERY_NET_RUN_DOCKER_TESTS=1",
-)
-def test_init_live_docker_localnet_smoke(tmp_path: Path) -> None:
-    data_dir = tmp_path / "smoke-chain"
-    code = main(
-        [
-            "init",
-            "--chain-id",
-            "init-smoke-1",
-            "--data-dir",
-            str(data_dir),
-            "--packs-dir",
-            str(PACKS_ROOT),
-            "--taxonomy",
-            "arxiv",
-            "--yes",
-        ]
-    )
-    assert code == 0
-    assert (data_dir / "chain-setup.json").is_file()

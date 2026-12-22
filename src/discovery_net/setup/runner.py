@@ -22,7 +22,6 @@ from discovery_net.seeding import (
     discover_seed_catalog,
     load_seed_packs,
 )
-from discovery_net.setup.docker_localnet import DockerLocalnetProvisioner
 from discovery_net.setup.intent import resolve_seed_intent
 from discovery_net.setup.interfaces import (
     ChainProvisioner,
@@ -170,7 +169,9 @@ def _prepare_provisioner(
     provisioner: ChainProvisioner | None,
     env: EnvironmentReport | None,
 ) -> ChainProvisioner:
-    _emit_event(opts, ProvisionPhase.PREFLIGHT, "Checking Docker localnet prerequisites...")
+    from discovery_net.setup.docker import DockerProvisioner
+
+    _emit_event(opts, ProvisionPhase.PREFLIGHT, "Checking Docker Compose prerequisites...")
     report = (
         env
         if env is not None
@@ -184,7 +185,7 @@ def _prepare_provisioner(
     active = (
         provisioner
         if provisioner is not None
-        else DockerLocalnetProvisioner(compose_file=opts.compose_file or report.compose_file)
+        else DockerProvisioner(compose_file=opts.compose_file or report.compose_file)
     )
     issues = active.check_ready(spec, report)
     if issues:

@@ -17,7 +17,7 @@ from discovery_net.node import ArtifactLedgerSnapshot, SQLiteArtifactLedgerStore
 from tests.integration._cometbft_rpc_client import CometBFTRPCClient
 
 _ROOT = Path(__file__).resolve().parents[2]
-_COMPOSE_FILE = _ROOT / "localnet" / "compose.yaml"
+_COMPOSE_FILE = _ROOT / "deploy" / "docker" / "compose.yaml"
 _STARTUP_TIMEOUT_SECONDS = 30
 _PEER_DISCOVERY_TIMEOUT_SECONDS = 45
 
@@ -193,7 +193,7 @@ def build_image(image: str) -> None:
             "--tag",
             image,
             "--file",
-            str(_ROOT / "localnet" / "Dockerfile"),
+            str(_ROOT / "deploy" / "docker" / "Dockerfile"),
             str(_ROOT),
         )
     )
@@ -253,14 +253,13 @@ def wait_for_matching_entries(nodes: tuple[DockerNode, ...], minimum_entries: in
     """Wait until every supplied node has the same committed artifact history."""
     deadline = time.monotonic() + _STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        snapshots = tuple(node.snapshot() for node in nodes)
-        if all(snapshot is not None for snapshot in snapshots):
-            present = cast(tuple[ArtifactLedgerSnapshot, ...], snapshots)
-            if (
-                all(len(snapshot.entries) >= minimum_entries for snapshot in present)
-                and len({snapshot.entries for snapshot in present}) == 1
-            ):
-                return
+        histories = [s.entries for node in nodes if (s := node.snapshot()) is not None]
+        if (
+            len(histories) == len(nodes)
+            and all(len(entries) >= minimum_entries for entries in histories)
+            and len(set(histories)) == 1
+        ):
+            return
         time.sleep(0.1)
     diagnostics = "\n".join(f"{node.project}:\n{node.logs()}" for node in nodes)
     raise AssertionError(f"Docker nodes did not converge\n{diagnostics}")

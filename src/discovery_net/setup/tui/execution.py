@@ -59,7 +59,7 @@ class ExecutionPane(Vertical):
         self._failed_phase = None
         self._logs = []
         self.query_one("#exec-title", Static).update(
-            "SAVING CONFIG" if dry_run else "PROVISIONING LOCALNET CHAIN"
+            "SAVING CONFIG" if dry_run else "PROVISIONING CHAIN"
         )
         self.query_one("#ready-card").display = False
         self.query_one("#error-card").display = False

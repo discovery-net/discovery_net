@@ -2,7 +2,7 @@
 
 Uses PEP 562 lazy re-exports so importing standalone submodules such as
 ``discovery_net.setup.seeding_targets`` or ``discovery_net.setup.intent``
-never eagerly imports ``docker_localnet``, ``preflight``, ``node``,
+never eagerly imports ``docker``, ``preflight``, ``node``,
 ``inspector``, ``grpc``, ``google.protobuf``, ``tomlkit``, or ``textual``.
 """
 
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from discovery_net.setup.runner import ProvisionOptions, ProvisionOutcome, provision_chain
     from discovery_net.setup.spec import (
         ChainSetupSpec,
+        DockerBackend,
         DockerLocalnetBackend,
         InspectorSpec,
         KeyPolicy,
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ChainSetupSpec",
+    "DockerBackend",
     "DockerLocalnetBackend",
     "InspectorSpec",
     "KeyPolicy",
@@ -46,6 +48,7 @@ __all__ = [
 
 _EXPORT_MODULES: Final[dict[str, str]] = {
     "ChainSetupSpec": "discovery_net.setup.spec",
+    "DockerBackend": "discovery_net.setup.spec",
     "DockerLocalnetBackend": "discovery_net.setup.spec",
     "InspectorSpec": "discovery_net.setup.spec",
     "KeyPolicy": "discovery_net.setup.spec",

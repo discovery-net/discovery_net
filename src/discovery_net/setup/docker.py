@@ -1,10 +1,7 @@
-"""Docker Compose single-validator localnet ``ChainProvisioner``.
+"""Provision a validator or a joining peer through the shared Docker Compose stack.
 
-Drives ``localnet/Dockerfile`` and ``localnet/compose.yaml`` directly using
-``subprocess.run(..., shell=False)`` and polls CometBFT RPC readiness through
-``CometBFTRPCClient``. Every chain receives distinct ``COMPOSE_PROJECT_NAME``,
-an unconditional ``--internal`` ``P2P_NETWORK``, and resolved absolute paths in
-``<data_dir>/<moniker>.env``.
+Only a new chain runs validator formation. Both paths use the same image,
+environment, network isolation checks and RPC readiness check.
 """
 
 from __future__ import annotations
@@ -13,7 +10,7 @@ import hashlib
 import os
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,27 +22,27 @@ from discovery_net.setup.interfaces import (
     ProvisioningInterruptedError,
     SetupError,
 )
+from discovery_net.setup.join import JoinSpec
 from discovery_net.setup.preflight import EnvironmentReport, docker_unavailability_reasons
 from discovery_net.setup.spec import (
     ChainSetupSpec,
     compose_project_name,
-    default_p2p_network,
 )
 from discovery_net.submission import CometBFTRPCClient, SubmissionError
 
-_DEFAULT_LOCALNET_IMAGE: Final[str] = "discovery-net-node:local"
+type _NodeSpec = ChainSetupSpec | JoinSpec
+_DEFAULT_IMAGE = "discovery-net-node:local"
 _DEFAULT_RPC_READY_TIMEOUT_SECONDS: Final[float] = 120.0
 _RPC_POLL_INTERVAL_SECONDS: Final[float] = 1.0
 
 
 @dataclass(slots=True)
 class _ProvisionRun:
-    spec: ChainSetupSpec
+    spec: _NodeSpec
     data_dir: Path
     compose_file: Path
     env_file: Path
     project: str
-    p2p_network: str
     on_progress: Callable[[str], None] | None
     partial: PartialProvisionState
 
@@ -62,44 +59,39 @@ def host_uid_gid() -> tuple[int, int]:
     return 1000, 1000
 
 
-def render_compose_env(
-    spec: ChainSetupSpec,
+def compose_environment(
+    spec: _NodeSpec,
     *,
     genesis_path: Path,
     genesis_sha256: str,
     uid: int,
     gid: int,
-) -> str:
-    """Render absolute, multi-chain-safe ``.env`` contents for ``localnet/compose.yaml``."""
-    data_dir = spec.data_dir.resolve()
+) -> dict[str, str]:
+    """Build one set of Compose values for the launch and the saved node environment."""
     moniker = spec.moniker
-    cometbft_dir = (data_dir / moniker / "cometbft-data").resolve()
-    ledger_dir = (data_dir / moniker / "ledger-data").resolve()
-    genesis_abs = genesis_path.resolve()
-    return "\n".join(
-        (
-            f"COMPOSE_PROJECT_NAME={compose_project_name(spec.chain_id, moniker)}",
-            f"DISCOVERY_NET_IMAGE={_DEFAULT_LOCALNET_IMAGE}",
-            f"DISCOVERY_NET_UID={uid}",
-            f"DISCOVERY_NET_GID={gid}",
-            "",
-            f"NODE_NAME={moniker}",
-            f"CHAIN_ID={spec.chain_id}",
-            f"GENESIS_FILE={genesis_abs}",
-            f"GENESIS_SHA256={genesis_sha256}",
-            "",
-            f"COMETBFT_DATA_DIRECTORY={cometbft_dir}",
-            f"LEDGER_DATA_DIRECTORY={ledger_dir}",
-            "",
-            f"P2P_NETWORK={default_p2p_network(spec.chain_id)}",
-            f"P2P_ALIAS={moniker}",
-            f"P2P_ADVERTISED={moniker}",
-            "PERSISTENT_PEERS=",
-            "",
-            f"RPC_PORT={spec.backend.rpc_port}",
-            "",
-        )
-    )
+    node = spec.data_dir.resolve() / moniker
+    match spec:
+        case JoinSpec():
+            advertised, peers = spec.advertise, str(spec.peer)
+        case ChainSetupSpec():
+            advertised, peers = moniker, ""
+    return {
+        "COMPOSE_PROJECT_NAME": compose_project_name(spec.chain_id, moniker),
+        "DISCOVERY_NET_IMAGE": _DEFAULT_IMAGE,
+        "DISCOVERY_NET_UID": str(uid),
+        "DISCOVERY_NET_GID": str(gid),
+        "NODE_NAME": moniker,
+        "CHAIN_ID": spec.chain_id,
+        "GENESIS_FILE": str(genesis_path.resolve()),
+        "GENESIS_SHA256": genesis_sha256,
+        "COMETBFT_DATA_DIRECTORY": str(node / "cometbft-data"),
+        "LEDGER_DATA_DIRECTORY": str(node / "ledger-data"),
+        "P2P_NETWORK": spec.p2p_network,
+        "P2P_ALIAS": moniker,
+        "P2P_ADVERTISED": advertised,
+        "PERSISTENT_PEERS": peers,
+        "RPC_PORT": str(spec.backend.rpc_port),
+    }
 
 
 def compose_down_command(
@@ -123,8 +115,8 @@ def compose_down_command(
     return tuple(cmd)
 
 
-class DockerLocalnetProvisioner:
-    """``ChainProvisioner`` backed by ``localnet/Dockerfile`` and ``localnet/compose.yaml``."""
+class DockerProvisioner:
+    """Start a validator or peer using the deployment in ``deploy/docker/``."""
 
     def __init__(
         self,
@@ -135,8 +127,8 @@ class DockerLocalnetProvisioner:
         self._compose_file = compose_file.resolve() if compose_file is not None else None
         self._rpc_ready_timeout_seconds = rpc_ready_timeout_seconds
 
-    def check_ready(self, spec: ChainSetupSpec, env: EnvironmentReport) -> tuple[str, ...]:
-        """Verify Docker, Docker Compose v2, and ``localnet/compose.yaml`` are available."""
+    def check_ready(self, spec: _NodeSpec, env: EnvironmentReport) -> tuple[str, ...]:
+        """Verify Docker, Docker Compose v2, and ``deploy/docker/compose.yaml`` are available."""
         del spec
         compose_path = self._compose_file or env.compose_file
         return docker_unavailability_reasons(
@@ -147,11 +139,11 @@ class DockerLocalnetProvisioner:
 
     def provision(
         self,
-        spec: ChainSetupSpec,
+        spec: _NodeSpec,
         *,
         on_progress: Callable[[str], None] | None = None,
     ) -> ProvisionedChain:
-        """Build image if needed, form validator/genesis in container, and launch Compose."""
+        """Prepare a new chain or validate a join, then start the node and check its RPC."""
         compose_file = self._require_compose_file()
         data_dir = spec.data_dir.resolve()
         run = _ProvisionRun(
@@ -160,7 +152,6 @@ class DockerLocalnetProvisioner:
             compose_file=compose_file,
             env_file=data_dir / f"{spec.moniker}.env",
             project=compose_project_name(spec.chain_id, spec.moniker),
-            p2p_network=default_p2p_network(spec.chain_id),
             on_progress=on_progress,
             partial=PartialProvisionState(
                 data_dir=data_dir,
@@ -184,21 +175,12 @@ class DockerLocalnetProvisioner:
 
     def _execute_provision(self, run: _ProvisionRun) -> ProvisionedChain:
         uid, gid = host_uid_gid()
-        moniker_dir = run.data_dir / run.spec.moniker
-        (moniker_dir / "cometbft-data").mkdir(parents=True, exist_ok=True)
-        (moniker_dir / "ledger-data").mkdir(parents=True, exist_ok=True)
-        self._ensure_image(run.compose_file, run.on_progress)
-        genesis_path, genesis_sha = _run_container_formation(run, uid=uid, gid=gid)
-        _ensure_p2p_network(run.p2p_network)
+        genesis_path, genesis_sha = _prepare_node(run, uid=uid, gid=gid)
+        values = compose_environment(
+            run.spec, genesis_path=genesis_path, genesis_sha256=genesis_sha, uid=uid, gid=gid
+        )
         run.env_file.write_text(
-            render_compose_env(
-                run.spec,
-                genesis_path=genesis_path,
-                genesis_sha256=genesis_sha,
-                uid=uid,
-                gid=gid,
-            ),
-            encoding="utf-8",
+            "".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8"
         )
         stop_cmd = compose_down_command(run.env_file, run.compose_file)
         run.partial = PartialProvisionState(
@@ -207,7 +189,7 @@ class DockerLocalnetProvisioner:
             compose_file=run.compose_file,
             stop_command=stop_cmd,
         )
-        rpc_url = self._start_and_wait(run, stop_command=stop_cmd)
+        rpc_url = self._start_and_wait(run, values, stop_command=stop_cmd)
         return ProvisionedChain(
             chain_id=run.spec.chain_id,
             data_dir=run.data_dir,
@@ -221,6 +203,7 @@ class DockerLocalnetProvisioner:
     def _start_and_wait(
         self,
         run: _ProvisionRun,
+        values: dict[str, str],
         *,
         stop_command: tuple[str, ...],
     ) -> str:
@@ -236,7 +219,8 @@ class DockerLocalnetProvisioner:
             "-d",
         ]
         _emit(run.on_progress, f"Starting Docker Compose stack ({run.project})...")
-        _run_cmd(compose_up)
+        # Compose gives exported shell variables precedence over --env-file.
+        _run_cmd(compose_up, env={**os.environ, **values})
         run.partial = PartialProvisionState(
             data_dir=run.data_dir,
             env_file=run.env_file,
@@ -254,42 +238,56 @@ class DockerLocalnetProvisioner:
 
     def _require_compose_file(self) -> Path:
         if self._compose_file is None or not self._compose_file.is_file():
-            raise FileNotFoundError(
-                "localnet/compose.yaml is required for DockerLocalnetProvisioner"
-            )
+            raise FileNotFoundError("deploy/docker/compose.yaml is required for DockerProvisioner")
         return self._compose_file
 
-    def _ensure_image(
-        self,
-        compose_file: Path,
-        on_progress: Callable[[str], None] | None,
-    ) -> None:
-        check = subprocess.run(
-            ["docker", "image", "inspect", _DEFAULT_LOCALNET_IMAGE],
-            capture_output=True,
-            text=True,
-            check=False,
+
+def _prepare_node(run: _ProvisionRun, *, uid: int, gid: int) -> tuple[Path, str]:
+    """Resolve genesis before the shared Compose launch, forming a validator only for init."""
+    match run.spec:
+        case JoinSpec() as peer:
+            peer.verify_genesis()
+            _require_fresh_peer(run)
+            _ensure_p2p_network(peer.p2p_network, egress=peer.egress)
+            _prepare_workspace(run, allow_existing=False)
+            return peer.genesis, peer.genesis_sha256
+        case ChainSetupSpec() as chain:
+            _prepare_workspace(run, allow_existing=True)
+            genesis = _run_container_formation(run, uid=uid, gid=gid)
+            _ensure_p2p_network(chain.p2p_network)
+            return genesis
+
+
+def _prepare_workspace(run: _ProvisionRun, *, allow_existing: bool) -> None:
+    _ensure_image(run)
+    node = run.data_dir / run.spec.moniker
+    node.mkdir(parents=True, exist_ok=allow_existing)
+    for directory in ("cometbft-data", "ledger-data"):
+        (node / directory).mkdir(exist_ok=allow_existing)
+
+
+def _require_fresh_peer(run: _ProvisionRun) -> None:
+    if run.env_file.exists() or (run.data_dir / run.spec.moniker).exists():
+        raise SetupError(
+            "Node state already exists. Restart with Docker Compose or use a fresh moniker."
         )
-        if check.returncode == 0:
-            return
-        dockerfile = compose_file.parent / "Dockerfile"
-        repo_root = compose_file.parent.parent
-        _emit(
-            on_progress,
-            f"Building Docker image {_DEFAULT_LOCALNET_IMAGE} "
-            "(first build may take a few minutes)...",
-        )
-        _run_cmd(
-            [
-                "docker",
-                "build",
-                "-t",
-                _DEFAULT_LOCALNET_IMAGE,
-                "-f",
-                str(dockerfile),
-                str(repo_root),
-            ]
-        )
+    containers = _run_cmd(
+        ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={run.project}"]
+    )
+    if containers.strip():
+        raise SetupError(f"Compose project {run.project} already exists. Use a fresh moniker.")
+
+
+def _ensure_image(run: _ProvisionRun) -> None:
+    check = subprocess.run(
+        ["docker", "image", "inspect", _DEFAULT_IMAGE], capture_output=True, text=True, check=False
+    )
+    if check.returncode == 0:
+        return
+    dockerfile = run.compose_file.parent / "Dockerfile"
+    repo_root = dockerfile.parent.parent.parent
+    _emit(run.on_progress, f"Building Docker image {_DEFAULT_IMAGE}...")
+    _run_cmd(["docker", "build", "-t", _DEFAULT_IMAGE, "-f", str(dockerfile), str(repo_root)])
 
 
 def _run_container_formation(run: _ProvisionRun, *, uid: int, gid: int) -> tuple[Path, str]:
@@ -305,7 +303,7 @@ def _run_container_formation(run: _ProvisionRun, *, uid: int, gid: int) -> tuple
         f"{uid}:{gid}",
         "--mount",
         f"type=bind,source={run.data_dir},target=/work",
-        _DEFAULT_LOCALNET_IMAGE,
+        _DEFAULT_IMAGE,
     ]
     _ensure_validator_formed(base_cmd, host_home, container_home, run)
     _ensure_genesis_created(base_cmd, genesis_path, run)
@@ -373,7 +371,8 @@ def _ensure_genesis_created(base_cmd: list[str], genesis_path: Path, run: _Provi
     )
 
 
-def _ensure_p2p_network(network_name: str) -> None:
+def _ensure_p2p_network(network_name: str, *, egress: bool = False) -> None:
+    expected = "false" if egress else "true"
     inspect = subprocess.run(
         ["docker", "network", "inspect", "-f", "{{.Internal}}", network_name],
         capture_output=True,
@@ -382,14 +381,15 @@ def _ensure_p2p_network(network_name: str) -> None:
     )
     if inspect.returncode == 0:
         have_internal = inspect.stdout.strip().lower()
-        if have_internal != "true":
+        if have_internal != expected:
             raise SetupError(
                 f"Docker P2P network {network_name!r} has Internal={have_internal}, "
-                "but this chain requires Internal=true. Stop nodes on it "
+                f"but this node requires Internal={expected}. Stop nodes on it "
                 f"and run: docker network rm {network_name}"
             )
         return
-    _run_cmd(["docker", "network", "create", "--internal", network_name])
+    flags = [] if egress else ["--internal"]
+    _run_cmd(["docker", "network", "create", *flags, network_name])
 
 
 def _poll_chain_id(client: CometBFTRPCClient) -> str | None:
@@ -431,8 +431,8 @@ def _verify_reported_chain_id(reported: str, expected: str, rpc_url: str) -> Non
         )
 
 
-def _run_cmd(command: list[str]) -> str:
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
+def _run_cmd(command: list[str], *, env: Mapping[str, str] = os.environ) -> str:
+    completed = subprocess.run(command, capture_output=True, text=True, check=False, env=env)
     if completed.returncode != 0:
         detail = (
             completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}"

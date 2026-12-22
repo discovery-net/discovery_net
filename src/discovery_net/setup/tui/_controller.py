@@ -24,7 +24,7 @@ from discovery_net.setup.preflight import (
 from discovery_net.setup.runner import dir_is_non_empty
 from discovery_net.setup.spec import (
     ChainSetupSpec,
-    DockerLocalnetBackend,
+    DockerBackend,
     InspectorSpec,
     KeyPolicy,
     SeedingSpec,
@@ -176,7 +176,7 @@ def apply_runtime_form(state: TuiState, form: RuntimeFormValues) -> str | None:
             chain_id=form.chain_id,
             moniker=form.moniker,
             data_dir=Path(form.raw_dir).expanduser().resolve(),
-            backend=DockerLocalnetBackend(rpc_port=int(form.rpc_text)),
+            backend=DockerBackend(rpc_port=int(form.rpc_text)),
             seeding=SeedingSpec(
                 packs_dir=state.spec.seeding.packs_dir,
                 intent=state.intent,
@@ -269,7 +269,7 @@ def _default_spec(env: EnvironmentReport, cwd: Path) -> ChainSetupSpec:
         chain_id=chain_id,
         moniker="node-a",
         data_dir=(cwd / "run" / chain_id).resolve(),
-        backend=DockerLocalnetBackend(rpc_port=rpc_port),
+        backend=DockerBackend(rpc_port=rpc_port),
         seeding=SeedingSpec(packs_dir=env.packs_dir, intent=SeedIntent()),
         inspector=InspectorSpec(listen_port=insp_port),
     )

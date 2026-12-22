@@ -1,7 +1,7 @@
 """Host environment preflight probing for ``discovery-net init``.
 
 Inspects Docker, Docker Compose v2, free disk space, local TCP ports, and
-upward repository discovery for ``seed/packs`` and ``localnet/compose.yaml``.
+upward repository discovery for ``seed/packs`` and ``deploy/docker/compose.yaml``.
 """
 
 from __future__ import annotations
@@ -107,7 +107,7 @@ def docker_unavailability_reasons(
     *,
     include_recheck_hint: bool = True,
 ) -> tuple[str, ...]:
-    """Return concrete, actionable diagnostics explaining why Docker localnet cannot launch."""
+    """Return concrete, actionable diagnostics explaining why Docker Compose cannot launch."""
     recheck = ", then press Re-check." if include_recheck_hint else "."
     reasons: list[str] = []
     cli_missing = False
@@ -132,7 +132,7 @@ def docker_unavailability_reasons(
         )
     if compose_file is None or not compose_file.is_file():
         reasons.append(
-            "localnet/compose.yaml was not found — "
+            "deploy/docker/compose.yaml was not found — "
             "run from a repository checkout or pass `--compose-file`."
         )
     return tuple(reasons)
@@ -197,5 +197,5 @@ def _search_upward(origin: Path, relative: Path, *, want_dir: bool) -> Path | No
 def _discover_compose_file(start_dir: Path) -> Path | None:
     package_origin = Path(__file__).resolve().parent
     return _search_upward(
-        start_dir, Path("localnet/compose.yaml"), want_dir=False
-    ) or _search_upward(package_origin, Path("localnet/compose.yaml"), want_dir=False)
+        start_dir, Path("deploy/docker/compose.yaml"), want_dir=False
+    ) or _search_upward(package_origin, Path("deploy/docker/compose.yaml"), want_dir=False)

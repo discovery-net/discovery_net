@@ -20,7 +20,7 @@ from discovery_net.seeding import (
     SubmitRejected,
     SubmitResult,
 )
-from discovery_net.setup.docker_localnet import compose_down_command
+from discovery_net.setup.docker import compose_down_command
 from discovery_net.setup.interfaces import ProvisionedChain
 from discovery_net.setup.preflight import EnvironmentReport, ToolStatus
 from discovery_net.setup.runner import ProvisionOutcome
@@ -28,7 +28,7 @@ from discovery_net.setup.spec import ChainSetupSpec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKS_ROOT = REPO_ROOT / "seed" / "packs"
-COMPOSE_FILE = REPO_ROOT / "localnet" / "compose.yaml"
+COMPOSE_FILE = REPO_ROOT / "deploy" / "docker" / "compose.yaml"
 
 
 def ready_env(

@@ -96,11 +96,15 @@ class _SetupModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class DockerLocalnetBackend(_SetupModel):
-    """Docker Compose single-validator localnet backend settings."""
+class DockerBackend(_SetupModel):
+    """Docker Compose settings. Keep the backend tag for saved v1 configurations."""
 
     kind: Literal["docker-localnet"] = "docker-localnet"
     rpc_port: StrictPort = 26657
+
+
+# Public name used by clients of the v1 setup schema.
+DockerLocalnetBackend = DockerBackend
 
 
 class SeedingSpec(_SetupModel):
@@ -134,9 +138,14 @@ class ChainSetupSpec(_SetupModel):
     chain_id: ChainIdStr = "discovery-local-1"
     moniker: MonikerStr = "node-a"
     data_dir: SafePath
-    backend: DockerLocalnetBackend = Field(default_factory=DockerLocalnetBackend)
+    backend: DockerBackend = Field(default_factory=DockerBackend)
     seeding: SeedingSpec = Field(default_factory=SeedingSpec)
     inspector: InspectorSpec = Field(default_factory=InspectorSpec)
+
+    @property
+    def p2p_network(self) -> str:
+        """Return the isolated P2P network shared by this chain's local nodes."""
+        return default_p2p_network(self.chain_id)
 
 
 def safe_docker_slug(value: str) -> str:

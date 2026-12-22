@@ -17,7 +17,7 @@ terraform -chdir="$TERRAFORM_DIRECTORY" validate
 docker compose \
   --env-file "$DEPLOY_DIRECTORY/node.env.example" \
   --env-file "$DEPLOY_DIRECTORY/infra.env.example" \
-  -f "$REPOSITORY_ROOT/localnet/compose.yaml" \
+  -f "$REPOSITORY_ROOT/deploy/docker/compose.yaml" \
   -f "$DEPLOY_DIRECTORY/compose.cloud.yaml" \
   config --format json \
   | python3 "$SCRIPT_DIRECTORY/check-compose-security.py"

@@ -8,7 +8,7 @@ DEPLOY_DIRECTORY="$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)"
 readonly DEPLOY_DIRECTORY
 REPOSITORY_ROOT="$(cd -- "$DEPLOY_DIRECTORY/../../.." && pwd)"
 readonly REPOSITORY_ROOT
-readonly BASE_COMPOSE="$REPOSITORY_ROOT/localnet/compose.yaml"
+readonly BASE_COMPOSE="$REPOSITORY_ROOT/deploy/docker/compose.yaml"
 readonly CLOUD_COMPOSE="$DEPLOY_DIRECTORY/compose.cloud.yaml"
 readonly SOURCE_NODE_KEY="${1:?usage: prepare-p2p-identity.sh STAGED_NODE_KEY [ENV_FILE]}"
 readonly ENV_FILE="${2:-/etc/discovery-net/node.env}"

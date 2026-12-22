@@ -8,7 +8,7 @@ DEPLOY_DIRECTORY="$(cd -- "$SCRIPT_DIRECTORY/.." && pwd)"
 readonly DEPLOY_DIRECTORY
 REPOSITORY_ROOT="$(cd -- "$DEPLOY_DIRECTORY/../../.." && pwd)"
 readonly REPOSITORY_ROOT
-readonly BASE_COMPOSE="$REPOSITORY_ROOT/localnet/compose.yaml"
+readonly BASE_COMPOSE="$REPOSITORY_ROOT/deploy/docker/compose.yaml"
 readonly CLOUD_COMPOSE="$DEPLOY_DIRECTORY/compose.cloud.yaml"
 
 MODE="automatic"

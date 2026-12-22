@@ -23,7 +23,7 @@ _FORBIDDEN_ON_IMPORT = (
     "discovery_net.verification",
 )
 _LAZY_SETUP_SUBMODULES = (
-    "discovery_net.setup.docker_localnet",
+    "discovery_net.setup.docker",
     "discovery_net.setup.preflight",
     "discovery_net.setup.runner",
     "discovery_net.verification",

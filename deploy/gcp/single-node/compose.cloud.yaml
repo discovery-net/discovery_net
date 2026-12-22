@@ -96,7 +96,7 @@ services:
         condition: service_healthy
     volumes:
       - type: bind
-        source: ../deploy/gcp/single-node/p2p-gateway.conf
+        source: ../gcp/single-node/p2p-gateway.conf
         target: /etc/nginx/nginx.conf
         read_only: true
     ports:
@@ -111,8 +111,8 @@ services:
   inspector:
     image: ${DISCOVERY_NET_IMAGE:-discovery-net-node:local}
     build:
-      context: ..
-      dockerfile: localnet/Dockerfile
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
     user: ${DISCOVERY_NET_UID:-10001}:${DISCOVERY_NET_GID:-10001}
     command:
       - discovery-inspector
@@ -193,7 +193,7 @@ services:
       - /tmp:size=16m,mode=1777
     volumes:
       - type: bind
-        source: ../deploy/gcp/single-node/Caddyfile
+        source: ../gcp/single-node/Caddyfile
         target: /etc/caddy/Caddyfile
         read_only: true
       - type: bind
@@ -217,8 +217,8 @@ services:
   inspector-cert-monitor:
     image: ${DISCOVERY_NET_IMAGE:-discovery-net-node:local}
     build:
-      context: ..
-      dockerfile: localnet/Dockerfile
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
     user: ${DISCOVERY_NET_UID:-10001}:${DISCOVERY_NET_GID:-10001}
     command:
       - python
@@ -267,7 +267,7 @@ services:
       - /tmp:size=4m,mode=1777
     volumes:
       - type: bind
-        source: ../deploy/gcp/single-node/scripts/check-inspector-certificate.py
+        source: ../gcp/single-node/scripts/check-inspector-certificate.py
         target: /run/discovery-net/check-inspector-certificate.py
         read_only: true
     networks:

@@ -354,11 +354,11 @@ def test_tui_missing_compose_file_disables_launch(tmp_path: Path) -> None:
         async with app.run_test(size=(130, 40)) as pilot:
             assert list(app.query("#btn-demo")) == []
             step1 = _static_text(app, "#docker-missing-callout")
-            assert "localnet/compose.yaml was not found" in step1
+            assert "deploy/docker/compose.yaml was not found" in step1
             assert "discovery-inspector --demo" in step1
             await _advance_to_review(pilot)
             assert app.query_one("#btn-launch", Button).disabled is True
-            assert "localnet/compose.yaml was not found" in _static_text(
+            assert "deploy/docker/compose.yaml was not found" in _static_text(
                 app, "#review-blocker-callout"
             )
 

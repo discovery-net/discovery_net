@@ -5,12 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
+import time
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
-from tests.docker._localnet import (
+from discovery_net.entrypoints.cli import main
+from discovery_net.node import SQLiteArtifactLedgerStore
+from discovery_net.setup.docker import compose_down_command
+from discovery_net.setup.spec import default_p2p_network
+from tests._setup_fakes import COMPOSE_FILE
+from tests.docker._compose import (
     DockerNode,
     available_ports,
     build_image,
@@ -20,12 +27,79 @@ from tests.docker._localnet import (
     remove_p2p_network,
     wait_for_matching_entries,
 )
+from tests.integration._cometbft_rpc_client import CometBFTRPCClient, object_field, string_field
 from tests.integration._transactions import signed_transaction
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("DISCOVERY_NET_RUN_DOCKER_TESTS") != "1",
     reason="live Docker tests run only in the dedicated integration job",
 )
+
+
+def test_cli_join_syncs_an_existing_chain_without_voting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the documented init/join workflow on isolated containers and a fresh image."""
+    chain = f"join-{uuid4().hex[:8]}"
+    image = f"discovery-net-node:{chain}"
+    first, second = available_ports(2)
+    monkeypatch.setattr("discovery_net.setup.docker._DEFAULT_IMAGE", image)
+    common = ["--chain-id", chain, "--data-dir", str(tmp_path)]
+    try:
+        start = ["init", "--yes", "--taxonomy", "arxiv", "--rpc-port", str(first)]
+        assert main(start + common) == 0
+        assert (tmp_path / "chain-setup.json").is_file()
+        source = CometBFTRPCClient(url=f"http://127.0.0.1:{first}")
+        node_id = string_field(object_field(source.status(), "node_info"), "id")
+        genesis = tmp_path / "genesis.json"
+        join = [
+            "join",
+            "--moniker",
+            "node-b",
+            "--rpc-port",
+            str(second),
+            "--peer",
+            f"{node_id}@node-a:26656",
+            "--genesis",
+            str(genesis),
+            "--genesis-sha256",
+            hashlib.sha256(genesis.read_bytes()).hexdigest(),
+        ]
+        assert main(join + common) == 0
+        peer = CometBFTRPCClient(url=f"http://127.0.0.1:{second}")
+        assert string_field(object_field(peer.status(), "validator_info"), "voting_power") == "0"
+        height = source.broadcast_commit(signed_transaction(chain, "After CLI join"))
+        _wait_for_peer_history(tmp_path, height)
+    finally:
+        _remove_cli_nodes(tmp_path, chain, image)
+
+
+def _remove_cli_nodes(tmp_path: Path, chain: str, image: str) -> None:
+    """Release only the projects, transport and image created by this CLI test."""
+    for name in ("node-b", "node-a"):
+        env = tmp_path / f"{name}.env"
+        if env.exists():
+            subprocess.run(compose_down_command(env, COMPOSE_FILE), check=False)
+    remove_p2p_network(default_p2p_network(chain))
+    remove_image(image)
+
+
+def _wait_for_peer_history(root: Path, height: int) -> None:
+    """Require the new peer to replay both seed and post-join transactions."""
+    stores = [
+        SQLiteArtifactLedgerStore(path=root / name / "ledger-data" / "artifact-ledger.sqlite")
+        for name in ("node-a", "node-b")
+    ]
+    validator, peer = stores
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        snapshot = peer.load()
+        if snapshot is not None and snapshot.height >= height:
+            original = validator.load()
+            assert original is not None and original.entries == snapshot.entries
+            return
+        time.sleep(0.2)
+    pytest.fail("Peer did not sync the committed ledger")
 
 
 def test_independent_docker_nodes_are_isolated_durable_and_convergent(tmp_path: Path) -> None:

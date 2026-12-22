@@ -11,6 +11,7 @@
 *.tfvars
 __pycache__
 build
+!build/cometbft/
 dist
 run
 tests

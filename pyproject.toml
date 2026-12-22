@@ -67,7 +67,7 @@ exclude = [
   "/.claude",
   "/deploy",
   "/docs/rfcs",
-  "/localnet",
+  "/build",
   "/paper",
   "/tests",
   "/tools",

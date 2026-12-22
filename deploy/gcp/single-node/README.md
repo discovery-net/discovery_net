@@ -333,12 +333,12 @@ Only the signed transaction crosses the IAP tunnel.
 # Service status
 sudo docker compose --env-file /etc/discovery-net/node.env \
   --env-file /etc/discovery-net/infra.env \
-  -f localnet/compose.yaml -f deploy/gcp/single-node/compose.cloud.yaml ps
+  -f deploy/docker/compose.yaml -f deploy/gcp/single-node/compose.cloud.yaml ps
 
 # Recent logs
 sudo docker compose --env-file /etc/discovery-net/node.env \
   --env-file /etc/discovery-net/infra.env \
-  -f localnet/compose.yaml -f deploy/gcp/single-node/compose.cloud.yaml \
+  -f deploy/docker/compose.yaml -f deploy/gcp/single-node/compose.cloud.yaml \
   logs --tail=200
 
 # Re-run all source-only Terraform, Compose, and Caddy policy checks

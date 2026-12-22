@@ -34,6 +34,14 @@ class GenesisTrustAnchor:
             raise ValueError("expected_sha256 must be a 64-character hexadecimal digest")
         object.__setattr__(self, "expected_sha256", normalized_digest)
 
+    def verify_file(self, path: Path) -> None:
+        """Check the supplied genesis before starting a node or creating local state.
+
+        Raises:
+            ValueError: The file is unreadable or fails the launcher's genesis checks.
+        """
+        _VerifiedGenesis.from_path(path=path, trust_anchor=self)
+
 
 class _GenesisDocument(BaseModel):
     model_config = ConfigDict(extra="allow")

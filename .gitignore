@@ -6,6 +6,9 @@ __pycache__/
 .ruff_cache/
 .venv/
 build/
+!/build/
+/build/*
+!/build/cometbft/
 dist/
 node_modules/
 *.egg-info/

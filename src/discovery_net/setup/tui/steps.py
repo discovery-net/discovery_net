@@ -35,7 +35,7 @@ def _compose_mode_scroll(*, custom_mode: bool) -> ComposeResult:
         yield Static("STEP 1 · SETUP MODE", id="kicker-mode", classes="step-kicker")
         yield Static("Choose how you want to configure your chain", classes="step-title")
         yield Static(
-            "QuickStart uses safe localnet defaults and auto-bumps busy ports. "
+            "QuickStart uses safe Docker defaults and auto-bumps busy ports. "
             "Custom lets you pick chain name, storage folder, ports, and key policy.",
             classes="step-subtitle",
         )
