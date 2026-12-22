@@ -16,8 +16,9 @@ from discovery_net.entrypoints._formation import (
     install_genesis,
     run_formation,
 )
-from discovery_net.entrypoints._lifecycle import run_peer, stop_peer
-from discovery_net.entrypoints._peer import Network
+from discovery_net.entrypoints._lifecycle import peer_is_running, run_peer, stop_peer
+from discovery_net.entrypoints._peer import Network, Peer
+from discovery_net.inspector import CometBFTObservationSource
 from discovery_net.node.runtime import Endpoint, GenesisTrustAnchor, PeerAddress
 
 
@@ -25,6 +26,9 @@ def run_peer_command(arguments: argparse.Namespace) -> int:
     """Dispatch a native command, parsing network flags before creating any files."""
     if arguments.command in ("init-peer", "create-chain", "install-genesis"):
         return run_formation(arguments)
+    if arguments.command == "status":
+        print(json.dumps(_status(arguments.home)))
+        return 0
     if arguments.command == "stop":
         return stop_peer(arguments.home)
 
@@ -46,6 +50,34 @@ def run_peer_command(arguments: argparse.Namespace) -> int:
         case _:
             raise ValueError("unrecognized peer command")
     return run_peer(home, network=network, binary=binary)
+
+
+def _status(home: Path) -> dict[str, object]:
+    """Report local formation state and live observations for the current owner."""
+    peer = Peer.load(home)
+    if peer.trust is None:
+        return {"state": "unbound"}
+    chain_id = peer.trust.expected_chain_id
+    if not peer_is_running(home):
+        return {"state": "stopped", "chain_id": chain_id}
+
+    url = f"http://127.0.0.1:{peer.network.rpc_port}"
+    node = CometBFTObservationSource(url=url).observe()
+    if node.chain_id != chain_id or node.moniker != home.absolute().name:
+        raise ValueError(f"RPC at {url} does not match the peer at {home}")
+    connected = {remote.node_id for remote in node.peers}
+    return {
+        "state": "running",
+        "chain_id": chain_id,
+        "node_id": node.node_id,
+        "height": node.latest_height,
+        "catching_up": node.catching_up,
+        "peer_count": len(connected),
+        "connected_peers": sorted(connected),
+        "disconnected_peers": [
+            str(address) for address in peer.network.peers if address.node_id not in connected
+        ],
+    }
 
 
 def _quick_start(home: Path, *, chain_id: str, binary: Path) -> None:

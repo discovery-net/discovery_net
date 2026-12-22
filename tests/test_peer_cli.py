@@ -33,6 +33,7 @@ def test_uninitialized_start_does_not_create_a_home_or_unlink_unrelated_sockets(
 
     monkeypatch.chdir(tmp_path)
     assert main(("start", "--home", "missing")) == 1
+    assert main(("status", "--home", "missing")) == 1
     assert not Path("missing").exists()
     with socket.socket(socket.AF_UNIX) as unrelated:
         unrelated.bind(".stop.sock")

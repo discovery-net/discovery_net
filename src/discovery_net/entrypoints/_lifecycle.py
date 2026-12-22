@@ -35,7 +35,10 @@ def run_peer(home: Path, *, network: Network, binary: Path) -> int:
     """Serve the installed chain until stop, an interrupt or a child exit."""
     home = home.absolute()
     with ExitStack() as owner:
-        directory = owner.enter_context(_locked_directory(home))
+        try:
+            directory = owner.enter_context(_locked_directory(home, fcntl.LOCK_EX))
+        except BlockingIOError as error:
+            raise ValueError(f"peer already running: {home}") from error
         trust, settings = owner.enter_context(launch_settings(home, network))
         control = owner.enter_context(_control_socket(home))
         server = owner.enter_context(_application(home, trust))
@@ -48,6 +51,15 @@ def run_peer(home: Path, *, network: Network, binary: Path) -> int:
             owner.close()
             client.sendall(b"1")
     return 0
+
+
+def peer_is_running(home: Path) -> bool:
+    """Check for an exclusive owner without connecting to the shutdown socket."""
+    try:
+        with _locked_directory(home, fcntl.LOCK_SH):
+            return False
+    except BlockingIOError:
+        return True
 
 
 def stop_peer(home: Path) -> int:
@@ -66,13 +78,10 @@ def stop_peer(home: Path) -> int:
 
 
 @contextmanager
-def _locked_directory(home: Path) -> Iterator[int]:
+def _locked_directory(home: Path, mode: int) -> Iterator[int]:
     directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        try:
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ValueError(f"peer already running: {home}") from error
+        fcntl.flock(directory, mode | fcntl.LOCK_NB)
         yield directory
     finally:
         os.close(directory)

@@ -29,6 +29,10 @@ def add_peer_commands(commands: argparse._SubParsersAction[argparse.ArgumentPars
 
     start = commands.add_parser("start", help="run a prepared peer in the foreground")
     _add_start(start)
+    status = commands.add_parser(
+        "status", help="show local peer state, connections and sync progress"
+    )
+    status.add_argument("--home", required=True, type=Path)
     stop = commands.add_parser("stop", help="stop the foreground owner of a peer")
     stop.add_argument("--home", required=True, type=Path)
 

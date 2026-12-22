@@ -57,7 +57,9 @@ def test_join_sync_stop_and_resume(
     (tmp_path / "cometbft").symlink_to(cometbft_binary.resolve())
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     alice, bob = tmp_path / "alice", tmp_path / "bob"
-    rpc_a, p2p_a, rpc_b, p2p_b = _available_ports(4)
+    rpc_a, p2p_a, rpc_b, p2p_b, unused = _available_ports(5)
+    unreachable = f"{'1' * 40}@127.0.0.1:{unused}"
+    status = (*_CLI, "status", "--home", str(bob))
     source = CometBFTRPCClient(url=f"http://127.0.0.1:{rpc_a}")
     follower = CometBFTRPCClient(url=f"http://127.0.0.1:{rpc_b}")
     ports = ("--rpc-port", str(rpc_a), "--p2p-listen", f"127.0.0.1:{p2p_a}")
@@ -75,6 +77,8 @@ def test_join_sync_stop_and_resume(
             public["sha256"],
             "--peer",
             f"{node_id}@127.0.0.1:{p2p_a}",
+            "--peer",
+            unreachable,
             "--rpc-port",
             str(rpc_b),
             "--p2p-listen",
@@ -83,11 +87,18 @@ def test_join_sync_stop_and_resume(
         with _running(bob, "quick-join", *join) as peer:
             original = _wait_for_height(peer, follower, first)
             assert source.block_app_hash(height=first) == follower.block_app_hash(height=first)
+            live = json.loads(subprocess.check_output(status, timeout=10))
+            assert live["state"] == "running" and live["node_id"] == original
+            assert live["height"] >= first and not live["catching_up"]
+            assert live["peer_count"] == 1 and live["connected_peers"] == [node_id]
+            assert live["disconnected_peers"] == [unreachable]
             duplicate = subprocess.run(
                 (*_CLI, "start", "--home", str(bob)), capture_output=True, timeout=10
             )
             assert duplicate.returncode != 0 and b"already running" in duplicate.stderr
 
+        stopped = json.loads(subprocess.check_output(status, timeout=10))
+        assert stopped == {"state": "stopped", "chain_id": "pilot"}
         failed = subprocess.run(
             (*_CLI, "start", "--home", str(bob), "--p2p-advertise", "0.0.0.0:12345"),
             capture_output=True,

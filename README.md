@@ -54,14 +54,16 @@ discovery-net quick-join --home run/bob --chain-id pilot \
   --peer "$ALICE_NODE_ID@127.0.0.1:26656" --p2p-listen 127.0.0.1:27656 --rpc-port 27657
 ```
 
-A listening peer may still be catching up. Check Bob's `sync_info` and committed knowledge from a third terminal. Stop just Bob, then resume with the same identity, ledger, trusted genesis, ports and peer addresses.
+Check Bob's connections and committed knowledge from a third terminal. Stop just Bob, then resume with the same identity, ledger, trusted genesis, ports and peer addresses.
 
 ```bash
-curl -s http://127.0.0.1:27657/status
+discovery-net status --home run/bob
 discovery-net query --ledger-path run/bob/artifact-ledger.sqlite contributions
 discovery-net stop --home run/bob
 discovery-net start --home run/bob
 ```
+
+`status` reports `unbound` before genesis installation, `stopped` after installation with no active owner, or `running` with a live RPC snapshot. For a running peer, check `peer_count`, `height` and `catching_up`. If Bob stays at height zero with no connections, compare `disconnected_peers` with Alice's node ID and listen address. Stop Bob and use `start --home run/bob --peer ID@HOST:PORT` to correct the address. A solo validator can advance with zero peers.
 
 Use Ctrl+C in each foreground terminal or `discovery-net stop --home PATH` for graceful shutdown. Each quick command requires a fresh home. If a genesis check fails after initialization, correct the trusted inputs with `install-genesis`, then run `start` with the desired peer and ports.
 
