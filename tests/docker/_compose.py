@@ -13,11 +13,12 @@ from typing import cast
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from discovery_net.node import ArtifactLedgerSnapshot, SQLiteArtifactLedgerStore
+from discovery_net.inspector import SQLiteArtifactLedgerReader
+from discovery_net.node import ArtifactLedgerEntry
 from tests.integration._cometbft_rpc_client import CometBFTRPCClient
 
 _ROOT = Path(__file__).resolve().parents[2]
-_COMPOSE_FILE = _ROOT / "localnet" / "compose.yaml"
+_COMPOSE_FILE = _ROOT / "deploy" / "docker" / "compose.yaml"
 _STARTUP_TIMEOUT_SECONDS = 30
 _PEER_DISCOVERY_TIMEOUT_SECONDS = 45
 
@@ -52,11 +53,6 @@ class DockerNode:
     def ledger_data_directory(self) -> Path:
         """Return the host directory containing only application state."""
         return self.root / "ledger"
-
-    @property
-    def ledger_path(self) -> Path:
-        """Return the host-visible artifact ledger path."""
-        return self.ledger_data_directory / "artifact-ledger.sqlite"
 
     @property
     def rpc(self) -> CometBFTRPCClient:
@@ -109,11 +105,12 @@ class DockerNode:
             time.sleep(0.1)
         raise AssertionError(f"{self.project} did not connect to {sorted(expected)}\n{self.logs()}")
 
-    def snapshot(self) -> ArtifactLedgerSnapshot | None:
-        """Load this node's committed application state from its isolated store."""
-        if not self.ledger_path.exists():
-            return None
-        return SQLiteArtifactLedgerStore(path=self.ledger_path).load()
+    def committed_entries(self) -> tuple[ArtifactLedgerEntry, ...]:
+        """Read the live node's ledger without acquiring a write lock during polling."""
+        path = self.ledger_data_directory / "artifact-ledger.sqlite"
+        if not path.is_file():
+            return ()
+        return SQLiteArtifactLedgerReader(path=path).updates_after(0).entries
 
     def assert_remote_rpc_is_unreachable(self, remote_alias: str, remote_port: int) -> None:
         """Require both P2P-direct and Docker-host routes to reject remote RPC."""
@@ -178,6 +175,7 @@ class DockerNode:
             "LEDGER_DATA_DIRECTORY": str(self.ledger_data_directory.resolve()),
             "NODE_NAME": self.project,
             "P2P_ALIAS": self.p2p_alias,
+            "P2P_ADVERTISED": self.p2p_alias,
             "P2P_NETWORK": self.p2p_network,
             "PERSISTENT_PEERS": self.persistent_peers,
             "RPC_PORT": str(self.rpc_port),
@@ -193,7 +191,7 @@ def build_image(image: str) -> None:
             "--tag",
             image,
             "--file",
-            str(_ROOT / "localnet" / "Dockerfile"),
+            str(_ROOT / "deploy" / "docker" / "Dockerfile"),
             str(_ROOT),
         )
     )
@@ -253,14 +251,12 @@ def wait_for_matching_entries(nodes: tuple[DockerNode, ...], minimum_entries: in
     """Wait until every supplied node has the same committed artifact history."""
     deadline = time.monotonic() + _STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        snapshots = tuple(node.snapshot() for node in nodes)
-        if all(snapshot is not None for snapshot in snapshots):
-            present = cast(tuple[ArtifactLedgerSnapshot, ...], snapshots)
-            if (
-                all(len(snapshot.entries) >= minimum_entries for snapshot in present)
-                and len({snapshot.entries for snapshot in present}) == 1
-            ):
-                return
+        histories = [node.committed_entries() for node in nodes]
+        if (
+            all(len(history) >= minimum_entries for history in histories)
+            and len(set(histories)) == 1
+        ):
+            return
         time.sleep(0.1)
     diagnostics = "\n".join(f"{node.project}:\n{node.logs()}" for node in nodes)
     raise AssertionError(f"Docker nodes did not converge\n{diagnostics}")

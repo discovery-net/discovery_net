@@ -24,7 +24,6 @@ jobs:
     outputs:
       integration: ${{ steps.filter.outputs.integration }}
       lean: ${{ steps.filter.outputs.lean }}
-      gcp_config: ${{ steps.filter.outputs.gcp_config }}
       docker: ${{ steps.filter.outputs.docker }}
     steps:
       - uses: actions/checkout@v7
@@ -41,10 +40,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          INTEGRATION_RE='^(localnet/cometbft/|src/discovery_net/(node|wire|submission)/|tests/integration/|tests/runtime_test_support\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
+          INTEGRATION_RE='^(build/cometbft/|src/discovery_net/(node|wire|submission)/|tests/integration/|tests/runtime_test_support\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
           LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|src/discovery_net/entrypoints/(cli|_cli_parser|_verification.*)\.py|tests/test_verification_lean.*\.py|tests/test_cli\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
-          GCP_RE='^(deploy/|localnet/|pyproject\.toml|\.github/workflows/ci\.yml)'
-          DOCKER_RE='^(localnet/|deploy/|src/discovery_net/node/|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
+          DOCKER_RE='^(\.dockerignore$|build/cometbft/|deploy/|src/discovery_net/node/|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
 
           match_any() {
             local pattern="$1"
@@ -60,12 +58,10 @@ jobs:
           if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ]; then
             integration="true"
             lean="true"
-            gcp_config="true"
             docker="true"
           elif [ "$EVENT_NAME" = "push" ]; then
             integration="true"
             lean="true"
-            gcp_config="true"
             if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
               changed="$(git diff --name-only "$PUSH_BEFORE" "$HEAD_SHA")"
               docker="$(match_any "$DOCKER_RE" "$changed")"
@@ -76,18 +72,16 @@ jobs:
             changed="$(git diff --name-only "${PR_BASE_SHA}...HEAD")"
             integration="$(match_any "$INTEGRATION_RE" "$changed")"
             lean="$(match_any "$LEAN_RE" "$changed")"
-            gcp_config="$(match_any "$GCP_RE" "$changed")"
             docker="$(match_any "$DOCKER_RE" "$changed")"
           fi
 
           {
             echo "integration=$integration"
             echo "lean=$lean"
-            echo "gcp_config=$gcp_config"
             echo "docker=$docker"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Selected suites: integration=$integration lean=$lean gcp_config=$gcp_config docker=$docker"
+          echo "Selected suites: integration=$integration lean=$lean docker=$docker"
 
   unit:
     name: Lint, typecheck & unit tests
@@ -136,7 +130,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/discovery-net/cometbft-v0.40.0
-          key: cometbft-v0.40.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('localnet/cometbft/**') }}
+          key: cometbft-v0.40.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/cometbft/**') }}
       - uses: actions/setup-go@v6
         if: steps.cometbft-cache.outputs.cache-hit != 'true'
         with:
@@ -146,7 +140,7 @@ jobs:
         if: steps.cometbft-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.cache/discovery-net/cometbft-v0.40.0"
-          localnet/cometbft/build.sh "$HOME/.cache/discovery-net/cometbft-v0.40.0/cometbft"
+          build/cometbft/build.sh "$HOME/.cache/discovery-net/cometbft-v0.40.0/cometbft"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e '.[dev]'
       - name: Run CometBFT integration tests
@@ -248,16 +242,6 @@ jobs:
           DISCOVERY_NET_TEST_MATHLIB="$HOME/.cache/discovery-net/mathlib4-v4.36.0" \
           pytest tests/test_cli.py -k "test_cli_verify or test_mathlib"
 
-  gcp-config:
-    name: GCP & Compose config checks
-    needs: changes
-    if: needs.changes.outputs.gcp_config == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: hashicorp/setup-terraform@v4
-      - run: deploy/gcp/single-node/scripts/check-config.sh
-
   docker:
     name: Docker multi-node deployment test
     needs: changes
@@ -278,7 +262,7 @@ jobs:
 
   ci:
     name: CI gate
-    needs: [unit, integration, lean, gcp-config, docker]
+    needs: [unit, integration, lean, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -289,7 +273,6 @@ jobs:
             unit=${{ needs.unit.result }}
             integration=${{ needs.integration.result }}
             lean=${{ needs.lean.result }}
-            gcp-config=${{ needs.gcp-config.result }}
             docker=${{ needs.docker.result }}
         run: |
           echo "Job results: $RESULTS"

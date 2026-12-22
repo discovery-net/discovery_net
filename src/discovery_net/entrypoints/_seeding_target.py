@@ -1,13 +1,7 @@
-"""Concrete ``SeedTarget`` adapter and ledger delta scanning for CometBFT nodes.
+"""Apply seed packs to a CometBFT node and report the changes to its ledger.
 
-Shared by ``discovery-net seed`` and ``discovery-net init``. Keeps
-``SQLiteArtifactLedgerReader`` lazily imported inside ``_scan_ledger`` so
-importing ``discovery_net.setup.seeding_targets`` never pulls in ``node``,
-``grpc``, or ``google.protobuf``.
-
-TODO(#101): Move ``CometBFTSeedTarget``, ``SeedTargetOptions``, ``SeedDelta``,
-and ``count_seed_delta`` into ``discovery_net.submission`` once a neutral
-``storage/`` SQLite reader removes the ``inspector`` dependency.
+The seed command uses a local ledger snapshot to skip committed artifacts.
+Live submissions wait for a commit before reporting success.
 """
 
 from __future__ import annotations
@@ -21,6 +15,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
@@ -70,7 +65,6 @@ class SeedTargetOptions:
     poll_interval_seconds: float = 0.25
     trusted_signers: frozenset[bytes] | None = None
     clock: Callable[[], datetime] = _UTC_NOW
-    on_chunk_submitted: Callable[[int, int, str], None] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.commit_timeout_seconds, bool) or self.commit_timeout_seconds <= 0:
@@ -175,9 +169,6 @@ def _scan_ledger(
     if ledger_path is None or not ledger_path.is_file():
         return _LedgerScan(node_refs_by_key={}, edges=frozenset(), chain_ids=frozenset())
 
-    # Lazy import keeps discovery_net.setup decoupled from node/grpc/protobuf (#101, #111).
-    from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
-
     update = SQLiteArtifactLedgerReader(path=ledger_path).updates_after(0)
     node_refs: dict[tuple[SeedNodeKind, str, str], Ref] = {}
     edges: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
@@ -268,8 +259,6 @@ class CometBFTSeedTarget:
         result = self._await_commit(response.transaction_hash, created)
         if isinstance(result, SubmitCommitted):
             self._scan = None
-            if self._options.on_chunk_submitted is not None:
-                self._options.on_chunk_submitted(len(nodes), len(edges), result.tx_hash)
         return result
 
     def _encode_transaction(self, envelopes: tuple[SignedEnvelope, ...]) -> bytes:

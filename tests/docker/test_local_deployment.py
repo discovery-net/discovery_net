@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.docker._localnet import (
+from tests.docker._compose import (
     DockerNode,
     available_ports,
     build_image,

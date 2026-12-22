@@ -5,7 +5,7 @@ a fresh or existing Discovery Net knowledge graph (Issue #71).
 
 ## Available packs (no default)
 
-Leaving seeding unset starts an empty graph. Choose packs explicitly:
+Use `discovery-net seed` with explicit pack IDs. The loader includes dependencies.
 
 | Pack | License | Nodes | Edges | `depends_on` |
 |---|---|---:|---:|---|
@@ -75,7 +75,7 @@ Code in this repository is Apache-2.0. Individual seed packs carry isolated
 
 `/seed` is excluded from `sdist` builds in `pyproject.toml`, while the
 protocol-agnostic `discovery_net.seeding` library ships in the package to power
-`discovery-net seed` and `discovery-net init`. `src/discovery_net/inspector/seed.py`
+`discovery-net seed`. `src/discovery_net/inspector/seed.py`
 is strictly the inspector's `--demo` fixture and is unrelated to packs in this
 directory.
 

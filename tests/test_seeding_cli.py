@@ -1,11 +1,10 @@
-"""End-to-end tests for ``CometBFTSeedTarget``, ``discovery-net seed``, and ``localnet.sh``."""
+"""End-to-end tests for ``CometBFTSeedTarget`` and ``discovery-net seed``."""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
-import subprocess
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -24,6 +23,12 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
+from discovery_net.entrypoints._seeding_target import (
+    CometBFTSeedTarget,
+    SeedDelta,
+    SeedTargetOptions,
+    count_seed_delta,
+)
 from discovery_net.entrypoints.cli import main
 from discovery_net.knowledge_graph import Contribution, ContributionKind
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerEntry, LocalArtifactLedger
@@ -39,12 +44,6 @@ from discovery_net.seeding import (
     SubmitRejected,
     load_seed_packs,
 )
-from discovery_net.setup.seeding_targets import (
-    CometBFTSeedTarget,
-    SeedDelta,
-    SeedTargetOptions,
-    count_seed_delta,
-)
 from discovery_net.submission import SubmissionError
 from discovery_net.wire import (
     decode_transaction,
@@ -54,7 +53,6 @@ from discovery_net.wire import (
 )
 
 _PACKS_ROOT = Path(__file__).resolve().parent.parent / "seed" / "packs"
-_LOCALNET_SH = Path(__file__).resolve().parent.parent / "localnet" / "localnet.sh"
 
 
 class _FakeCometBFTState:
@@ -450,22 +448,6 @@ def test_trusted_signers_ignores_spoofed_area_text(tmp_path: Path) -> None:
         skipped_nodes=0,
         skipped_edges=0,
     )
-
-
-def test_localnet_script_syntax_and_seed_help() -> None:
-    syntax = subprocess.run(["bash", "-n", str(_LOCALNET_SH)], capture_output=True, text=True)
-    assert syntax.returncode == 0, syntax.stderr
-    help_run = subprocess.run(["bash", str(_LOCALNET_SH), "--help"], capture_output=True, text=True)
-    assert help_run.returncode == 0
-    assert "--seed PACK" in help_run.stdout
-    assert "--accept-license ID" in help_run.stdout
-    bad = subprocess.run(
-        ["bash", str(_LOCALNET_SH), "--seed", "arxiv-math", "status", "node-a"],
-        capture_output=True,
-        text=True,
-    )
-    assert bad.returncode != 0
-    assert "only supported with 'bootstrap'" in bad.stderr
 
 
 def test_count_seed_delta_dedupes_edges_and_chain_id_mismatch_and_cache_invalidation(

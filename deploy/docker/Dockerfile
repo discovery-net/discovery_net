@@ -1,6 +1,6 @@
 FROM golang:1.25.0-bookworm@sha256:81dc45d05a7444ead8c92a389621fafabc8e40f8fd1a19d7e5df14e61e98bc1a AS cometbft
 
-COPY localnet/cometbft/ /build/cometbft/
+COPY build/cometbft/ /build/cometbft/
 RUN /build/cometbft/build.sh /out/cometbft
 
 FROM python:3.12.11-slim-bookworm@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7

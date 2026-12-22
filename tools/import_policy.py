@@ -7,7 +7,7 @@ from importlib.util import resolve_name
 from pathlib import Path
 
 _ROOT = Path("src/discovery_net")
-_APPLICATIONS = ("entrypoints", "inspector", "research", "graphql", "setup")
+_APPLICATIONS = ("entrypoints", "inspector", "research", "graphql")
 _FORBIDDEN = {
     "knowledge_graph": (*_APPLICATIONS, "node", "verification", "wire"),
     "wire": (*_APPLICATIONS, "node", "verification"),

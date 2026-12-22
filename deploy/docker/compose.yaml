@@ -22,8 +22,8 @@ services:
     <<: *service-security
     image: ${DISCOVERY_NET_IMAGE:-discovery-net-node:local}
     build:
-      context: ..
-      dockerfile: localnet/Dockerfile
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
     user: ${DISCOVERY_NET_UID:-1000}:${DISCOVERY_NET_GID:-1000}
     command:
       - discovery-node
@@ -55,8 +55,8 @@ services:
     <<: *service-security
     image: ${DISCOVERY_NET_IMAGE:-discovery-net-node:local}
     build:
-      context: ..
-      dockerfile: localnet/Dockerfile
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
     user: ${DISCOVERY_NET_UID:-1000}:${DISCOVERY_NET_GID:-1000}
     command:
       - discovery-cometbft

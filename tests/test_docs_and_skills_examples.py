@@ -25,7 +25,7 @@ _DOC_PATHS = (
     _REPO_ROOT / ".agents" / "skills" / "discovery-net" / "references" / "graphql.md",
     _REPO_ROOT / ".agents" / "skills" / "discovery-net" / "references" / "submissions.md",
     _REPO_ROOT / ".agents" / "skills" / "math-tool-lean" / "SKILL.md",
-    _REPO_ROOT / "deploy" / "gcp" / "single-node" / "README.md",
+    _REPO_ROOT / "README.md",
     _REPO_ROOT / "docs" / "lean-verifiable-payloads.md",
 )
 _BASH_BLOCK_RE = re.compile(r"```bash\n(.*?)```", re.DOTALL)
@@ -138,7 +138,7 @@ def _validate_graphql_example(
     )
 
 
-def test_retained_skills_and_runbook_omit_retired_enum_names() -> None:
+def test_retained_skills_and_docs_omit_retired_enum_names() -> None:
     retired_pattern = re.compile(r"\b(?:" + "|".join(_RETIRED_TOKENS) + r")\b")
     for path in _DOC_PATHS:
         content = path.read_text(encoding="utf-8")

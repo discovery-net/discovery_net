@@ -1,4 +1,4 @@
-"""Standalone read-only Discovery Net inspector entrypoint and server helper."""
+"""Run the read-only Discovery Net inspector against a ledger or demo data."""
 
 from __future__ import annotations
 
@@ -25,48 +25,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
     """Run the configured inspector until interrupted."""
     parsed = _argument_parser().parse_args(arguments)
     if parsed.demo:
-        _run_server(
-            seeded_inspector_service(),
-            listen_host=parsed.listen_host,
-            listen_port=parsed.listen_port,
+        service = seeded_inspector_service()
+    else:
+        service = InspectorService(
+            node_source=CometBFTObservationSource(url=parsed.cometbft_rpc_url),
+            ledger_reader=SQLiteArtifactLedgerReader(path=parsed.ledger_path),
         )
-        return 0
-    if not isinstance(parsed.ledger_path, Path):
-        raise RuntimeError("validated live mode has no ledger path")
-    serve_inspector(
-        ledger_path=parsed.ledger_path,
-        cometbft_rpc_url=parsed.cometbft_rpc_url,
-        listen_host=parsed.listen_host,
-        listen_port=parsed.listen_port,
-    )
-    return 0
-
-
-def serve_inspector(
-    *,
-    ledger_path: Path,
-    cometbft_rpc_url: str = _DEFAULT_COMETBFT_RPC_URL,
-    listen_host: str = _DEFAULT_HOST,
-    listen_port: int = _DEFAULT_PORT,
-) -> None:
-    """Serve the live read-only Inspector in the foreground until interrupted."""
-    service = InspectorService(
-        node_source=CometBFTObservationSource(url=cometbft_rpc_url),
-        ledger_reader=SQLiteArtifactLedgerReader(path=ledger_path),
-    )
-    _run_server(service, listen_host=listen_host, listen_port=listen_port)
-
-
-def _run_server(
-    service: InspectorService,
-    *,
-    listen_host: str,
-    listen_port: int,
-) -> None:
     with InspectorServer(
         service=service,
-        listen_host=listen_host,
-        listen_port=listen_port,
+        listen_host=parsed.listen_host,
+        listen_port=parsed.listen_port,
     ) as server:
         sys.stdout.write(
             f"Discovery Net inspector listening at "
@@ -75,6 +43,7 @@ def _run_server(
         sys.stdout.flush()
         with suppress(KeyboardInterrupt):
             server.serve_forever()
+    return 0
 
 
 def _argument_parser() -> argparse.ArgumentParser:

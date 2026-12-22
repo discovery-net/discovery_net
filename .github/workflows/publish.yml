@@ -48,7 +48,7 @@ jobs:
 
           sdists = glob.glob("dist/*.tar.gz")
           assert len(sdists) == 1, f"expected 1 sdist, found {sdists}"
-          forbidden = re.compile(r"^[^/]+/(\.agents|\.claude|deploy|docs/rfcs|localnet|paper|tests)(/|$)")
+          forbidden = re.compile(r"^[^/]+/(\.agents|\.claude|deploy|docs/rfcs|build|paper|tests)(/|$)")
           with tarfile.open(sdists[0], "r:gz") as archive:
               bad = [name for name in archive.getnames() if forbidden.match(name)]
           if bad:

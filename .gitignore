@@ -6,6 +6,9 @@ __pycache__/
 .ruff_cache/
 .venv/
 build/
+!/build/
+/build/*
+!/build/cometbft/
 dist/
 node_modules/
 *.egg-info/
@@ -14,22 +17,19 @@ node_modules/
 # Local node identities, ledgers, and signing keys.
 /run/
 
-# Terraform runtime data. Commit only *.tfvars.example templates.
+# Keep local infrastructure state and credentials private.
 **/.terraform/
 *.tfplan
 *.tfstate
 *.tfstate.*
 *.tfvars
-!*.tfvars.example
+tfplan
 
 # Session-local handoff and follow-up notes.
 *.local.md
 
 # Generated contributor and agent signing keys.
 *.pem
-
-# Terraform plan files saved without the .tfplan extension.
-tfplan
 
 # The repository is installed with pip; uv's lockfile is a local convenience.
 uv.lock
