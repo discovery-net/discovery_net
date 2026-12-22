@@ -672,6 +672,8 @@ def test_sanitize_log_detail_strips_control_and_ansi_chars() -> None:
 
 def test_lean_config_canonical_paths_and_eager_mathlib_validation(tmp_path: Path) -> None:
     assert DEFAULT_MATHLIB_VERSION == "4.36.0"
+    with pytest.raises(ValueError, match="checker_cache_dir"):
+        LeanCheckerConfig(checker_cache_dir=Path("/checker\x00bad"))
     sb = SandboxConfig(cgroup_root=Path("/sys/fs/cgroup/dn"))
     assert sb.cgroup_root == Path("/sys/fs/cgroup/dn")
     with pytest.raises(ValueError, match="cgroup_root"):
@@ -1483,6 +1485,7 @@ def test_static_policy_fingerprint_and_fail_closed_default(
     c2 = LeanArtifactChecker(
         LeanCheckerConfig(
             lean_binary="/other/lean",
+            checker_cache_dir=Path("/unused/checker"),
             timeout_seconds=99.0,
             max_output_bytes=1234,
             sandbox=SandboxConfig(

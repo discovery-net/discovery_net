@@ -84,8 +84,8 @@ class LeanArtifactChecker:
     Constructs without spawning subprocesses; Lean toolchain discovery and
     kernel-checker compilation happen lazily inside budgeted calls (or upfront
     via ``warm_up`` under a dedicated startup budget). Use as a context manager
-    or call ``close()`` to clean up cached checker build artifacts
-    deterministically.
+    or call ``close()`` to remove the private workspace. An optional native
+    build cache survives closing the checker.
     """
 
     __slots__ = (

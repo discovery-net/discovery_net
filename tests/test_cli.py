@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -100,6 +101,14 @@ TRANSACTION_HASH = "A" * 64
 PARENT_REF = ArtifactRef("bafkreiheoeszncz3oecj7pciali6ictr5ijvtxwpvowpoczulcadpvh7bq")
 OTHER_REF = ArtifactRef("bafkreickvwi5x3dzjh5ap7qa5onmiusawgdigfdufxph4v5ubzgku2aymm")
 _LEAN_436 = (_LEAN_436_BIN, "leanprover/lean4:v4.36.0") if _LEAN_436_BIN is not None else None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_cli_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Shares one native build across CLI tests without touching the user's cache."""
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("cli-cache")))
+        yield
 
 
 class _FakeChecker:
@@ -727,6 +736,21 @@ def test_draft_rejects_ambiguous_entrypoint_and_missing_or_invalid_references(
     assert f"--lean-dependency {PARENT_REF}" in capsys.readouterr().err
     assert main((*linked, "--lean-assumption", ref, "--lean-toolchain=other")) == 1
     assert "does not match" in capsys.readouterr().err
+
+
+def test_cli_checker_cache_is_independent_of_proof_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    source = tmp_path / "proof.lean"
+    source.write_text("theorem p : True := trivial\n", encoding="utf-8")
+    args = ("verify-draft", f"--file=Proof.lean={source}", "--lean-declaration=p")
+    with patch("discovery_net.entrypoints._verification.LeanArtifactChecker") as checker:
+        checker.return_value.warm_up.return_value = Incomplete("sandbox_unavailable")
+        assert main(args) == 1
+        assert checker.call_args.args[0].checker_cache_dir == tmp_path / "discovery-net/checker"
+        assert main((*args, "--no-checker-cache", f"--cache-dir={tmp_path / 'proofs'}")) == 1
+        assert checker.call_args.args[0].checker_cache_dir is None
 
 
 @requires_lean_436

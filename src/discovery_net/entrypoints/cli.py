@@ -339,6 +339,7 @@ def _verify(arguments: argparse.Namespace) -> int:
         timeout_seconds=arguments.timeout_seconds,
         total_timeout_seconds=arguments.total_timeout_seconds,
         cache_dir=arguments.cache_dir,
+        use_checker_cache=arguments.use_checker_cache,
         mode=arguments.mode,
         cgroup_root=arguments.cgroup_root,
     )

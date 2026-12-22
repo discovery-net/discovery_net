@@ -65,13 +65,13 @@ def _observe_startup(checker: LeanArtifactChecker) -> Startup:
 
     def timed(
         manager: _ToolchainManager, directory: Path, lean: _DiscoveredLean, budget: Budget
-    ) -> tuple[Path, Path | None]:
+    ) -> Path | None:
         nonlocal builds, build_ms, native
         start = perf_counter_ns()
         result = compile_checker(manager, directory, lean, budget)
         build_ms += (perf_counter_ns() - start) / _NS_PER_MS
         builds += 1
-        native = result[1] is not None
+        native = result is not None
         return result
 
     with patch.object(_ToolchainManager, "_compile_checker_in_dir", timed):
@@ -81,10 +81,10 @@ def _observe_startup(checker: LeanArtifactChecker) -> Startup:
     return Startup(ms, builds, build_ms, native)
 
 
-def run_startup(lean_binary: str) -> tuple[Startup, Startup]:
-    """Times the first and second warm-ups of a checker in a fresh interpreter."""
+def run_startup(lean_binary: str, cache_dir: Path) -> tuple[Startup, Startup]:
+    """Times two warm-ups in a fresh interpreter sharing the build cache."""
     result = subprocess.run(
-        [sys.executable, "-m", "benchmarks._lean_probes", lean_binary],
+        [sys.executable, "-m", "benchmarks._lean_probes", lean_binary, str(cache_dir)],
         cwd=_ROOT,
         env=os.environ | {"PYTHONPATH": str(_ROOT / "src")},
         stdout=subprocess.PIPE,
@@ -200,5 +200,6 @@ def run_imports(lean_binary: str, root: Path, proofs: int) -> list[ImportSample]
 
 
 if __name__ == "__main__":
-    with LeanArtifactChecker(LeanCheckerConfig(lean_binary=sys.argv[1])) as instance:
+    config = LeanCheckerConfig(lean_binary=sys.argv[1], checker_cache_dir=Path(sys.argv[2]))
+    with LeanArtifactChecker(config) as instance:
         print(json.dumps([asdict(_observe_startup(instance)) for _ in range(2)]))
