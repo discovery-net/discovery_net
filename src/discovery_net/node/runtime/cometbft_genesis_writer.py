@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 import tempfile
 from datetime import UTC, datetime
@@ -13,6 +12,7 @@ from typing import final
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from discovery_net.node.runtime._atomic_files import create_file
 from discovery_net.node.runtime._cometbft_limits import (
     MAX_CHAIN_ID_CHARACTERS,
     MAX_TOTAL_VOTING_POWER,
@@ -73,13 +73,11 @@ class CometBFTGenesisWriter:
     ) -> GenesisTrustAnchor:
         """Write one new genesis and return the trust anchor for its exact bytes."""
         _validate_inputs(
-            path=path,
-            chain_id=chain_id,
-            genesis_time=genesis_time,
-            validators=validators,
+            path=path, chain_id=chain_id, genesis_time=genesis_time, validators=validators
         )
+        exists_message = f"genesis already exists: {path}"
         if path.exists():
-            raise FileExistsError(f"genesis already exists: {path}")
+            raise FileExistsError(exists_message)
 
         self._process.require_compatible_command_surface()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,7 +92,7 @@ class CometBFTGenesisWriter:
                 validators=validators,
             )
             _GenesisDocument.model_validate_json(content)
-            _write_new_file(path, content)
+            create_file(path, content, mode=0o644, exists_message=exists_message)
         except ValidationError as error:
             raise ValueError("formed genesis is not a supported CometBFT document") from error
         finally:
@@ -178,29 +176,3 @@ def _render_genesis(
 def _rfc3339(value: datetime) -> str:
     utc = value.astimezone(UTC)
     return utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
-def _write_new_file(path: Path, content: bytes) -> None:
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as temporary_file:
-            temporary_file.write(content)
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-        temporary_path.chmod(0o644)
-        try:
-            os.link(temporary_path, path)
-        except FileExistsError:
-            raise FileExistsError(f"genesis already exists: {path}") from None
-        _sync_directory(path.parent)
-    finally:
-        temporary_path.unlink(missing_ok=True)
-
-
-def _sync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)

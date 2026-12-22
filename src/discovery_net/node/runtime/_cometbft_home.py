@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import final
 
+from discovery_net.node.runtime._atomic_files import replace_file, sync_path
 from discovery_net.node.runtime._cometbft_config import _CometBFTConfig
 from discovery_net.node.runtime._cometbft_process import _CometBFTProcess
 from discovery_net.node.runtime._validator_identity_files import _VerifiedValidatorIdentity
@@ -72,13 +73,10 @@ class _CometBFTHome:
                 self._process.initialize(home=staging)
                 _require_complete_home(staging)
                 _VerifiedValidatorIdentity.from_identity(ValidatorIdentity(directory=staging))
-                _replace_genesis(
-                    staging / "config" / "genesis.json",
-                    _UNBOUND_VALIDATOR_GENESIS,
-                )
+                _replace_genesis(staging, _UNBOUND_VALIDATOR_GENESIS)
                 _sync_tree(staging)
                 staging.rename(self._path)
-                _sync_directory(parent)
+                sync_path(parent)
             finally:
                 if staging.exists():
                     shutil.rmtree(staging)
@@ -108,7 +106,7 @@ class _CometBFTHome:
                 return
             if installed_genesis != _UNBOUND_VALIDATOR_GENESIS:
                 raise ValueError("validator home is not awaiting its network genesis")
-            _replace_genesis(self._path / "config" / "genesis.json", genesis.content)
+            _replace_genesis(self._path, genesis.content)
 
     def _prepare_new(self, *, genesis: _VerifiedGenesis, settings: NodeLaunchSettings) -> None:
         staging = Path(tempfile.mkdtemp(prefix=f".{self._path.name}.", dir=self._path.parent))
@@ -120,7 +118,7 @@ class _CometBFTHome:
             )
             if generated_validator_key in genesis.document.validator_public_keys:
                 raise ValueError("generated validator key is already in the genesis validator set")
-            _replace_genesis(staging / "config" / "genesis.json", genesis.content)
+            _replace_genesis(staging, genesis.content)
             self._config.apply_and_verify(
                 path=staging / "config" / "config.toml",
                 settings=settings,
@@ -128,7 +126,7 @@ class _CometBFTHome:
             _require_complete_home(staging)
             _sync_tree(staging)
             staging.rename(self._path)
-            _sync_directory(self._path.parent)
+            sync_path(self._path.parent)
         finally:
             if staging.exists():
                 shutil.rmtree(staging)
@@ -188,19 +186,8 @@ def _validator_public_key(path: Path) -> tuple[str, str]:
     return key_type, value
 
 
-def _replace_genesis(path: Path, content: bytes) -> None:
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as temporary_file:
-            temporary_file.write(content)
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-        temporary_path.chmod(0o644)
-        os.replace(temporary_path, path)
-        _sync_directory(path.parent)
-    finally:
-        temporary_path.unlink(missing_ok=True)
+def _replace_genesis(home: Path, content: bytes) -> None:
+    replace_file(home / "config" / "genesis.json", content, mode=0o644)
 
 
 @contextmanager
@@ -216,20 +203,6 @@ def _exclusive_lock(path: Path) -> Iterator[None]:
 
 def _sync_tree(root: Path) -> None:
     for path in sorted(root.rglob("*"), reverse=True):
-        if path.is_file():
-            descriptor = os.open(path, os.O_RDONLY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        elif path.is_dir():
-            _sync_directory(path)
-    _sync_directory(root)
-
-
-def _sync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+        if path.is_file() or path.is_dir():
+            sync_path(path)
+    sync_path(root)
