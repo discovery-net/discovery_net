@@ -23,6 +23,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from discovery_net.seeding.models import (
     MAX_SEED_FILES_TOTAL_BYTES,
@@ -128,6 +129,9 @@ class _DeclRecord:
     module_title: str
     module_refs: tuple[str, ...]
     bucket: str
+    context_doc: str = ""
+    has_sorry: bool = True
+    is_negated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,43 +457,325 @@ def _strip_leading_set_options(code: str) -> str:
     return re.sub(r"^(?:\s*set_option\s+[^\n]+\bin\s*)+", "", code).lstrip()
 
 
-def _human_title(qualified_name: str, module_title: str, sibling_count: int) -> str:
+_TEX_SYMBOLS: dict[str, str] = {
+    r"\Gamma": "Γ",
+    r"\Phi": "Φ",
+    r"\cdot": "·",
+    r"\cdots": "⋯",
+    r"\delta": "δ",
+    r"\det": "det",
+    r"\dots": "…",
+    r"\equiv": "≡",
+    r"\exp": "exp",
+    r"\gcd": "gcd",
+    r"\ge": "≥",
+    r"\geq": "≥",
+    r"\in": "∈",
+    r"\le": "≤",
+    r"\leq": "≤",
+    r"\left": "",
+    r"\lfloor": "⌊",
+    r"\ln": "ln",
+    r"\log": "log",
+    r"\mid": "∣",  # noqa: RUF001
+    r"\notin": "∉",
+    r"\phi": "φ",
+    r"\varphi": "φ",
+    r"\pi": "π",
+    r"\pm": "±",
+    r"\prod": "∏",
+    r"\rfloor": "⌋",
+    r"\right": "",
+    r"\sigma": "σ",  # noqa: RUF001
+    r"\sqrt": "√",
+    r"\sum": "∑",
+    r"\tau": "τ",
+    r"\to": "→",
+    r"\zeta": "ζ",
+    r"\bmod": "mod",
+}
+_TEX_SUP_MAP = str.maketrans("0123456789+-=()nijk", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱʲᵏ")
+_TEX_SUB_MAP = str.maketrans("0123456789+-=()aeijklmnoprstuvx", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ")
+_TEX_UNBRACED_FRAC_RE = re.compile(r"\\frac\s+([A-Za-z0-9])\s*\{([^{}]+)\}")
+_ATTRIBUTION_DASH_RE = re.compile(
+    r"^[-–—]\s+(_?[A-Z][^\n]{2,80}?(?:1[89]\d{2}|20\d{2})\.?)\s*$"  # noqa: RUF001
+)
+_DANGLING_ABOVE_RE = re.compile(
+    r"\b(?:defined above|operation defined above|above definition|as above)\b", re.I
+)
+_OEIS_ASSOC_RE = re.compile(r"^Conjectures?\s+associated\s+with\s+(A\d{6})\Z", re.I)
+_OEIS_BARE_LINK_RE = re.compile(r"^\[(A\d{6})\]\((https://oeis\.org/\1/?)\)")
+_INLINE_EXPANSION_NOTES: dict[tuple[str, str], str] = {
+    (
+        "FormalConjectures/Millennium/RiemannHypothesis.lean",
+        "RiemannHypothesis.riemannHypothesis",
+    ): (
+        "This node expands the statement inline as "
+        "`FormalConjectures.RiemannHypothesis.riemann_hypothesis` "
+        "(using `riemannZeta` from `Mathlib.NumberTheory.LSeries.RiemannZeta`)."
+    ),
+}
+
+
+def _replace_tex_command_pair(text: str, cmd: str, fmt: str) -> str:
+    pattern = re.compile(rf"\\{cmd}\s*\{{([^{{}}]+)\}}\s*\{{([^{{}}]+)\}}")
+    while (updated := pattern.sub(fmt, text)) != text:
+        text = updated
+    return text
+
+
+def _map_script(chars: str, table: dict[int, int], prefix: str) -> str:
+    if chars and all(ord(ch) in table for ch in chars):
+        return chars.translate(table)
+    return f"{prefix}({chars})"
+
+
+def _tex_to_unicode(text: str) -> str:
+    """Converts simple inline TeX math in titles to readable plain Unicode text."""
+    if "$" not in text and "`" not in text and "\\" not in text:
+        return text
+    out = text.replace("`", "")
+    # Process inline math segments; drop delimiters and translate known commands.
+    segments: list[str] = []
+    pos = 0
+    for match in re.finditer(r"\$([^$]+)\$", out):
+        segments.append(out[pos : match.start()])
+        expr = match.group(1)
+        expr = re.sub(r"\\(?:text|textrm|mathrm|operatorname)\s*\{([^{}]+)\}", r"\1", expr)
+        expr = expr.replace(r"\{", "\ue000LBRACE\ue001").replace(r"\}", "\ue000RBRACE\ue001")
+        expr = re.sub(r"\\pmod\s*\{([^{}]+)\}", r"(mod \1)", expr)
+        expr = re.sub(r"\\pmod\s+([A-Za-z0-9]+)", r"(mod \1)", expr)
+        expr = re.sub(r"\\frac\s+([A-Za-z0-9])\s+([A-Za-z0-9])(?![A-Za-z0-9])", r"\1/\2", expr)
+        expr = _TEX_UNBRACED_FRAC_RE.sub(r"\1/(\2)", expr)
+        for cmd, sym in sorted(_TEX_SYMBOLS.items(), key=lambda kv: -len(kv[0])):
+            expr = re.sub(rf"{re.escape(cmd)}(?![A-Za-z])", sym, expr)
+        expr = re.sub(
+            r"\^\{([^{}]+)\}", lambda m: _map_script(m.group(1).strip(), _TEX_SUP_MAP, "^"), expr
+        )
+        expr = re.sub(
+            r"_\{([^{}]+)\}", lambda m: _map_script(m.group(1).strip(), _TEX_SUB_MAP, "_"), expr
+        )
+        expr = _replace_tex_command_pair(expr, "frac", r"(\1)/(\2)")
+        expr = _replace_tex_command_pair(expr, "binom", r"C(\1, \2)")
+        expr = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"√(\1)", expr)
+        expr = re.sub(r"\\frac\s*\(([^{}()]+)\)\s*\(([^{}()]+)\)", r"(\1)/(\2)", expr)
+        expr = expr.replace("{", "").replace("}", "")
+        expr = expr.replace("\ue000LBRACE\ue001", "{").replace("\ue000RBRACE\ue001", "}")
+        expr = re.sub(r"\(\s*([A-Za-z0-9]+)\s*\)/\(\s*([A-Za-z0-9]+)\s*\)", r"\1/\2", expr)
+        expr = re.sub(r"√\(([A-Za-z0-9])\)", r"√\1", expr)
+        expr = re.sub(r"\s+", " ", expr).strip()
+        segments.append(expr)
+        pos = match.end()
+    segments.append(out[pos:])
+    return re.sub(r"\s+", " ", "".join(segments)).strip()
+
+
+def _clean_title_base(module_title: str) -> str:
+    if not module_title:
+        return ""
+    if match := _OEIS_ASSOC_RE.match(module_title.strip()):
+        return f"OEIS {match.group(1).upper()}"
+    return _tex_to_unicode(module_title)
+
+
+def _is_redundant_leaf(leaf: str, base: str) -> bool:
+    leaf_cf = re.sub(r"[^a-z0-9]", "", leaf.casefold())
+    base_cf = re.sub(r"[^a-z0-9]", "", base.casefold())
+    if not leaf_cf or leaf_cf == base_cf:
+        return True
+    if base_cf.startswith("erd") and re.fullmatch(r"erdos\d+", leaf_cf):
+        return True
+    return leaf_cf == "riemannhypothesis" and "riemannhypothesis" in base_cf
+
+
+def _human_title(
+    qualified_name: str,
+    module_title: str,
+    sibling_count: int,
+    *,
+    is_negated_disproof: bool = False,
+) -> str:
     leaf = qualified_name.rsplit(".", maxsplit=1)[-1].replace("_", " ").strip()
-    if module_title and (sibling_count == 1 or leaf.casefold() == module_title.casefold()):
-        return module_title
-    if module_title:
-        return f"{module_title}: {leaf}" if leaf else module_title
-    return leaf[:1].upper() + leaf[1:] if leaf else qualified_name
+    base = _clean_title_base(module_title)
+    if base:
+        if sibling_count == 1 or _is_redundant_leaf(leaf, base):
+            title = base
+        elif ".parts." in qualified_name and leaf:
+            title = f"{base} (part {leaf})"
+        elif ".variants." in qualified_name and leaf:
+            title = f"{base} ({leaf})"
+        else:
+            title = f"{base} ({leaf})" if leaf else base
+    else:
+        title = leaf[:1].upper() + leaf[1:] if leaf else qualified_name
+    if is_negated_disproof and "disproved" not in title.casefold():
+        title = f"{title} (disproved)"
+    return title
+
+
+def _prepend_context_doc(doc: str, idx: int, commands: list[_Command]) -> str:
+    """Pulls the preceding definition docstring when prose says 'defined above'."""
+    if not doc or not _DANGLING_ABOVE_RE.search(doc):
+        return ""
+    for prev_idx in range(idx - 1, -1, -1):
+        prev_doc, _, prev_code = _extract_attr_and_code(commands[prev_idx].text)
+        decl = _DECL_HEAD_RE.match(_strip_leading_set_options(prev_code))
+        if decl and decl.group(1) in {"def", "abbrev", "structure", "inductive"} and prev_doc:
+            if prev_doc.strip() not in doc:
+                return prev_doc.strip()
+            break
+    return ""
+
+
+def _format_prose(raw_doc: str) -> str:
+    """Normalizes docstring Markdown without altering mathematical formulas."""
+    # Downgrade top-level headings inside upstream prose so they stay below ### sections.
+    text = re.sub(r"^(#{1,3})\s+", "#### ", raw_doc.strip(), flags=re.M)
+    paragraphs = re.split(r"\n{2,}", text)
+    formatted: list[str] = []
+    for para in paragraphs:
+        lines = para.splitlines()
+        if not lines:
+            continue
+        attr_match = _ATTRIBUTION_DASH_RE.match(lines[-1].strip())
+        if attr_match and len(lines) >= 2:
+            body_lines = lines[:-1]
+            attr = f"— {attr_match.group(1)}"
+            joined_body = "\n".join(body_lines).strip()
+            if joined_body.startswith(('"', "“")):
+                quoted = "\n".join(f"> {line}" if line.strip() else ">" for line in body_lines)
+                formatted.append(f"{quoted}\n>\n> {attr}")
+            else:
+                formatted.append(f"{joined_body}\n\n{attr}")
+        elif attr_match and len(lines) == 1:
+            formatted.append(f"— {attr_match.group(1)}")
+        else:
+            formatted.append(para)
+    return "\n\n".join(formatted)
+
+
+def _format_ref_item(ref: str) -> str:
+    return _OEIS_BARE_LINK_RE.sub(r"[OEIS \1](\2)", ref.strip())
+
+
+def _github_proof_label(segs: list[str], fragment: str) -> str | None:
+    if len(segs) >= 5 and segs[2] == "blob":
+        frag = f"#{fragment}" if fragment else ""
+        return f"{segs[0]}/{segs[1]} (`{segs[-1]}{frag}`)"
+    return f"{segs[0]}/{segs[1]}" if len(segs) >= 2 else None
+
+
+def _host_proof_label(host: str, path: str, query: str, fragment: str) -> str | None:
+    segs = path.split("/")
+    if host == "palomar-registry.org":
+        return parse_qs(query).get("id", [""])[0] or None
+    if host == "github.com":
+        return _github_proof_label(segs, fragment)
+    if host in {"gist.github.com", "gist.githubusercontent.com"}:
+        user = segs[0] if segs else "gist"
+        tail = fragment or (segs[-1] if len(segs) > 2 else "gist")
+        return f"gist:{user} (`{tail}`)"
+    if host == "arxiv.org" and path.startswith("abs/"):
+        return f"arXiv:{path.removeprefix('abs/')}"
+    if host == "oeis.org" and re.fullmatch(r"A\d{6}", path):
+        return f"OEIS {path}"
+    if host == "en.wikipedia.org" and path.startswith("wiki/"):
+        return f"Wikipedia: {unquote(path.removeprefix('wiki/')).replace('_', ' ')}"
+    if host == "www.erdosproblems.com":
+        return f"erdosproblems.com/{path}"
+    return None
+
+
+def _format_proof_link(url: str) -> str:
+    parts = urlsplit(url)
+    host = parts.netloc.lower()
+    path = parts.path.strip("/")
+    label = _host_proof_label(host, path, parts.query, parts.fragment)
+    if label is None:
+        short_path = f"/{path}" if path else ""
+        if len(short_path) > 48:
+            short_path = f"{short_path[:45]}…"
+        label = f"{host}{short_path}"
+    return f"[{label}]({url})"
+
+
+def _is_negated_theorem(raw_cmd: str) -> bool:
+    _, _, raw_code = _extract_attr_and_code(raw_cmd)
+    code = _strip_leading_set_options(raw_code)
+    colon = code.find(":")
+    if colon == -1:
+        return False
+    return bool(re.match(r"\s*(?:¬|Not\b)", code[colon + 1 :]))
 
 
 def _format_body(rec: _DeclRecord, commit_sha: str, license_label: str) -> str:
-    lines: list[str] = []
-    if rec.doc:
-        lines.append(rec.doc)
-        lines.append("")
-    else:
-        lines.append(f"Formal mathematical statement `{rec.qualified_name}`.")
-        lines.append("")
-    lines.append(f"Upstream declaration: `{rec.qualified_name}` (`{rec.rel_path}`).")
-    cat_note = rec.category + (" (question)" if rec.is_question else "")
-    lines.append(f"Upstream category: {cat_note} (external upstream label at import; unverified).")
-    if rec.formal_proofs:
-        lines.append("Upstream formal proof link(s) (external; not verified on chain):")
-        for url in rec.formal_proofs:
-            lines.append(f"- {url}")
-    if rec.module_refs:
-        lines.append("")
-        lines.append("### References")
-        for ref in rec.module_refs:
-            lines.append(f"- {ref}")
-    lines.append("")
-    lines.append(
-        f"Source: google-deepmind/formal-conjectures (`{rec.rel_path}` at "
-        f"[upstream]({FC_REPO_URL}/blob/{commit_sha}/{rec.rel_path})), {license_label}."
+    sections: list[str] = []
+    if rec.module_title and ("$" in rec.module_title or "`" in rec.module_title):
+        sections.append(f"**Formal title:** {rec.module_title}")
+
+    override_note = _INLINE_EXPANSION_NOTES.get((rec.rel_path, rec.qualified_name))
+    doc_text = rec.doc
+    if override_note is not None and doc_text:
+        doc_text = re.sub(
+            r"\n*This uses the `RiemannHypothesis` type from Mathlib[\s\S]*?(?=\n\n|\Z)",
+            f"\n\n{override_note}",
+            doc_text,
+        )
+    if rec.context_doc:
+        doc_text = f"{rec.context_doc}\n\n{doc_text}" if doc_text else rec.context_doc
+
+    is_negated_disproof = (
+        rec.category == "research solved"
+        and rec.is_negated
+        and bool(re.search(r"\bdisprov(?:ed|en)\b", doc_text, re.I))
     )
-    lines.append("")
-    lines.append(f"Seed ID: {rec.logical_id}")
-    return "\n".join(lines)
+    if is_negated_disproof:
+        sections.append(
+            "> **Formalized negation:** Upstream marks this statement disproved; "
+            "the attached Lean theorem states its negation."
+        )
+
+    if doc_text:
+        sections.append(_format_prose(doc_text))
+    else:
+        sections.append(f"Formal mathematical statement `{rec.qualified_name}`.")
+
+    if rec.module_refs:
+        ref_lines = ["### References", *(_format_ref_bullet(ref) for ref in rec.module_refs)]
+        sections.append("\n".join(ref_lines))
+
+    short_sha = commit_sha[:7]
+    cat_note = rec.category + (" (question)" if rec.is_question else "")
+    status_detail = (
+        "external label; statement only here"
+        if rec.has_sorry
+        else "external label; includes upstream proof term"
+    )
+    if rec.category == "research open":
+        status_detail = "external label; unverified"
+    prov_lines = [
+        "### Provenance",
+        f"- **Upstream status:** `{cat_note}` ({status_detail})",
+    ]
+    if rec.formal_proofs:
+        proof_links = ", ".join(_format_proof_link(url) for url in rec.formal_proofs)
+        label = "External proof" if len(rec.formal_proofs) == 1 else "External proofs"
+        prov_lines.append(f"- **{label}:** {proof_links}")
+    prov_lines.append(f"- **Upstream declaration:** `{rec.qualified_name}`")
+    if rec.lean_declaration != rec.qualified_name:
+        prov_lines.append(f"- **Packaged declaration:** `{rec.lean_declaration}`")
+    prov_lines.append(
+        f"- **Source:** `google-deepmind/formal-conjectures` — "
+        f"[`{rec.rel_path}` at `{short_sha}`]({FC_REPO_URL}/blob/{commit_sha}/{rec.rel_path}) "
+        f"(`{license_label}`)"
+    )
+    sections.append("\n".join(prov_lines))
+    sections.append(f"Seed ID: {rec.logical_id}")
+    return "\n\n".join(sections)
+
+
+def _format_ref_bullet(ref: str) -> str:
+    return f"- {_format_ref_item(ref)}"
 
 
 def _bucket_for_rel(rel_path: str) -> str:
@@ -676,6 +962,9 @@ def _process_file(
                 module_title=module_title,
                 module_refs=module_refs,
                 bucket=bucket,
+                context_doc=_prepend_context_doc(doc, idx, commands),
+                has_sorry=_has_code_sorry(content),
+                is_negated=_is_negated_theorem(raw_cmd),
             )
         )
         stats[f"included:{bucket}"] += 1
@@ -756,15 +1045,20 @@ def build_packs(fc_repo: Path, packs_root: Path, retrieved_at: str) -> Counter[s
         nodes: list[SeedNode] = []
         edges: list[SeedEdge] = []
         for rec in recs:
-            # Strip commit_sha from body so manifest-only bumps don't churn unchanged rows.
-            body = _format_body(rec, commit_sha, license_label).replace(
-                f"/blob/{commit_sha}/", "/blob/main/"
+            body = _format_body(rec, commit_sha, license_label)
+            is_negated_disproof = (
+                rec.category == "research solved"
+                and rec.is_negated
+                and bool(re.search(r"\bdisprov(?:ed|en)\b", rec.doc, re.I))
             )
             nodes.append(
                 SeedNode(
                     logical_id=rec.logical_id,
                     title=_human_title(
-                        rec.qualified_name, rec.module_title, sibling_counts[rec.rel_path]
+                        rec.qualified_name,
+                        rec.module_title,
+                        sibling_counts[rec.rel_path],
+                        is_negated_disproof=is_negated_disproof,
                     ),
                     body=body,
                     kind="claim",

@@ -41,11 +41,15 @@ commit `3858303ed9cd3f4860976abdb24055fbfd8fadd3`, retrieved `2026-12-21`.)*
     ``Source: arXiv Category Taxonomy (`math.XX`), CC0 1.0.``
 - **Statement nodes** (`kind: "claim"`) embed inline `files: [{path, content}]`
   and a `SeedLeanSpec` (`role: "statement"`, `toolchain: "leanprover/lean4:v4.36.0"`).
-  Normative Lean code lives exclusively in `files`; `body` holds the upstream
-  description, declaration path, verbatim upstream `category` label (unverified
-  on chain), optional upstream `formal_proof` links (external; unverified),
-  `### References`, source citation, and a trailing `Seed ID: <logical_id>` line
-  used for signer-scoped idempotency matching.
+  Normative Lean code lives exclusively in `files`. Titles convert inline TeX
+  to plain Unicode (matching MSC2020) and drop generic plural/redundant suffixes;
+  `body` starts with `**Formal title:**` when the upstream heading had TeX or
+  backticks, normalizes quoted OEIS attributions into Markdown blockquotes,
+  includes preceding context docstrings when prose references them, adds a
+  formalized-negation callout on negated disproofs, and ends with
+  `### References`, `### Provenance` (pinned commit link, labeled external
+  proof links, and upstream declaration), and a trailing
+  `Seed ID: <logical_id>` line used for signer-scoped idempotency matching.
 - **Inline vs. imported statements:** concise statements may expand the full
   proposition inline (e.g. `RiemannHypothesis` writes out `∀ (s : ℂ), ...`
   explicitly while importing `Mathlib.NumberTheory.LSeries.RiemannZeta` for `ℂ`

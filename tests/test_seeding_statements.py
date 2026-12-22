@@ -241,6 +241,10 @@ def test_committed_fc_packs_and_mappings_load_cleanly() -> None:
     assert "riemannZeta s = 0" in rh.files[0].content
     assert f"\n\nSeed ID: {rh.logical_id}" in rh.body
     assert "https://github.com/leanprover-community/riemann-hypothesis" in rh.body
+    assert "This uses the `RiemannHypothesis` type from Mathlib" not in rh.body
+    assert "expands the statement inline as `FormalConjectures.RiemannHypothesis." in rh.body
+    assert "### Provenance" in rh.body
+    assert "/blob/3858303ed9cd3f4860976abdb24055fbfd8fadd3/" in rh.body
 
     sa_nodes = {n.logical_id: n for n in by_id["formal-conjectures-cc-by-sa"].nodes}
     collatz = sa_nodes[
@@ -249,6 +253,16 @@ def test_committed_fc_packs_and_mappings_load_cleanly() -> None:
     assert collatz.kind == "claim"
     assert "def collatzStep" in collatz.files[0].content
     assert "collatz_conjecture" in collatz.files[0].content
+    assert "Consider the following operation on the natural numbers:" in collatz.body
+
+    a158110 = sa_nodes[LogicalId("fc:OEIS.158110:OeisA158110.conjecture")]
+    assert "> — Paul D. Hanna, Mar 19 2009." in a158110.body
+    assert "- Paul D. Hanna" not in a158110.body
+    assert "**Formal title:**" in a158110.body
+
+    a234360 = sa_nodes[LogicalId("fc:OEIS.234360:OeisA234360.conjecture_2")]
+    assert "> **Formalized negation:**" in a234360.body
+    assert "[PALOMAR-2026-11-28-000005]" in a234360.body
 
     banned_re = re.compile(
         r"\b(?:decide\s*\+\s*kernel|Lean\.ofReduceBool|Lean\.trustCompiler|"
@@ -259,6 +273,11 @@ def test_committed_fc_packs_and_mappings_load_cleanly() -> None:
     for pid in ("formal-conjectures", "formal-conjectures-cc-by-sa", "formal-conjectures-arxiv"):
         for node in by_id[pid].nodes:
             assert node.logical_id.startswith("fc:")
+            assert "$" not in node.title, node.logical_id
+            assert "\\" not in node.title, node.logical_id
+            assert "`" not in node.title, node.logical_id
+            assert "### Provenance" in node.body, node.logical_id
+            assert "at `3858303`" in node.body, node.logical_id
             assert node.lean is not None
             folded = node.lean.entrypoint.casefold()
             assert folded not in entrypoints
