@@ -1,8 +1,9 @@
 # Validates encoded network transactions without changing node state.
 
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import Enum, IntEnum
 from graphlib import CycleError, TopologicalSorter
+from typing import Final
 
 from discovery_net.knowledge_graph import (
     ACYCLIC_RELATION_KINDS,
@@ -12,6 +13,7 @@ from discovery_net.knowledge_graph import (
     ContributionKind,
     ContributionRelation,
     RelationKind,
+    ValidationFailure,
     validate_lean_reference_endpoints,
     validate_relation_endpoints,
 )
@@ -19,12 +21,27 @@ from discovery_net.node.local_artifact_ledger import ArtifactLedgerLookup
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
     CodecError,
+    SignedEnvelope,
+    SignedTransaction,
     TransactionLimitError,
     artifact_ref,
     decode_payload,
     decode_transaction,
     verify_transaction,
 )
+
+MAX_TRANSACTION_REASON_LENGTH: Final[int] = 256
+_DEFAULT_REJECTION_REASON: Final[str] = "transaction rejected"
+
+
+def _bound_reason(reason: str) -> str:
+    """Normalize and bound a rejection reason for single-line printable ABCI logs."""
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in reason).split())
+    if not cleaned:
+        return _DEFAULT_REJECTION_REASON
+    if len(cleaned) > MAX_TRANSACTION_REASON_LENGTH:
+        return f"{cleaned[: MAX_TRANSACTION_REASON_LENGTH - 3]}..."
+    return cleaned
 
 
 class TransactionCode(IntEnum):
@@ -45,12 +62,42 @@ class TransactionResult:
     """The deterministic application result for one transaction."""
 
     code: TransactionCode
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.code is TransactionCode.ACCEPTED and self.reason:
+            raise ValueError("accepted transactions must not carry a rejection reason")
+        if self.code is not TransactionCode.ACCEPTED and not self.reason.strip():
+            raise ValueError("rejected transactions must carry a non-blank reason")
+        if len(self.reason) > MAX_TRANSACTION_REASON_LENGTH:
+            raise ValueError(f"reason must be at most {MAX_TRANSACTION_REASON_LENGTH} characters")
+        if any(not ch.isprintable() for ch in self.reason):
+            raise ValueError("reason must be single-line printable text")
+
+
+def _reject(code: TransactionCode, reason: str) -> TransactionResult:
+    return TransactionResult(code=code, reason=_bound_reason(reason))
+
+
+class _Rejection(Exception):
+    def __init__(self, code: TransactionCode, reason: str) -> None:
+        super().__init__(reason)
+        self.result = _reject(code, reason)
 
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedContribution:
     contribution: Contribution
     signer_public_key: bytes
+
+
+class _LookupMiss(Enum):
+    NOT_FOUND = "not_found"
+    IS_RELATION = "is_relation"
+
+
+type _Artifact = Contribution | ContributionRelation
+type _LookupOutcome = _ResolvedContribution | _LookupMiss
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -60,8 +107,6 @@ class TransactionValidator:
     expected_chain_id: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.expected_chain_id, str):
-            raise TypeError("expected_chain_id must be a string")
         if not self.expected_chain_id.strip():
             raise ValueError("expected_chain_id must not be blank")
 
@@ -71,148 +116,215 @@ class TransactionValidator:
         artifacts: ArtifactLedgerLookup,
     ) -> TransactionResult:
         """Return a deterministic result without modifying committed state."""
-
         try:
-            TRANSACTION_LIMITS.require_encoded_size(transaction)
-        except TransactionLimitError:
-            return TransactionResult(code=TransactionCode.TRANSACTION_TOO_LARGE)
-        except TypeError:
-            return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
+            self._validate_or_raise(transaction, artifacts)
+        except _Rejection as rejected:
+            return rejected.result
+        except ValidationFailure as error:
+            return _reject(TransactionCode.INVALID_TRANSACTION, error.public_reason)
+        return TransactionResult(code=TransactionCode.ACCEPTED)
 
-        try:
-            signed_transaction = decode_transaction(transaction)
-        except (CodecError, TypeError):
-            return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
-
-        try:
-            TRANSACTION_LIMITS.require_artifact_count(len(signed_transaction.envelopes))
-        except TransactionLimitError:
-            return TransactionResult(code=TransactionCode.TOO_MANY_ARTIFACTS)
-
-        if signed_transaction.chain_id != self.expected_chain_id:
-            return TransactionResult(code=TransactionCode.WRONG_CHAIN)
-        if not verify_transaction(signed_transaction):
-            return TransactionResult(code=TransactionCode.INVALID_SIGNATURE)
-        references = tuple(artifact_ref(envelope) for envelope in signed_transaction.envelopes)
-        if len(set(references)) != len(references) or any(
-            artifacts.envelope_by_ref(reference) is not None for reference in references
-        ):
-            return TransactionResult(code=TransactionCode.DUPLICATE)
-        decoded_artifacts = tuple(
-            decode_payload(envelope.payload_type, envelope.payload)
-            for envelope in signed_transaction.envelopes
+    def _validate_or_raise(
+        self,
+        transaction: bytes,
+        artifacts: ArtifactLedgerLookup,
+    ) -> None:
+        signed_tx = _decode_and_verify(transaction, self.expected_chain_id)
+        references = tuple(artifact_ref(envelope) for envelope in signed_tx.envelopes)
+        _check_no_duplicates(references, artifacts)
+        entries = tuple(
+            (reference, envelope, decode_payload(envelope.payload_type, envelope.payload))
+            for reference, envelope in zip(references, signed_tx.envelopes, strict=True)
         )
-        included_contributions = {
-            reference: artifact
-            for reference, artifact in zip(references, decoded_artifacts, strict=True)
-            if isinstance(artifact, Contribution)
-        }
         # Cache decoded ledger lookups per transaction so repeated references stay O(tx).
-        resolved_cache: dict[ArtifactRef, _ResolvedContribution | None] = {
-            reference: _ResolvedContribution(
+        included_contributions: dict[ArtifactRef, Contribution] = {}
+        resolved_cache: dict[ArtifactRef, _LookupOutcome] = {}
+        for reference, envelope, artifact in entries:
+            resolved_cache[reference] = _to_lookup_outcome(envelope, artifact)
+            match artifact:
+                case Contribution():
+                    included_contributions[reference] = artifact
+                case ContributionRelation():
+                    pass
+
+        new_acyclic_edges: dict[RelationKind, list[tuple[ArtifactRef, ArtifactRef]]] = {}
+        for reference, envelope, artifact in entries:
+            match artifact:
+                case ContributionRelation():
+                    _validate_relation_envelope(
+                        envelope, artifact, artifacts, resolved_cache, new_acyclic_edges
+                    )
+                case Contribution():
+                    _validate_lean_references(reference, artifact, artifacts, resolved_cache)
+                    if (
+                        artifact.kind is ContributionKind.DEFINITION
+                        and artifact.lean is not None
+                        and artifact.lean.dependencies
+                    ):
+                        new_acyclic_edges.setdefault(RelationKind.USES_CONTEXT, []).extend(
+                            (reference, dep_ref) for dep_ref in artifact.lean.dependencies
+                        )
+
+        _check_acyclic_graphs(included_contributions, new_acyclic_edges, artifacts)
+
+
+def _decode_and_verify(transaction: bytes, expected_chain_id: str) -> SignedTransaction:
+    try:
+        TRANSACTION_LIMITS.require_encoded_size(transaction)
+    except TransactionLimitError as error:
+        raise _Rejection(
+            TransactionCode.TRANSACTION_TOO_LARGE,
+            f"transaction exceeds maximum size of "
+            f"{TRANSACTION_LIMITS.maximum_encoded_bytes} encoded bytes",
+        ) from error
+    except TypeError as error:
+        raise _Rejection(
+            TransactionCode.INVALID_TRANSACTION, "transaction payload must be bytes"
+        ) from error
+
+    try:
+        signed_transaction = decode_transaction(transaction)
+    except CodecError as error:
+        raise _Rejection(
+            TransactionCode.INVALID_TRANSACTION,
+            error.public_reason or "transaction fields are invalid",
+        ) from error
+
+    try:
+        TRANSACTION_LIMITS.require_artifact_count(len(signed_transaction.envelopes))
+    except TransactionLimitError as error:
+        raise _Rejection(
+            TransactionCode.TOO_MANY_ARTIFACTS,
+            f"transaction exceeds maximum of {TRANSACTION_LIMITS.maximum_artifacts} artifacts",
+        ) from error
+
+    if signed_transaction.chain_id != expected_chain_id:
+        raise _Rejection(
+            TransactionCode.WRONG_CHAIN,
+            f"transaction chain_id does not match node chain '{expected_chain_id}'",
+        )
+    if not verify_transaction(signed_transaction):
+        raise _Rejection(
+            TransactionCode.INVALID_SIGNATURE,
+            "transaction or envelope Ed25519 signature verification failed",
+        )
+    return signed_transaction
+
+
+def _check_no_duplicates(
+    references: tuple[ArtifactRef, ...],
+    artifacts: ArtifactLedgerLookup,
+) -> None:
+    seen: set[ArtifactRef] = set()
+    for reference in references:
+        if reference in seen:
+            raise _Rejection(
+                TransactionCode.DUPLICATE,
+                f"duplicate artifact {reference} within transaction",
+            )
+        seen.add(reference)
+        if artifacts.envelope_by_ref(reference) is not None:
+            raise _Rejection(
+                TransactionCode.DUPLICATE,
+                f"artifact {reference} already exists in ledger",
+            )
+
+
+def _to_lookup_outcome(envelope: SignedEnvelope, artifact: _Artifact) -> _LookupOutcome:
+    match artifact:
+        case Contribution():
+            return _ResolvedContribution(
                 contribution=artifact,
                 signer_public_key=envelope.signer_public_key,
             )
-            for reference, envelope, artifact in zip(
-                references,
-                signed_transaction.envelopes,
-                decoded_artifacts,
-                strict=True,
+        case ContributionRelation():
+            return _LookupMiss.IS_RELATION
+
+
+def _require_contribution(
+    label: str,
+    reference: ArtifactRef,
+    artifacts: ArtifactLedgerLookup,
+    resolved_cache: dict[ArtifactRef, _LookupOutcome],
+) -> _ResolvedContribution:
+    match _resolve_contribution(reference, artifacts, resolved_cache):
+        case _ResolvedContribution() as found:
+            return found
+        case _LookupMiss.NOT_FOUND:
+            raise _Rejection(TransactionCode.MISSING_REFERENCE, f"{label} {reference} not found")
+        case _LookupMiss.IS_RELATION:
+            raise _Rejection(
+                TransactionCode.MISSING_REFERENCE,
+                f"{label} {reference} is a relation, not a contribution",
             )
-            if isinstance(artifact, Contribution)
-        }
-        new_acyclic_edges: dict[RelationKind, list[tuple[ArtifactRef, ArtifactRef]]] = {}
 
-        for reference, envelope, artifact in zip(
-            references,
-            signed_transaction.envelopes,
-            decoded_artifacts,
-            strict=True,
-        ):
-            if isinstance(artifact, ContributionRelation):
-                from_resolved = _resolve_contribution(
-                    artifact.from_contribution,
-                    artifacts,
-                    resolved_cache,
-                )
-                to_resolved = _resolve_contribution(
-                    artifact.to_contribution,
-                    artifacts,
-                    resolved_cache,
-                )
-                if from_resolved is None or to_resolved is None:
-                    return TransactionResult(code=TransactionCode.MISSING_REFERENCE)
-                try:
-                    validate_relation_endpoints(
-                        artifact.kind,
-                        from_resolved.contribution,
-                        to_resolved.contribution,
-                    )
-                except ValueError:
-                    return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
-                if (
-                    artifact.kind in AUTHOR_GATED_DEDUCTIVE_RELATIONS
-                    and envelope.signer_public_key != from_resolved.signer_public_key
-                ):
-                    return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
-                if artifact.kind is RelationKind.RETRACTS and (
-                    envelope.signer_public_key != from_resolved.signer_public_key
-                    or envelope.signer_public_key != to_resolved.signer_public_key
-                ):
-                    return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
-                if artifact.kind in ACYCLIC_RELATION_KINDS:
-                    new_acyclic_edges.setdefault(artifact.kind, []).append(
-                        (artifact.from_contribution, artifact.to_contribution)
-                    )
-                continue
 
-            lean_code = _validate_lean_references(
-                reference,
-                artifact,
-                artifacts,
-                resolved_cache,
-            )
-            if lean_code is not None:
-                return TransactionResult(code=lean_code)
-            if (
-                artifact.kind is ContributionKind.DEFINITION
-                and artifact.lean is not None
-                and artifact.lean.dependencies
-            ):
-                new_acyclic_edges.setdefault(RelationKind.USES_CONTEXT, []).extend(
-                    (reference, dep_ref) for dep_ref in artifact.lean.dependencies
-                )
+def _validate_relation_envelope(
+    envelope: SignedEnvelope,
+    artifact: ContributionRelation,
+    artifacts: ArtifactLedgerLookup,
+    resolved_cache: dict[ArtifactRef, _LookupOutcome],
+    new_acyclic_edges: dict[RelationKind, list[tuple[ArtifactRef, ArtifactRef]]],
+) -> None:
+    source = _require_contribution(
+        f"relation '{artifact.kind.value}' source",
+        artifact.from_contribution,
+        artifacts,
+        resolved_cache,
+    )
+    target = _require_contribution(
+        f"relation '{artifact.kind.value}' target",
+        artifact.to_contribution,
+        artifacts,
+        resolved_cache,
+    )
+    validate_relation_endpoints(artifact.kind, source.contribution, target.contribution)
+    _check_relation_authorship(envelope.signer_public_key, artifact, source, target)
+    if artifact.kind in ACYCLIC_RELATION_KINDS:
+        new_acyclic_edges.setdefault(artifact.kind, []).append(
+            (artifact.from_contribution, artifact.to_contribution)
+        )
 
-        if _has_same_tx_lean_cycle(included_contributions):
-            return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
 
-        for relation_kind, edges in new_acyclic_edges.items():
-            if _creates_acyclic_relation_cycle(relation_kind, edges, artifacts):
-                return TransactionResult(code=TransactionCode.INVALID_TRANSACTION)
-
-        return TransactionResult(code=TransactionCode.ACCEPTED)
+def _check_relation_authorship(
+    signer_public_key: bytes,
+    artifact: ContributionRelation,
+    source: _ResolvedContribution,
+    target: _ResolvedContribution,
+) -> None:
+    if (
+        artifact.kind in AUTHOR_GATED_DEDUCTIVE_RELATIONS
+        and signer_public_key != source.signer_public_key
+    ):
+        raise _Rejection(
+            TransactionCode.INVALID_TRANSACTION,
+            f"deductive relation '{artifact.kind.value}' must be signed by the author "
+            f"of source contribution {artifact.from_contribution}",
+        )
+    if artifact.kind is RelationKind.RETRACTS and (
+        signer_public_key != source.signer_public_key
+        or signer_public_key != target.signer_public_key
+    ):
+        raise _Rejection(
+            TransactionCode.INVALID_TRANSACTION,
+            f"relation 'retracts' must be signed by the shared author of "
+            f"source {artifact.from_contribution} and target {artifact.to_contribution}",
+        )
 
 
 def _resolve_contribution(
     reference: ArtifactRef,
     artifacts: ArtifactLedgerLookup,
-    resolved_cache: dict[ArtifactRef, _ResolvedContribution | None],
-) -> _ResolvedContribution | None:
+    resolved_cache: dict[ArtifactRef, _LookupOutcome],
+) -> _LookupOutcome:
     if reference in resolved_cache:
         return resolved_cache[reference]
     envelope = artifacts.envelope_by_ref(reference)
     if envelope is None:
-        resolved_cache[reference] = None
-        return None
+        resolved_cache[reference] = _LookupMiss.NOT_FOUND
+        return _LookupMiss.NOT_FOUND
     decoded = decode_payload(envelope.payload_type, envelope.payload)
-    result = (
-        _ResolvedContribution(
-            contribution=decoded,
-            signer_public_key=envelope.signer_public_key,
-        )
-        if isinstance(decoded, Contribution)
-        else None
-    )
+    result = _to_lookup_outcome(envelope, decoded)
     resolved_cache[reference] = result
     return result
 
@@ -221,52 +333,64 @@ def _validate_lean_references(
     reference: ArtifactRef,
     contribution: Contribution,
     artifacts: ArtifactLedgerLookup,
-    resolved_cache: dict[ArtifactRef, _ResolvedContribution | None],
-) -> TransactionCode | None:
+    resolved_cache: dict[ArtifactRef, _LookupOutcome],
+) -> None:
     spec = contribution.lean
     if spec is None:
-        return None
+        return
 
-    all_refs: tuple[ArtifactRef, ...] = (
-        *((spec.target,) if spec.target is not None else ()),
-        *spec.dependencies,
-        *spec.assumptions,
-    )
-    if reference in all_refs:
-        return TransactionCode.INVALID_TRANSACTION
-
-    resolved_deps: list[Contribution] = []
-    for dep_ref in spec.dependencies:
-        resolved = _resolve_contribution(dep_ref, artifacts, resolved_cache)
-        if resolved is None:
-            return TransactionCode.MISSING_REFERENCE
-        resolved_deps.append(resolved.contribution)
-
-    resolved_assumptions: list[Contribution] = []
-    for assumption_ref in spec.assumptions:
-        resolved = _resolve_contribution(assumption_ref, artifacts, resolved_cache)
-        if resolved is None:
-            return TransactionCode.MISSING_REFERENCE
-        resolved_assumptions.append(resolved.contribution)
-
-    resolved_target: Contribution | None = None
-    if spec.target is not None:
-        resolved = _resolve_contribution(spec.target, artifacts, resolved_cache)
-        if resolved is None:
-            return TransactionCode.MISSING_REFERENCE
-        resolved_target = resolved.contribution
-
-    try:
-        validate_lean_reference_endpoints(
-            contribution,
-            dependencies=resolved_deps,
-            assumptions=resolved_assumptions,
-            target=resolved_target,
+    target_refs = (spec.target,) if spec.target is not None else ()
+    if reference in (*target_refs, *spec.dependencies, *spec.assumptions):
+        raise _Rejection(
+            TransactionCode.INVALID_TRANSACTION,
+            f"Lean contribution {reference} cannot reference itself",
         )
-    except ValueError:
-        return TransactionCode.INVALID_TRANSACTION
 
-    return None
+    deps = [
+        (ref, _require_contribution("Lean dependency", ref, artifacts, resolved_cache).contribution)
+        for ref in spec.dependencies
+    ]
+    assumptions = [
+        (ref, _require_contribution("Lean assumption", ref, artifacts, resolved_cache).contribution)
+        for ref in spec.assumptions
+    ]
+    target = (
+        (
+            spec.target,
+            _require_contribution(
+                "Lean target", spec.target, artifacts, resolved_cache
+            ).contribution,
+        )
+        if spec.target is not None
+        else None
+    )
+    validate_lean_reference_endpoints(
+        contribution,
+        dependencies=deps,
+        assumptions=assumptions,
+        target=target,
+    )
+
+
+def _check_acyclic_graphs(
+    included_contributions: dict[ArtifactRef, Contribution],
+    new_acyclic_edges: dict[RelationKind, list[tuple[ArtifactRef, ArtifactRef]]],
+    artifacts: ArtifactLedgerLookup,
+) -> None:
+    if _has_same_tx_lean_cycle(included_contributions):
+        raise _Rejection(
+            TransactionCode.INVALID_TRANSACTION,
+            "Lean contributions within transaction form a cyclic reference graph",
+        )
+    for relation_kind, edges in new_acyclic_edges.items():
+        if _creates_acyclic_relation_cycle(relation_kind, edges, artifacts):
+            detail = (
+                "relation 'uses_context' (including definition LeanSpec dependencies) "
+                "would create a cycle in the graph"
+                if relation_kind is RelationKind.USES_CONTEXT
+                else f"relation '{relation_kind.value}' would create a cycle in the graph"
+            )
+            raise _Rejection(TransactionCode.INVALID_TRANSACTION, detail)
 
 
 def _has_same_tx_lean_cycle(included_contributions: dict[ArtifactRef, Contribution]) -> bool:

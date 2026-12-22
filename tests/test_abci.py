@@ -152,8 +152,9 @@ def test_check_tx_maps_validation_code_without_changing_state() -> None:
     accepted = application.check_tx(abci.RequestCheckTx(tx=encoded))
     invalid = application.check_tx(abci.RequestCheckTx(tx=b"not-an-envelope"))
 
-    assert accepted == abci.ResponseCheckTx(code=TransactionCode.ACCEPTED)
-    assert invalid == abci.ResponseCheckTx(code=TransactionCode.INVALID_TRANSACTION)
+    assert accepted == abci.ResponseCheckTx(code=TransactionCode.ACCEPTED, log="")
+    assert invalid.code == TransactionCode.INVALID_TRANSACTION
+    assert invalid.log == "transaction must be valid UTF-8 JSON"
     assert store.snapshot is None
 
 
@@ -219,6 +220,10 @@ def test_finalize_block_preserves_transaction_order_and_returns_app_hash() -> No
         TransactionCode.DUPLICATE,
         TransactionCode.ACCEPTED,
     )
+    assert response.tx_results[0].log == ""
+    assert response.tx_results[1].log == "transaction must be valid UTF-8 JSON"
+    assert "already exists in ledger" in response.tx_results[2].log
+    assert response.tx_results[3].log == ""
     assert len(response.app_hash) == 32
     assert store.snapshot is None
     assert abci.ResponseFinalizeBlock.FromString(response.SerializeToString()) == response

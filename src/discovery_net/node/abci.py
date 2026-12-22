@@ -38,7 +38,7 @@ class CometBFTABCIAdapter:
         """Validate one mempool transaction without changing application state."""
         _require_message(request, _abci.RequestCheckTx)
         result = self._handler.check_tx(request.tx)
-        return _abci.ResponseCheckTx(code=result.code)
+        return _abci.ResponseCheckTx(code=result.code, log=result.reason)
 
     def prepare_proposal(
         self,
@@ -81,7 +81,8 @@ class CometBFTABCIAdapter:
         )
         return _abci.ResponseFinalizeBlock(
             tx_results=(
-                _abci.ExecTxResult(code=tx_result.code) for tx_result in result.transaction_results
+                _abci.ExecTxResult(code=tx_result.code, log=tx_result.reason)
+                for tx_result in result.transaction_results
             ),
             app_hash=result.state_hash,
         )
