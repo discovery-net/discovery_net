@@ -15,7 +15,7 @@ import pytest
 from discovery_net.entrypoints.cli import main
 from discovery_net.node import SQLiteArtifactLedgerStore
 from discovery_net.setup.docker import compose_down_command
-from discovery_net.setup.spec import default_p2p_network
+from discovery_net.setup.spec import compose_project_name, default_p2p_network
 from tests._setup_fakes import COMPOSE_FILE
 from tests.docker._compose import (
     DockerNode,
@@ -79,7 +79,8 @@ def _remove_cli_nodes(tmp_path: Path, chain: str, image: str) -> None:
     for name in ("node-b", "node-a"):
         env = tmp_path / f"{name}.env"
         if env.exists():
-            subprocess.run(compose_down_command(env, COMPOSE_FILE), check=False)
+            project = compose_project_name(chain, name)
+            subprocess.run(compose_down_command(env, COMPOSE_FILE, project=project), check=False)
     remove_p2p_network(default_p2p_network(chain))
     remove_image(image)
 

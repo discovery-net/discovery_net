@@ -1,46 +1,18 @@
-"""Dependency-inversion seam and shared result types for ``discovery_net.setup``.
-
-Defines ``SetupError``, ``ChainProvisioner`` for chain runtime provisioning
-(Docker Compose, test fakes), plus structured progress and partial-failure
-state types.
-"""
+"""Provisioning results, recovery state and the interface to the node launcher."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from discovery_net.setup.preflight import EnvironmentReport
     from discovery_net.setup.spec import ChainSetupSpec
 
 
 class SetupError(RuntimeError):
     """Raised for actionable chain setup, preflight, or runtime provisioning failures."""
-
-
-class ProvisionPhase(StrEnum):
-    """Ordered lifecycle phases emitted during live chain provisioning."""
-
-    PREFLIGHT = "preflight"
-    CONFIG = "config"
-    DOCKER = "docker"
-    RPC_WAIT = "rpc_wait"
-    SEEDING = "seeding"
-    READY = "ready"
-
-
-@dataclass(frozen=True, slots=True)
-class ProvisionEvent:
-    """Structured progress event powering CLI logs and the Textual execution view."""
-
-    phase: ProvisionPhase
-    message: str
-    completed: int | None = None
-    total: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -52,8 +24,7 @@ class ProvisionedChain:
     rpc_url: str
     ledger_path: Path
     env_file: Path
-    compose_file: Path
-    stop_command: tuple[str, ...] | None = None
+    stop_command: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -67,8 +38,6 @@ class PartialProvisionState:
     data_dir: Path
     spec: ChainSetupSpec | None = None
     config_path: Path | None = None
-    env_file: Path | None = None
-    compose_file: Path | None = None
     containers_started: bool = False
     chain: ProvisionedChain | None = None
     pack_ids: tuple[str, ...] = ()
@@ -92,11 +61,7 @@ class ProvisioningInterruptedError(SetupError):
 
 
 class ChainProvisioner(Protocol):
-    """Runtime backend seam for validating prerequisites and bringing a chain online."""
-
-    def check_ready(self, spec: ChainSetupSpec, env: EnvironmentReport) -> tuple[str, ...]:
-        """Return blocking prerequisite errors for ``spec`` under ``env`` (empty when ready)."""
-        ...
+    """Launch a configured chain and report its RPC endpoint."""
 
     def provision(
         self,

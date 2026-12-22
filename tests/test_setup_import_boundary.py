@@ -16,31 +16,27 @@ _FORBIDDEN_ON_IMPORT = (
     "grpc",
     "google.protobuf",
     "tomlkit",
-    "textual",
     "discovery_net.node",
     "discovery_net.inspector",
-    "discovery_net.setup.tui",
     "discovery_net.verification",
 )
 _LAZY_SETUP_SUBMODULES = (
     "discovery_net.setup.docker",
     "discovery_net.setup.preflight",
     "discovery_net.setup.runner",
-    "discovery_net.verification",
 )
 
 
 @pytest.mark.parametrize(
     ("module_name", "forbidden"),
     (
-        ("discovery_net.setup", _FORBIDDEN_ON_IMPORT),
+        ("discovery_net.setup", _FORBIDDEN_ON_IMPORT + _LAZY_SETUP_SUBMODULES),
         ("discovery_net.setup.intent", _FORBIDDEN_ON_IMPORT),
-        ("discovery_net.setup.seeding_targets", _FORBIDDEN_ON_IMPORT),
+        ("discovery_net.setup.seeding_targets", _FORBIDDEN_ON_IMPORT + _LAZY_SETUP_SUBMODULES),
         ("discovery_net.entrypoints._init", _FORBIDDEN_ON_IMPORT),
-        ("discovery_net.entrypoints.cli", ("textual", "discovery_net.setup.tui")),
     ),
 )
-def test_setup_imports_do_not_load_heavy_or_ui_modules(
+def test_setup_imports_do_not_load_runtime_modules(
     module_name: str, forbidden: tuple[str, ...]
 ) -> None:
     env = dict(os.environ)
@@ -49,32 +45,6 @@ def test_setup_imports_do_not_load_heavy_or_ui_modules(
         f"import importlib, json, sys; "
         f"importlib.import_module({module_name!r}); "
         f"loaded = [m for m in {forbidden!r} if m in sys.modules]; "
-        f"print(json.dumps(loaded))"
-    )
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    assert completed.stdout.strip() == "[]"
-
-
-@pytest.mark.parametrize(
-    "module_name",
-    (
-        "discovery_net.setup",
-        "discovery_net.setup.seeding_targets",
-    ),
-)
-def test_setup_package_and_seeding_targets_keep_heavy_submodules_lazy(module_name: str) -> None:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(_SRC_ROOT)
-    script = (
-        f"import importlib, json, sys; "
-        f"importlib.import_module({module_name!r}); "
-        f"loaded = [m for m in {_LAZY_SETUP_SUBMODULES!r} if m in sys.modules]; "
         f"print(json.dumps(loaded))"
     )
     completed = subprocess.run(

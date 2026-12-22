@@ -1,27 +1,22 @@
-"""Interactive Textual TUI and programmatic chain setup orchestration for ``discovery-net init``.
+"""Provision and seed Docker nodes.
 
-Uses PEP 562 lazy re-exports so importing standalone submodules such as
-``discovery_net.setup.seeding_targets`` or ``discovery_net.setup.intent``
-never eagerly imports ``docker``, ``preflight``, ``node``,
-``inspector``, ``grpc``, ``google.protobuf``, ``tomlkit``, or ``textual``.
+Resolve public exports lazily so importing seed utilities does not load
+the Docker backend or the provisioning runner.
 """
 
 from importlib import import_module
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from discovery_net.setup.intent import ResolvedSeedPlan, SeedIntent, resolve_seed_intent
+    from discovery_net.setup.intent import SeedIntent, resolve_seed_intent
     from discovery_net.setup.interfaces import (
         ProvisionedChain,
-        ProvisionEvent,
-        ProvisionPhase,
         SetupError,
     )
     from discovery_net.setup.runner import ProvisionOptions, ProvisionOutcome, provision_chain
     from discovery_net.setup.spec import (
         ChainSetupSpec,
         DockerBackend,
-        DockerLocalnetBackend,
         InspectorSpec,
         KeyPolicy,
         SeedingSpec,
@@ -30,15 +25,11 @@ if TYPE_CHECKING:
 __all__ = [
     "ChainSetupSpec",
     "DockerBackend",
-    "DockerLocalnetBackend",
     "InspectorSpec",
     "KeyPolicy",
-    "ProvisionEvent",
     "ProvisionOptions",
     "ProvisionOutcome",
-    "ProvisionPhase",
     "ProvisionedChain",
-    "ResolvedSeedPlan",
     "SeedIntent",
     "SeedingSpec",
     "SetupError",
@@ -49,15 +40,11 @@ __all__ = [
 _EXPORT_MODULES: Final[dict[str, str]] = {
     "ChainSetupSpec": "discovery_net.setup.spec",
     "DockerBackend": "discovery_net.setup.spec",
-    "DockerLocalnetBackend": "discovery_net.setup.spec",
     "InspectorSpec": "discovery_net.setup.spec",
     "KeyPolicy": "discovery_net.setup.spec",
-    "ProvisionEvent": "discovery_net.setup.interfaces",
     "ProvisionOptions": "discovery_net.setup.runner",
     "ProvisionOutcome": "discovery_net.setup.runner",
-    "ProvisionPhase": "discovery_net.setup.interfaces",
     "ProvisionedChain": "discovery_net.setup.interfaces",
-    "ResolvedSeedPlan": "discovery_net.setup.intent",
     "SeedIntent": "discovery_net.setup.intent",
     "SeedingSpec": "discovery_net.setup.spec",
     "SetupError": "discovery_net.setup.interfaces",

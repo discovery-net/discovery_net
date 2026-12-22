@@ -1,9 +1,7 @@
-"""CLI wiring, output formatting, and lazy TUI/Inspector handoff for ``discovery-net init``.
+"""Configure a Docker chain from flags or a saved setup file.
 
-Parses CLI flags once into frozen ``_InitCliOptions`` (Parse, Don't Validate),
-keeps non-TTY usage errors (exit 2) and missing ``[tui]`` extra hints crisp,
-renders dry-run / chain-ready / partial-state recovery cards, and lazily loads
-both Textual and ``InspectorServer``.
+A dry run reports the seed delta before launch. Live setup requires explicit
+confirmation and prints the commands needed to inspect or recover the node.
 """
 
 from __future__ import annotations
@@ -14,22 +12,20 @@ import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, assert_never
+from typing import Final
 
 from discovery_net.seeding import PUBLIC_DOMAIN_LICENSE
 from discovery_net.setup.intent import (
     STATEMENTS_CLI_CHOICES,
-    TAXONOMY_OPTIONS,
+    TAXONOMY_CLI_CHOICES,
     intent_from_cli,
     intent_to_cli_flags,
 )
 from discovery_net.setup.interfaces import (
     ProvisionedChain,
-    ProvisionEvent,
     ProvisioningInterruptedError,
     SetupError,
 )
-from discovery_net.setup.preflight import probe_environment
 from discovery_net.setup.runner import ProvisionOptions, ProvisionOutcome, provision_chain
 from discovery_net.setup.spec import (
     ChainSetupSpec,
@@ -42,14 +38,8 @@ from discovery_net.setup.spec import (
     load_setup_spec,
 )
 
-if TYPE_CHECKING:
-    from discovery_net.setup.tui import TuiOutcome
-
 EXIT_USAGE_ERROR: Final[int] = 2
 EXIT_CANCELLED: Final[int] = 130
-_DEFAULT_RPC_PORT: Final[int] = 26657
-_DEFAULT_INSPECTOR_PORT: Final[int] = 8765
-_TAXONOMY_CLI_CHOICES: Final[tuple[str, ...]] = tuple(opt.cli_value for opt in TAXONOMY_OPTIONS)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -150,10 +140,10 @@ def add_init_command(
     init = commands.add_parser(
         "init",
         allow_abbrev=False,
-        help="interactively configure and bootstrap a local Discovery Net chain",
+        help="create a one-validator Discovery Net chain with Docker Compose",
         description=(
-            "Full-screen split-pane setup wizard (or scripted intent CLI) for a local "
-            "Docker Compose Discovery Net chain, opt-in math seeding, and Web Inspector."
+            "Preview a chain with --dry-run or pass --yes with setup options "
+            "to start a validator and optionally seed the graph."
         ),
     )
     _add_source_and_backend_args(init)
@@ -171,7 +161,7 @@ def _add_source_and_backend_args(init: argparse.ArgumentParser) -> None:
 
 def _add_seeding_and_runtime_args(init: argparse.ArgumentParser) -> None:
     init.add_argument("--packs-dir", type=Path, help="directory containing seed pack folders")
-    init.add_argument("--taxonomy", choices=_TAXONOMY_CLI_CHOICES, help="subject taxonomy to seed")
+    init.add_argument("--taxonomy", choices=TAXONOMY_CLI_CHOICES, help="subject taxonomy to seed")
     init.add_argument(
         "--statements",
         choices=STATEMENTS_CLI_CHOICES,
@@ -183,9 +173,13 @@ def _add_seeding_and_runtime_args(init: argparse.ArgumentParser) -> None:
         "--accept-license", dest="accepted_licenses", action="append", default=[], metavar="SPDX"
     )
     init.add_argument("--reuse-existing", action="store_true", help="reuse existing data directory")
-    init.add_argument("--yes", "-y", action="store_true", help="run non-interactively")
-    init.add_argument("--dry-run", action="store_true", help="validate with zero writes/Docker")
-    init.add_argument("--write-config", action="store_true", help="write chain-setup.json")
+    init.add_argument("--yes", "-y", action="store_true", help="confirm live setup")
+    init.add_argument(
+        "--dry-run", action="store_true", help="preview setup without starting Docker"
+    )
+    init.add_argument(
+        "--write-config", action="store_true", help="save chain-setup.json even for a dry run"
+    )
     init.add_argument("--inspector-host", help="Web Inspector listen host (default: 127.0.0.1)")
     init.add_argument("--inspector-port", type=int, help="Web Inspector port (default: 8765)")
     init.add_argument("--json", dest="json_output", action="store_true", help="emit JSON summary")
@@ -194,33 +188,21 @@ def _add_seeding_and_runtime_args(init: argparse.ArgumentParser) -> None:
 def run_init(arguments: argparse.Namespace) -> int:
     """Execute ``discovery-net init`` and return its process exit code."""
     options = _InitCliOptions.from_namespace(arguments)
-    if options.dry_run or (options.yes and options.has_inputs):
-        return _run_non_interactive(options)
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not options.dry_run and not (options.yes and options.has_inputs):
         sys.stderr.write(
-            "error: interactive setup requires a TTY; pass --config <path>, "
-            "--taxonomy/--statements, or chain options with --yes or --dry-run\n"
+            "error: use --dry-run to preview setup or pass --yes with --config "
+            "or explicit setup options to start a chain\n"
         )
         return EXIT_USAGE_ERROR
-    if options.yes:
-        sys.stderr.write(
-            "error: --yes requires --config <path>, --taxonomy/--statements, "
-            "or explicit chain options\n"
-        )
-        return EXIT_USAGE_ERROR
-    return _run_tui_interactive(options)
-
-
-def _run_non_interactive(options: _InitCliOptions) -> int:
     try:
         spec = _build_spec_from_options(options)
         opts = ProvisionOptions(
             accepted_licenses=options.accepted_licenses,
             reuse_existing=options.reuse_existing,
             dry_run=options.dry_run,
-            write_config=True if options.write_config else (not options.dry_run),
+            write_config=True if options.write_config else None,
             compose_file=options.compose_file,
-            on_event=None if options.json_output else _print_event,
+            on_progress=None if options.json_output else _print_progress,
         )
         outcome = provision_chain(spec, options=opts)
         emit_outcome(outcome, json_output=options.json_output)
@@ -231,82 +213,6 @@ def _run_non_interactive(options: _InitCliOptions) -> int:
         sys.stderr.write(f"error: {error}\n")
         return 1
     return 0
-
-
-def _run_tui_interactive(options: _InitCliOptions) -> int:
-    try:
-        initial = _build_spec_from_options(options) if options.overrides.has_any else None
-    except (OSError, SetupError, ValueError) as error:
-        sys.stderr.write(f"error: {error}\n")
-        return 1
-
-    try:
-        # Lazy import keeps textual out of sys.modules on non-TUI code paths (#111).
-        from discovery_net.setup.tui import TuiLaunchConfig, run_tui_wizard
-    except ImportError as error:
-        if not _is_missing_textual(error):
-            raise
-        sys.stderr.write(
-            "error: interactive TUI requires the 'tui' extra; "
-            "install with: pip install 'discovery-net[tui]'\n"
-        )
-        return EXIT_USAGE_ERROR
-
-    env = probe_environment(
-        packs_dir=initial.seeding.packs_dir if initial is not None else None,
-        compose_file=options.compose_file,
-        rpc_port=initial.backend.rpc_port if initial is not None else _DEFAULT_RPC_PORT,
-        inspector_port=(
-            initial.inspector.listen_port if initial is not None else _DEFAULT_INSPECTOR_PORT
-        ),
-    )
-    tui_result = run_tui_wizard(
-        env,
-        config=TuiLaunchConfig(
-            initial_spec=initial, compose_file=options.compose_file or env.compose_file
-        ),
-    )
-    return _finish_tui_outcome(tui_result)
-
-
-def _is_missing_textual(error: ImportError) -> bool:
-    if not isinstance(error, ModuleNotFoundError):
-        return True
-    return error.name is None or error.name == "textual" or error.name.startswith("textual.")
-
-
-def _finish_tui_outcome(result: TuiOutcome) -> int:
-    from discovery_net.setup.tui import (
-        CancelledOutcome,
-        CompletedOutcome,
-        FailedOutcome,
-        InterruptedOutcome,
-    )
-
-    match result:
-        case CancelledOutcome():
-            sys.stdout.write("Cancelled. No files were written.\n")
-            return EXIT_CANCELLED
-        case FailedOutcome(message=message):
-            sys.stderr.write(f"error: {message}\n")
-            return 1
-        case InterruptedOutcome(error=error):
-            print_partial_state(error)
-            return EXIT_CANCELLED if error.interrupted else 1
-        case CompletedOutcome(outcome=outcome, open_inspector=open_inspector):
-            if open_inspector and outcome.chain is not None:
-                # Lazy import keeps discovery_net.inspector unloaded on non-inspector paths.
-                from discovery_net.entrypoints.inspector import serve_inspector
-
-                serve_inspector(
-                    ledger_path=outcome.chain.ledger_path,
-                    cometbft_rpc_url=outcome.chain.rpc_url,
-                    listen_host=outcome.spec.inspector.listen_host,
-                    listen_port=outcome.spec.inspector.listen_port,
-                )
-            return 0
-        case unreachable:
-            assert_never(unreachable)
 
 
 def _build_spec_from_options(options: _InitCliOptions) -> ChainSetupSpec:
@@ -357,21 +263,20 @@ def _resolve_key_override(
     if ov.key_policy is not None:
         policy = KeyPolicy(ov.key_policy)
         if ov.private_key is not None:
-            return policy, ov.private_key.resolve()
+            return policy, ov.private_key.absolute()
         key_path = spec.seeding.private_key_path if policy is KeyPolicy.EXISTING else None
         return policy, key_path
     if ov.private_key is not None:
-        return KeyPolicy.EXISTING, ov.private_key.resolve()
+        return KeyPolicy.EXISTING, ov.private_key.absolute()
     return spec.seeding.key_policy, spec.seeding.private_key_path
 
 
-def _print_event(event: ProvisionEvent) -> None:
-    sys.stdout.write(f"  {event.message}\n")
-    sys.stdout.flush()
+def _print_progress(message: str) -> None:
+    print(f"  {message}", flush=True)
 
 
 def emit_outcome(outcome: ProvisionOutcome, *, json_output: bool) -> None:
-    """Render a dry-run or live chain-ready summary card (or machine-readable JSON)."""
+    """Render the setup result as plain text or JSON."""
     if json_output:
         payload = {
             "dry_run": outcome.dry_run,
@@ -392,11 +297,9 @@ def emit_outcome(outcome: ProvisionOutcome, *, json_output: bool) -> None:
         sys.stdout.write(f"{json.dumps(payload)}\n")
         return
 
-    if outcome.dry_run:
+    if outcome.chain is None:
         title, body = "Dry-run summary", _format_dry_run_body(outcome)
     else:
-        if outcome.chain is None:
-            raise SetupError("live provisioning completed without chain coordinates")
         title, body = "Chain ready + Next steps", _format_chain_ready_body(outcome, outcome.chain)
     sys.stdout.write(f"\n=== {title} ===\n{body}\n")
 
@@ -409,9 +312,8 @@ def print_partial_state(error: ProvisioningInterruptedError) -> None:
         f"Data dir:       {state.data_dir}",
         f"Containers up:  {'yes' if state.containers_started else 'no'}",
     ]
-    stop_cmd = state.stop_command or (state.chain.stop_command if state.chain is not None else None)
-    if stop_cmd:
-        lines.append(f"Stop stack:     {shlex.join(stop_cmd)}")
+    if state.stop_command:
+        lines.append(f"Stop stack:     {shlex.join(state.stop_command)}")
     if state.config_path is not None and state.spec is not None:
         resume = format_replay_command(
             state.spec,
@@ -484,9 +386,7 @@ def _next_step_lines(outcome: ProvisionOutcome, chain: ProvisionedChain) -> list
         f"--cometbft-rpc-url {shlex.quote(chain.rpc_url)} "
         f"--listen-host {shlex.quote(insp.listen_host)} --listen-port {insp.listen_port}"
     )
-    lines = ["", "Next steps:"]
-    if chain.stop_command:
-        lines.append(f"  Stop node:  {shlex.join(chain.stop_command)}")
+    lines = ["", "Next steps:", f"  Stop node:  {shlex.join(chain.stop_command)}"]
     lines.extend((f"  Query:      {query_cmd}", f"  GraphQL:    {gql_cmd}"))
     lines.append(f"  Inspector:  {insp_cmd}")
     if outcome.has_lean_packs:

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-import sys
+import os
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -15,38 +16,19 @@ from discovery_net.setup.interfaces import (
     PartialProvisionState,
     ProvisioningInterruptedError,
 )
-from discovery_net.setup.preflight import (
-    EnvironmentReport,
-    find_available_port,
-    is_port_available,
-    probe_environment,
-)
-from discovery_net.setup.runner import ProvisionOutcome
+from discovery_net.setup.preflight import discover_packs_dir
+from discovery_net.setup.runner import provision_chain
 from discovery_net.setup.spec import ChainSetupSpec, SeedingSpec, write_setup_spec
-from tests._setup_fakes import PACKS_ROOT, REPO_ROOT, fake_chain, fake_outcome, ready_env
+from tests._setup_fakes import PACKS_ROOT, FakeProvisioner, FakeSeedTarget, fake_chain, write_pem
 
 
-def _force_tty(monkeypatch: pytest.MonkeyPatch, *, is_tty: bool) -> None:
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: is_tty)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: is_tty)
-
-
-def test_init_non_tty_without_flags_and_bare_yes_exit_2(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("flags", ([], ["--yes"], ["--chain-id", "demo"]))
+def test_init_requires_confirmation_and_setup_inputs(
+    flags: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _force_tty(monkeypatch, is_tty=False)
-    assert main(["init"]) == 2
+    assert main(["init", *flags]) == 2
     err = capsys.readouterr().err
-    assert "--config" in err
-    assert "--preset" not in err
-    assert "--pack" not in err
-
-    assert main(["init", "--yes"]) == 2
-    capsys.readouterr()
-
-    _force_tty(monkeypatch, is_tty=True)
-    assert main(["init", "--yes"]) == 2
-    assert "--yes requires" in capsys.readouterr().err
+    assert "--dry-run" in err and "--yes" in err and "--config" in err
 
 
 @pytest.mark.parametrize(
@@ -74,9 +56,8 @@ def test_init_rejects_removed_flags_and_policies(
 
 
 def test_init_intent_dry_run_auto_links_and_writes_zero_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _force_tty(monkeypatch, is_tty=False)
     data_dir = tmp_path / "intent-dry"
     code = main(
         [
@@ -105,9 +86,8 @@ def test_init_intent_dry_run_auto_links_and_writes_zero_files(
 
 
 def test_init_dry_run_write_config_persists_intent_without_licenses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _force_tty(monkeypatch, is_tty=False)
     data_dir = tmp_path / "intent-write"
     code = main(
         [
@@ -134,10 +114,9 @@ def test_init_dry_run_write_config_persists_intent_without_licenses(
     assert "accepted_licenses" not in saved and "accepted_licenses" not in saved["seeding"]
 
 
-def test_init_non_tty_yes_license_gate_and_chain_ready_card(
+def test_init_license_gate_and_chain_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _force_tty(monkeypatch, is_tty=False)
     cfg = write_setup_spec(
         ChainSetupSpec(chain_id="cli-test-1", data_dir=tmp_path / "state"),
         tmp_path / "chain-setup.json",
@@ -155,51 +134,40 @@ def test_init_non_tty_yes_license_gate_and_chain_ready_card(
     assert main(gate_args) == 1
     assert "CC-BY-NC-SA-4.0" in capsys.readouterr().err
 
-    def _fake_provision(spec: ChainSetupSpec, **_kw: object) -> ProvisionOutcome:
-        return fake_outcome(
-            spec,
-            seeded_packs=("formal-conjectures-arxiv",),
-            seed_licenses=("Apache-2.0 AND CC-BY-4.0",),
-            has_lean_packs=True,
-        )
-
-    monkeypatch.setattr("discovery_net.entrypoints._init.provision_chain", _fake_provision)
-    live_args = ["init", "--chain-id", "standalone-1", "--data-dir", str(tmp_path / "s"), "--yes"]
+    offline = partial(
+        provision_chain,
+        provisioner=FakeProvisioner(),
+        seed_target_factory=lambda _c, _k, _cb: FakeSeedTarget(),
+    )
+    monkeypatch.setattr("discovery_net.entrypoints._init.provision_chain", offline)
+    live_args = [
+        *gate_args,
+        "--statements=fc",
+        "--accept-license=CC-BY-NC-SA-4.0",
+        "--accept-license=Apache-2.0 AND CC-BY-4.0",
+    ]
     assert main(live_args) == 0
     out = capsys.readouterr().out
-    assert "Chain ready + Next steps" in out
+    assert "Chain ready + Next steps" in out and "map-fc-msc2020-l1" in out
     assert "Stop node:" in out and "docker compose" in out
     assert "contributions(last: 10)" in out
     assert "discovery-net verify" in out
 
 
-@pytest.mark.parametrize("is_tty", (False, True))
 @pytest.mark.parametrize("flag", ("--rpc-port", "--inspector-port"))
-def test_init_port_zero_fails_closed_in_both_modes(
-    is_tty: bool,
-    flag: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_init_rejects_port_zero(
+    flag: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _force_tty(monkeypatch, is_tty=is_tty)
-    args = ["init", flag, "0", "--data-dir", str(tmp_path / "p0")]
-    if not is_tty:
-        args.append("--dry-run")
-    assert main(args) == 1
+    assert main(["init", "--dry-run", flag, "0", "--data-dir", str(tmp_path)]) == 1
     assert "error:" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("is_tty", (False, True))
 def test_init_conflicting_key_policy_ephemeral_and_private_key_fails_closed(
-    is_tty: bool,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _force_tty(monkeypatch, is_tty=is_tty)
     args = [
         "init",
+        "--dry-run",
         "--key-policy",
         "ephemeral",
         "--private-key",
@@ -207,102 +175,30 @@ def test_init_conflicting_key_policy_ephemeral_and_private_key_fails_closed(
         "--data-dir",
         str(tmp_path / "conflict"),
     ]
-    if not is_tty:
-        args.append("--dry-run")
     assert main(args) == 1
     assert "private_key_path is only valid when key_policy is 'existing'" in capsys.readouterr().err
 
 
-def test_init_tty_bad_config_dry_run_and_missing_textual(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="requires symlink protection")
+def test_init_keeps_private_key_symlinks_visible_to_key_loader(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _force_tty(monkeypatch, is_tty=True)
+    key = tmp_path / "link.pem"
+    key.symlink_to(write_pem(tmp_path / "key.pem"))
+    data_dir = tmp_path / "state"
+    assert main(["init", "--yes", "--private-key", str(key), "--data-dir", str(data_dir)]) == 1
+    assert "symlink" in capsys.readouterr().err
+    assert not data_dir.exists()
 
-    assert main(["init", "--config", str(tmp_path / "missing.json")]) == 1
+
+def test_init_rejects_invalid_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["init", "--dry-run", "--config", str(tmp_path / "missing.json")]) == 1
     assert "error:" in capsys.readouterr().err
 
     bad_toml = tmp_path / "setup.toml"
     bad_toml.write_text('chain_id = "toml-not-supported"\n', encoding="utf-8")
-    assert main(["init", "--config", str(bad_toml)]) == 1
+    assert main(["init", "--yes", "--config", str(bad_toml)]) == 1
     assert "error:" in capsys.readouterr().err
-
-    assert main(["init", "--dry-run", "--json", "--data-dir", str(tmp_path / "tty-dry")]) == 0
-    assert json.loads(capsys.readouterr().out)["dry_run"] is True
-    assert not (tmp_path / "tty-dry").exists()
-
-    if "discovery_net.setup" in sys.modules:
-        monkeypatch.delattr(sys.modules["discovery_net.setup"], "tui", raising=False)
-    for mod in list(sys.modules):
-        if mod == "textual" or mod.startswith(("textual.", "discovery_net.setup.tui")):
-            monkeypatch.delitem(sys.modules, mod, raising=False)
-    monkeypatch.setitem(sys.modules, "textual", None)
-    assert main(["init"]) == 2
-    assert "discovery-net[tui]" in capsys.readouterr().err
-
-
-def test_init_tty_dispatches_tui_outcomes_and_standalone_flags(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from discovery_net.setup import tui
-
-    _force_tty(monkeypatch, is_tty=True)
-    monkeypatch.setattr(
-        "discovery_net.entrypoints._init.probe_environment", lambda **_kw: ready_env()
-    )
-    data_dir = tmp_path / "tui-dir"
-    interrupted = ProvisioningInterruptedError(
-        "interrupted", state=PartialProvisionState(data_dir=data_dir), interrupted=True
-    )
-    outcomes: list[tui.TuiOutcome] = [
-        tui.CancelledOutcome(),
-        tui.FailedOutcome(message="preflight failed"),
-        tui.InterruptedOutcome(error=interrupted),
-    ]
-    captured: list[ChainSetupSpec | None] = []
-
-    def _fake_wizard(
-        _env: EnvironmentReport, *, config: tui.TuiLaunchConfig | None = None
-    ) -> tui.TuiOutcome:
-        captured.append(config.initial_spec if config is not None else None)
-        return outcomes.pop(0)
-
-    monkeypatch.setattr("discovery_net.setup.tui.run_tui_wizard", _fake_wizard)
-    assert main(["init", "--chain-id", "tui-flag-1", "--data-dir", str(data_dir)]) == 130
-    assert "Cancelled." in capsys.readouterr().out
-    assert captured[0] is not None and captured[0].chain_id == "tui-flag-1"
-    assert main(["init"]) == 1 and "preflight failed" in capsys.readouterr().err
-    assert main(["init"]) == 130 and "Partial state" in capsys.readouterr().err
-
-
-def test_init_tty_completed_outcome_delegates_to_serve_inspector(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from discovery_net.setup import tui
-
-    _force_tty(monkeypatch, is_tty=True)
-    monkeypatch.setattr(
-        "discovery_net.entrypoints._init.probe_environment", lambda **_kw: ready_env()
-    )
-    completed = fake_outcome(ChainSetupSpec(chain_id="tui-live-1", data_dir=tmp_path / "live"))
-    monkeypatch.setattr(
-        "discovery_net.setup.tui.run_tui_wizard",
-        lambda _env, **_kw: tui.CompletedOutcome(outcome=completed, open_inspector=True),
-    )
-    served: list[dict[str, object]] = []
-
-    def _fake_serve(**kwargs: object) -> None:
-        served.append(kwargs)
-
-    monkeypatch.setattr("discovery_net.entrypoints.inspector.serve_inspector", _fake_serve)
-    assert main(["init"]) == 0 and completed.chain is not None
-    assert served == [
-        {
-            "ledger_path": completed.chain.ledger_path,
-            "cometbft_rpc_url": completed.chain.rpc_url,
-            "listen_host": "127.0.0.1",
-            "listen_port": 8765,
-        }
-    ]
 
 
 def test_init_partial_failure_resume_accepts_license_and_uses_stop_command(
@@ -342,8 +238,5 @@ def test_init_partial_failure_resume_accepts_license_and_uses_stop_command(
     assert "discovery-net seed formal-conjectures-arxiv" in err_text
 
 
-def test_preflight_probe_and_ports() -> None:
-    report = probe_environment(start_dir=REPO_ROOT)
-    assert report.packs_dir == PACKS_ROOT.resolve()
-    assert report.compose_file == (REPO_ROOT / "deploy" / "docker" / "compose.yaml").resolve()
-    assert is_port_available("127.0.0.1", find_available_port(41234)) is True
+def test_discover_packs_dir() -> None:
+    assert discover_packs_dir() == PACKS_ROOT.resolve()

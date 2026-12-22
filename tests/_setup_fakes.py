@@ -1,4 +1,4 @@
-"""Shared in-memory test doubles for ``test_setup_{cli,runner,tui}.py``."""
+"""In-memory provisioner and seed target for node setup tests."""
 
 from __future__ import annotations
 
@@ -22,31 +22,11 @@ from discovery_net.seeding import (
 )
 from discovery_net.setup.docker import compose_down_command
 from discovery_net.setup.interfaces import ProvisionedChain
-from discovery_net.setup.preflight import EnvironmentReport, ToolStatus
-from discovery_net.setup.runner import ProvisionOutcome
-from discovery_net.setup.spec import ChainSetupSpec
+from discovery_net.setup.spec import ChainSetupSpec, compose_project_name
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKS_ROOT = REPO_ROOT / "seed" / "packs"
 COMPOSE_FILE = REPO_ROOT / "deploy" / "docker" / "compose.yaml"
-
-
-def ready_env(
-    *,
-    docker: bool = True,
-    compose_file: Path | None = COMPOSE_FILE,
-    stopped_detail: str = "not running",
-) -> EnvironmentReport:
-    """Build a synthetic ``EnvironmentReport`` for offline setup and TUI tests."""
-    return EnvironmentReport(
-        docker=ToolStatus(available=docker, detail="27.0" if docker else stopped_detail),
-        docker_compose=ToolStatus(available=docker, detail="v2.29" if docker else "missing"),
-        free_disk_bytes=80 * 1024**3,
-        rpc_port_available=True,
-        inspector_port_available=True,
-        packs_dir=PACKS_ROOT,
-        compose_file=compose_file if docker else None,
-    )
 
 
 def fake_chain(spec: ChainSetupSpec) -> ProvisionedChain:
@@ -59,32 +39,9 @@ def fake_chain(spec: ChainSetupSpec) -> ProvisionedChain:
         rpc_url=f"http://127.0.0.1:{spec.backend.rpc_port}",
         ledger_path=data_dir / spec.moniker / "ledger-data" / "artifact-ledger.sqlite",
         env_file=env_file,
-        compose_file=COMPOSE_FILE,
-        stop_command=compose_down_command(env_file, COMPOSE_FILE),
-    )
-
-
-def fake_outcome(
-    spec: ChainSetupSpec,
-    *,
-    seeded_packs: tuple[str, ...] = (),
-    seed_licenses: tuple[str, ...] = (),
-    has_lean_packs: bool = False,
-) -> ProvisionOutcome:
-    """Build a synthetic live ``ProvisionOutcome`` for CLI and TUI outcome tests."""
-    return ProvisionOutcome(
-        spec=spec,
-        config_path=spec.data_dir / "chain-setup.json",
-        dry_run=False,
-        chain=fake_chain(spec),
-        seeded_packs=seeded_packs,
-        seed_licenses=seed_licenses,
-        nodes_to_submit=len(seeded_packs) * 2,
-        edges_to_submit=0,
-        skipped_nodes=0,
-        skipped_edges=0,
-        transactions_committed=int(bool(seeded_packs)),
-        has_lean_packs=has_lean_packs,
+        stop_command=compose_down_command(
+            env_file, COMPOSE_FILE, project=compose_project_name(spec.chain_id, spec.moniker)
+        ),
     )
 
 
@@ -100,21 +57,8 @@ def write_pem(path: Path, *, mode: int = 0o600) -> Path:
 class FakeProvisioner:
     """In-memory ``ChainProvisioner`` recording calls without invoking Docker."""
 
-    def __init__(
-        self,
-        *,
-        ready_issues: tuple[str, ...] = (),
-        error: Exception | None = None,
-        progress_message: str | None = None,
-    ) -> None:
-        self.ready_issues = ready_issues
-        self.error = error
-        self.progress_message = progress_message
+    def __init__(self) -> None:
         self.provision_calls: list[ChainSetupSpec] = []
-
-    def check_ready(self, spec: ChainSetupSpec, env: EnvironmentReport) -> tuple[str, ...]:
-        del spec, env
-        return self.ready_issues
 
     def provision(
         self,
@@ -123,10 +67,8 @@ class FakeProvisioner:
         on_progress: Callable[[str], None] | None = None,
     ) -> ProvisionedChain:
         self.provision_calls.append(spec)
-        if self.error is not None:
-            raise self.error
         if on_progress is not None:
-            on_progress(self.progress_message or f"fake provisioned {spec.chain_id}")
+            on_progress(f"fake provisioned {spec.chain_id}")
         return fake_chain(spec)
 
 
@@ -138,11 +80,9 @@ class FakeSeedTarget:
         *,
         fail_interrupt: bool = False,
         reject: bool = False,
-        error: Exception | None = None,
     ) -> None:
         self.fail_interrupt = fail_interrupt
         self.reject = reject
-        self.error = error
         self.submitted_nodes = 0
 
     def resolve_existing(self, pack: SeedPack) -> ExistingArtifacts:
@@ -157,8 +97,6 @@ class FakeSeedTarget:
         resolved: Mapping[LogicalId, Ref],
     ) -> SubmitResult:
         del edges, resolved
-        if self.error is not None:
-            raise self.error
         if self.fail_interrupt:
             raise KeyboardInterrupt
         if self.reject:

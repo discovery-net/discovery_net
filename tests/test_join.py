@@ -9,15 +9,16 @@ from pathlib import Path
 import pytest
 
 from discovery_net.entrypoints.cli import main
-from tests._setup_fakes import ready_env
+from tests._setup_fakes import COMPOSE_FILE
 
 
 @pytest.fixture
 def join_args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Prepare a trusted genesis and keep the CLI independent of local Docker tools."""
     monkeypatch.setattr(
-        "discovery_net.entrypoints._join.probe_environment", lambda **_: ready_env()
+        "discovery_net.setup.docker.require_docker_compose", lambda _path: COMPOSE_FILE
     )
+    monkeypatch.setattr("discovery_net.entrypoints._join.require_free_rpc_port", lambda _port: None)
     genesis = tmp_path / "genesis.json"
     genesis.write_text('{"chain_id":"demo"}', encoding="utf-8")
     return [
@@ -56,7 +57,10 @@ def test_join_preserves_existing_node(tmp_path: Path, join_args: list[str]) -> N
 
 
 def test_remote_join_uses_supplied_identity_and_explicit_egress(
-    tmp_path: Path, join_args: list[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    join_args: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     commands: list[list[str]] = []
 
@@ -77,18 +81,9 @@ def test_remote_join_uses_supplied_identity_and_explicit_egress(
         "discovery_net.setup.docker.CometBFTRPCClient.fetch_chain_id", lambda _self: "demo"
     )
     peer = f"{'b' * 40}@peer.example.com:26656"
-    assert (
-        main(
-            [
-                *join_args,
-                "--egress",
-                "--p2p-network=outbound",
-                "--advertise=203.0.113.8",
-                f"--peer={peer}",
-            ]
-        )
-        == 0
-    )
+    remote = ["--egress", "--p2p-network=outbound", "--advertise=203.0.113.8", f"--peer={peer}"]
+    assert main([*join_args, *remote]) == 0
+    assert "docker compose -p discovery-demo-node-b " in capsys.readouterr().out
     assert ["docker", "network", "create", "outbound"] in commands
     assert all("discovery-network" not in cmd for cmd in commands)
     env = (tmp_path / "node-b.env").read_text(encoding="utf-8").splitlines()

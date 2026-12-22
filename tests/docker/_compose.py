@@ -178,6 +178,7 @@ class DockerNode:
             "LEDGER_DATA_DIRECTORY": str(self.ledger_data_directory.resolve()),
             "NODE_NAME": self.project,
             "P2P_ALIAS": self.p2p_alias,
+            "P2P_ADVERTISED": self.p2p_alias,
             "P2P_NETWORK": self.p2p_network,
             "PERSISTENT_PEERS": self.persistent_peers,
             "RPC_PORT": str(self.rpc_port),

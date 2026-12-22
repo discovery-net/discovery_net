@@ -42,7 +42,7 @@ jobs:
 
           INTEGRATION_RE='^(build/cometbft/|src/discovery_net/(node|wire|submission)/|tests/integration/|tests/runtime_test_support\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
           LEAN_RE='^(src/discovery_net/(verification|knowledge_graph)/|src/discovery_net/entrypoints/(cli|_cli_parser|_verification.*)\.py|tests/test_verification_lean.*\.py|tests/test_cli\.py|pyproject\.toml|\.github/workflows/ci\.yml)'
-          DOCKER_RE='^(build/cometbft/|deploy/|src/discovery_net/(node|setup)/|src/discovery_net/entrypoints/(_join|_init|_cli_parser|cli)\.py|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
+          DOCKER_RE='^(\.dockerignore$|build/cometbft/|deploy/|src/discovery_net/(node|setup)/|src/discovery_net/entrypoints/(_join|_init|_cli_parser|cli)\.py|tests/docker/|pyproject\.toml|\.github/workflows/ci\.yml)'
 
           match_any() {
             local pattern="$1"

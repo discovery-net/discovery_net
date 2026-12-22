@@ -103,10 +103,6 @@ class DockerBackend(_SetupModel):
     rpc_port: StrictPort = 26657
 
 
-# Public name used by clients of the v1 setup schema.
-DockerLocalnetBackend = DockerBackend
-
-
 class SeedingSpec(_SetupModel):
     """Opt-in seed intent and key policy (never persists license acceptances)."""
 

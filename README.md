@@ -17,12 +17,6 @@ Coordinate the upgrade across nodes. Preserve the old ledger and signing keys. L
 pip install discovery-net==0.3.0
 ```
 
-For the interactive `discovery-net init` terminal wizard, install the optional `tui` extra:
-
-```bash
-pip install 'discovery-net[tui]'
-```
-
 Pure-Python commands (`discovery-net`, `discovery-inspector`, the Python SDK, and local Strawberry GraphQL queries) work directly after `pip install`. Running a local validator node also requires Docker (below) or a `cometbft` v0.40 binary.
 
 Run `discovery-inspector --demo` for a local example without starting a node. Use the same checkout for the CLI and Docker files. The commands below include changes since v0.3.0.
@@ -40,41 +34,13 @@ Discovery Net’s build of CometBFT v0.40.0 waits for the final address book wri
 - **Docker** — Run `docker build -f deploy/docker/Dockerfile -t discovery-net-node:local .` and recreate your containers with their existing data directories.
 - **Native** — With Go 1.25, run `build/cometbft/build.sh ./cometbft` and pass `--cometbft-binary "$PWD/cometbft"` to `discovery-cometbft`.
 
-## Quick start with `discovery-net init`
-
-From a repository checkout with Docker available, run the interactive setup wizard (requires `python -m pip install -e '.[tui]'`):
-
-```bash
-discovery-net init
-```
-
-For scripted or headless setups (no `[tui]` extra required), pass `--yes` with plain-English seeding options:
-
-```bash
-# Preview the setup plan with zero disk writes or Docker calls:
-discovery-net init --yes --dry-run --taxonomy arxiv
-
-# Provision a local one-validator chain with MSC2020 areas and Formal Conjectures:
-discovery-net init --yes \
-  --chain-id my-local-chain \
-  --taxonomy msc2020-l2 \
-  --statements fc \
-  --accept-license CC-BY-NC-SA-4.0 \
-  --accept-license 'Apache-2.0 AND CC-BY-4.0'
-
-# Replay a saved chain-setup.json (non-CC0 licenses must still be accepted explicitly):
-discovery-net init --yes --config ./chain-setup.json \
-  --accept-license CC-BY-NC-SA-4.0
-```
-
-Supported `--taxonomy` values are `none`, `arxiv`, `msc2020-l1`, `msc2020-l2`, and `msc2020-l3`; `--statements` accepts `none`, `fc`, `fc+sa`, `fc+arxiv`, and `all` (automatically attaching matching MSC2020 mapping packs). Non-CC0 licenses are never written to `chain-setup.json`, and existing data directories are preserved unless `--reuse-existing` is passed. Combine `--dry-run --write-config` to save `chain-setup.json` without launching Docker, or pass `--json` for machine-readable output.
-
 ## Start a new one-validator network
 
-Run the CLI from the checkout with Docker Compose v2 available. For a new chain, choose an unused chain ID and a fresh data directory. This starts one validator with RPC on loopback and an internal Docker P2P network.
+Run the CLI from the checkout with Docker Compose v2 available. Choose an unused chain ID and a fresh data directory. Use `--dry-run` to preview the setup without writing files or calling Docker. Pass `--yes` with the setup options to start one validator with RPC on loopback and an internal Docker P2P network.
 
 ```bash
 ROOT="$PWD/run/demo"
+discovery-net init --dry-run --chain-id demo --moniker node-a --data-dir "$ROOT"
 discovery-net init --yes --chain-id demo --moniker node-a --data-dir "$ROOT"
 curl -fsS http://127.0.0.1:26657/status
 ```
@@ -119,6 +85,28 @@ docker compose --env-file "$ROOT/node-b.env" -f deploy/docker/compose.yaml up -d
 Restart a peer with `up -d`. The `join` command refuses an existing node directory, environment file or Compose project.
 
 When migrating automation, use `--data-dir` for the former `--root` and `--moniker` for the node name. Use a fresh directory for a new chain. To use a custom build for new nodes, tag it as `discovery-net-node:local`. For individual seed pack IDs, use `discovery-net seed` after setup.
+
+## Seed a new network
+
+New chains start with an empty graph by default. To preview a chain with MSC2020 subject areas and Formal Conjectures, run this command from the checkout.
+
+```bash
+discovery-net init --dry-run --chain-id my-local-chain --rpc-port 26677 \
+  --taxonomy msc2020-l2 --statements fc
+```
+
+Review the [seed pack licenses](https://github.com/discovery-net/discovery_net/blob/main/seed/README.md#license-isolation). If you accept them, start the chain on a free RPC port.
+
+```bash
+discovery-net init --yes --chain-id my-local-chain --rpc-port 26677 \
+  --taxonomy msc2020-l2 --statements fc \
+  --accept-license CC-BY-NC-SA-4.0 \
+  --accept-license 'Apache-2.0 AND CC-BY-4.0'
+```
+
+Run `discovery-net init --help` for all taxonomy and statement choices. The CLI adds matching MSC2020 mapping packs automatically. Use `--json` for machine-readable output.
+
+To save a plan without launching Docker, combine `--dry-run` with `--write-config`. Load the saved plan with `--config PATH`. Pass the required `--accept-license` flags again because `chain-setup.json` never records license acceptance. Use `--reuse-existing` only when you intend to reuse a nonempty data directory.
 
 ## Contributing
 

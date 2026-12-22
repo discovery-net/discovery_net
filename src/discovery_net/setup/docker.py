@@ -11,7 +11,7 @@ import os
 import subprocess
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
@@ -23,7 +23,7 @@ from discovery_net.setup.interfaces import (
     SetupError,
 )
 from discovery_net.setup.join import JoinSpec
-from discovery_net.setup.preflight import EnvironmentReport, docker_unavailability_reasons
+from discovery_net.setup.preflight import require_docker_compose
 from discovery_net.setup.spec import (
     ChainSetupSpec,
     compose_project_name,
@@ -98,25 +98,24 @@ def compose_down_command(
     env_file: Path,
     compose_file: Path,
     *,
-    remove_volumes: bool = False,
+    project: str,
 ) -> tuple[str, ...]:
     """Build the exact ``docker compose ... down`` command for a provisioned node."""
-    cmd = [
+    return (
         "docker",
         "compose",
+        "-p",
+        project,
         "--env-file",
         str(env_file.resolve()),
         "-f",
         str(compose_file.resolve()),
         "down",
-    ]
-    if remove_volumes:
-        cmd.append("-v")
-    return tuple(cmd)
+    )
 
 
 class DockerProvisioner:
-    """Start a validator or peer using the deployment in ``deploy/docker/``."""
+    """Check Docker prerequisites at construction and launch a validator or peer."""
 
     def __init__(
         self,
@@ -124,18 +123,8 @@ class DockerProvisioner:
         compose_file: Path | None = None,
         rpc_ready_timeout_seconds: float = _DEFAULT_RPC_READY_TIMEOUT_SECONDS,
     ) -> None:
-        self._compose_file = compose_file.resolve() if compose_file is not None else None
+        self._compose_file = require_docker_compose(compose_file)
         self._rpc_ready_timeout_seconds = rpc_ready_timeout_seconds
-
-    def check_ready(self, spec: _NodeSpec, env: EnvironmentReport) -> tuple[str, ...]:
-        """Verify Docker, Docker Compose v2, and ``deploy/docker/compose.yaml`` are available."""
-        del spec
-        compose_path = self._compose_file or env.compose_file
-        return docker_unavailability_reasons(
-            env,
-            compose_file=compose_path,
-            include_recheck_hint=False,
-        )
 
     def provision(
         self,
@@ -144,19 +133,15 @@ class DockerProvisioner:
         on_progress: Callable[[str], None] | None = None,
     ) -> ProvisionedChain:
         """Prepare a new chain or validate a join, then start the node and check its RPC."""
-        compose_file = self._require_compose_file()
         data_dir = spec.data_dir.resolve()
         run = _ProvisionRun(
             spec=spec,
             data_dir=data_dir,
-            compose_file=compose_file,
+            compose_file=self._compose_file,
             env_file=data_dir / f"{spec.moniker}.env",
             project=compose_project_name(spec.chain_id, spec.moniker),
             on_progress=on_progress,
-            partial=PartialProvisionState(
-                data_dir=data_dir,
-                compose_file=compose_file,
-            ),
+            partial=PartialProvisionState(data_dir=data_dir),
         )
         try:
             return self._execute_provision(run)
@@ -182,21 +167,18 @@ class DockerProvisioner:
         run.env_file.write_text(
             "".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8"
         )
-        stop_cmd = compose_down_command(run.env_file, run.compose_file)
+        stop_cmd = compose_down_command(run.env_file, run.compose_file, project=run.project)
         run.partial = PartialProvisionState(
             data_dir=run.data_dir,
-            env_file=run.env_file,
-            compose_file=run.compose_file,
             stop_command=stop_cmd,
         )
-        rpc_url = self._start_and_wait(run, values, stop_command=stop_cmd)
+        rpc_url = self._start_and_wait(run, values)
         return ProvisionedChain(
             chain_id=run.spec.chain_id,
             data_dir=run.data_dir,
             rpc_url=rpc_url,
             ledger_path=run.data_dir / run.spec.moniker / "ledger-data" / "artifact-ledger.sqlite",
             env_file=run.env_file,
-            compose_file=run.compose_file,
             stop_command=stop_cmd,
         )
 
@@ -204,8 +186,6 @@ class DockerProvisioner:
         self,
         run: _ProvisionRun,
         values: dict[str, str],
-        *,
-        stop_command: tuple[str, ...],
     ) -> str:
         rpc_url = f"http://127.0.0.1:{run.spec.backend.rpc_port}"
         compose_up = [
@@ -221,13 +201,7 @@ class DockerProvisioner:
         _emit(run.on_progress, f"Starting Docker Compose stack ({run.project})...")
         # Compose gives exported shell variables precedence over --env-file.
         _run_cmd(compose_up, env={**os.environ, **values})
-        run.partial = PartialProvisionState(
-            data_dir=run.data_dir,
-            env_file=run.env_file,
-            compose_file=run.compose_file,
-            containers_started=True,
-            stop_command=stop_command,
-        )
+        run.partial = replace(run.partial, containers_started=True)
         _wait_for_rpc_ready(
             rpc_url=rpc_url,
             expected_chain_id=run.spec.chain_id,
@@ -235,11 +209,6 @@ class DockerProvisioner:
             on_progress=run.on_progress,
         )
         return rpc_url
-
-    def _require_compose_file(self) -> Path:
-        if self._compose_file is None or not self._compose_file.is_file():
-            raise FileNotFoundError("deploy/docker/compose.yaml is required for DockerProvisioner")
-        return self._compose_file
 
 
 def _prepare_node(run: _ProvisionRun, *, uid: int, gid: int) -> tuple[Path, str]:

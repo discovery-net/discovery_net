@@ -14,7 +14,7 @@ from discovery_net.setup.spec import (
     MAX_CHAIN_ID_CHARACTERS,
     MAX_MONIKER_CHARACTERS,
     ChainSetupSpec,
-    DockerLocalnetBackend,
+    DockerBackend,
     InspectorSpec,
     KeyPolicy,
     SeedingSpec,
@@ -34,7 +34,7 @@ def test_spec_json_roundtrip_never_persists_accepted_licenses(tmp_path: Path) ->
         chain_id="discovery-local-1",
         moniker="node-a",
         data_dir=tmp_path / "run" / "discovery-local-1",
-        backend=DockerLocalnetBackend(rpc_port=26657),
+        backend=DockerBackend(rpc_port=26657),
         seeding=SeedingSpec(
             packs_dir=tmp_path / "packs",
             intent=SeedIntent(taxonomy="arxiv", include_formal_conjectures=True),
@@ -64,9 +64,9 @@ def test_spec_rejects_removed_or_invalid_fields(tmp_path: Path) -> None:
     with pytest.raises(ValidationError, match="only valid when key_policy is 'existing'"):
         SeedingSpec(key_policy=KeyPolicy.EPHEMERAL, private_key_path=tmp_path / "k.pem")
     with pytest.raises(ValidationError):
-        DockerLocalnetBackend(rpc_port=True)
+        DockerBackend(rpc_port=True)
     with pytest.raises(ValidationError):
-        DockerLocalnetBackend(rpc_port=0)
+        DockerBackend(rpc_port=0)
     assert tuple(policy.value for policy in KeyPolicy) == ("ephemeral", "existing")
 
 

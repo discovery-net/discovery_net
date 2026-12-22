@@ -10,7 +10,6 @@ layers.
 
 from discovery_net.seeding.catalog import (
     SeedCatalog,
-    SeedPackGroup,
     SeedPackSummary,
     discover_seed_catalog,
 )
@@ -58,7 +57,6 @@ __all__ = [
     "SeedNode",
     "SeedNodeKind",
     "SeedPack",
-    "SeedPackGroup",
     "SeedPackSummary",
     "SeedSource",
     "SeedSourceFile",

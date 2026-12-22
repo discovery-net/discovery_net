@@ -14,7 +14,7 @@ from discovery_net.node.runtime import PeerAddress
 from discovery_net.setup.docker import DockerProvisioner
 from discovery_net.setup.interfaces import ProvisioningInterruptedError, SetupError
 from discovery_net.setup.join import JoinSpec
-from discovery_net.setup.preflight import probe_environment
+from discovery_net.setup.preflight import require_free_rpc_port
 from discovery_net.setup.spec import DockerBackend, default_p2p_network
 
 
@@ -50,13 +50,8 @@ def run_join(arguments: argparse.Namespace) -> int:
         p2p_network=arguments.p2p_network or default_p2p_network(arguments.chain_id),
         egress=arguments.egress,
     )
-    env = probe_environment(compose_file=arguments.compose_file, rpc_port=spec.backend.rpc_port)
-    provisioner = DockerProvisioner(compose_file=env.compose_file)
-    issues = provisioner.check_ready(spec, env)
-    if issues:
-        raise SetupError("\n".join(issues))
-    if not env.rpc_port_available:
-        raise SetupError(f"RPC port {spec.backend.rpc_port} is busy. Choose another --rpc-port.")
+    require_free_rpc_port(spec.backend.rpc_port)
+    provisioner = DockerProvisioner(compose_file=arguments.compose_file)
     try:
         chain = provisioner.provision(spec)
     except ProvisioningInterruptedError as error:
@@ -67,6 +62,5 @@ def run_join(arguments: argparse.Namespace) -> int:
         raise
     print(f"Peer RPC ready at {chain.rpc_url}. Check /status for sync progress.")
     print(f"Ledger: {chain.ledger_path}\nCompose env: {chain.env_file}")
-    if chain.stop_command:
-        print(f"Stop node: {shlex.join(chain.stop_command)}")
+    print(f"Stop node: {shlex.join(chain.stop_command)}")
     return 0

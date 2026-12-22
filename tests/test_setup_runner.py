@@ -21,24 +21,22 @@ from discovery_net.setup.docker import (
 from discovery_net.setup.intent import SeedIntent
 from discovery_net.setup.interfaces import (
     ProvisionedChain,
-    ProvisionEvent,
     ProvisioningInterruptedError,
-    ProvisionPhase,
     SetupError,
 )
 from discovery_net.setup.runner import ProvisionOptions, dir_is_non_empty, provision_chain
 from discovery_net.setup.spec import (
     ChainSetupSpec,
-    DockerLocalnetBackend,
+    DockerBackend,
     KeyPolicy,
     SeedingSpec,
+    compose_project_name,
 )
 from tests._setup_fakes import (
     COMPOSE_FILE,
     PACKS_ROOT,
     FakeProvisioner,
     FakeSeedTarget,
-    ready_env,
     write_pem,
 )
 
@@ -67,23 +65,22 @@ def test_dir_is_non_empty_and_no_clobber_and_reuse_existing(tmp_path: Path) -> N
     spec = ChainSetupSpec(chain_id="chain-1", data_dir=data_dir)
     prov = FakeProvisioner()
     with pytest.raises(FileExistsError, match="--reuse-existing"):
-        provision_chain(spec, provisioner=prov, env=ready_env())
+        provision_chain(spec, provisioner=prov)
     assert prov.provision_calls == []
 
-    events: list[ProvisionEvent] = []
+    messages: list[str] = []
     outcome = provision_chain(
         spec,
-        options=ProvisionOptions(reuse_existing=True, on_event=events.append),
+        options=ProvisionOptions(reuse_existing=True, on_progress=messages.append),
         provisioner=prov,
-        env=ready_env(),
     )
     assert outcome.dry_run is False
     assert len(prov.provision_calls) == 1
     assert existing_file.read_text(encoding="utf-8") == "do not overwrite"
     assert outcome.config_path == (data_dir / "chain-setup.json").resolve()
     assert "accepted_licenses" not in json.loads(outcome.config_path.read_text(encoding="utf-8"))
-    assert events[0].phase is ProvisionPhase.PREFLIGHT
-    assert events[-1].phase is ProvisionPhase.READY
+    assert "fake provisioned chain-1" in messages
+    assert outcome.chain is not None and outcome.chain.rpc_url in messages[-1]
 
 
 def test_runner_rejects_unaccepted_non_cc0_and_permits_unified_acceptance(tmp_path: Path) -> None:
@@ -98,7 +95,7 @@ def test_runner_rejects_unaccepted_non_cc0_and_permits_unified_acceptance(tmp_pa
     prov = FakeProvisioner()
 
     with pytest.raises(ValueError, match=r"Apache-2\.0 AND CC-BY-4\.0"):
-        provision_chain(spec, provisioner=prov, env=ready_env())
+        provision_chain(spec, provisioner=prov)
     assert prov.provision_calls == []
     assert not spec.data_dir.exists()
 
@@ -107,7 +104,6 @@ def test_runner_rejects_unaccepted_non_cc0_and_permits_unified_acceptance(tmp_pa
             spec,
             options=ProvisionOptions(accepted_licenses=frozenset({"Apache-2.0"})),
             provisioner=prov,
-            env=ready_env(),
         )
     assert prov.provision_calls == []
 
@@ -116,7 +112,6 @@ def test_runner_rejects_unaccepted_non_cc0_and_permits_unified_acceptance(tmp_pa
         spec,
         options=ProvisionOptions(accepted_licenses=frozenset({"Apache-2.0 AND CC-BY-4.0"})),
         provisioner=prov,
-        env=ready_env(),
         seed_target_factory=lambda _c, _k, _cb: target,
     )
     assert set(outcome.seeded_packs) == {"formal-conjectures", "formal-conjectures-arxiv"}
@@ -147,13 +142,13 @@ def test_runner_rejects_loose_and_symlink_existing_pem_upfront(tmp_path: Path) -
         ),
     )
     with pytest.raises(ValueError, match="chmod 600"):
-        provision_chain(spec_loose, provisioner=prov, env=ready_env())
+        provision_chain(spec_loose, provisioner=prov)
 
     spec_link = spec_loose.model_copy(
         update={"seeding": spec_loose.seeding.model_copy(update={"private_key_path": symlink})}
     )
     with pytest.raises(ValueError, match="symlink"):
-        provision_chain(spec_link, provisioner=prov, env=ready_env())
+        provision_chain(spec_link, provisioner=prov)
     assert prov.provision_calls == []
 
 
@@ -182,7 +177,6 @@ def test_runner_uses_validated_existing_pem_key(tmp_path: Path) -> None:
     provision_chain(
         good_spec,
         provisioner=FakeProvisioner(),
-        env=ready_env(),
         seed_target_factory=_capture_key,
     )
     assert len(seen_pubkeys) == 1
@@ -196,9 +190,7 @@ def test_runner_dry_run_writes_zero_files_and_guards_write_config(tmp_path: Path
         seeding=SeedingSpec(packs_dir=PACKS_ROOT, intent=SeedIntent(taxonomy="arxiv")),
     )
     prov = FakeProvisioner()
-    outcome = provision_chain(
-        spec, options=ProvisionOptions(dry_run=True), provisioner=prov, env=ready_env()
-    )
+    outcome = provision_chain(spec, options=ProvisionOptions(dry_run=True), provisioner=prov)
     assert outcome.dry_run is True
     assert outcome.config_path is None
     assert outcome.nodes_to_submit == 32
@@ -214,7 +206,6 @@ def test_runner_dry_run_writes_zero_files_and_guards_write_config(tmp_path: Path
             clobber_spec,
             options=ProvisionOptions(dry_run=True, write_config=True),
             provisioner=prov,
-            env=ready_env(),
         )
     assert json.loads((existing_dir / "chain-setup.json").read_text(encoding="utf-8")) == {
         "sentinel": True
@@ -223,7 +214,6 @@ def test_runner_dry_run_writes_zero_files_and_guards_write_config(tmp_path: Path
         clobber_spec,
         options=ProvisionOptions(dry_run=True, write_config=False),
         provisioner=prov,
-        env=ready_env(),
     )
     assert ok_preview.config_path is None
 
@@ -240,7 +230,6 @@ def test_runner_seeding_interruption_and_rejection_preserve_state(tmp_path: Path
             live_spec,
             options=ProvisionOptions(accepted_licenses=frozenset({"CC-BY-NC-SA-4.0"})),
             provisioner=prov,
-            env=ready_env(),
             seed_target_factory=lambda _c, _k, _cb: FakeSeedTarget(fail_interrupt=True),
         )
     assert exc_info.value.interrupted is True
@@ -259,14 +248,13 @@ def test_runner_seeding_interruption_and_rejection_preserve_state(tmp_path: Path
         provision_chain(
             reject_spec,
             provisioner=prov,
-            env=ready_env(),
             seed_target_factory=lambda _c, _k, _cb: FakeSeedTarget(reject=True),
         )
     assert rej_info.value.interrupted is False
     assert rej_info.value.state.stop_command is not None
 
 
-def test_runner_fails_closed_on_missing_intent_and_not_ready(tmp_path: Path) -> None:
+def test_runner_fails_closed_on_missing_intent(tmp_path: Path) -> None:
     empty_packs = tmp_path / "empty-packs"
     empty_packs.mkdir()
     missing_spec = ChainSetupSpec(
@@ -276,17 +264,23 @@ def test_runner_fails_closed_on_missing_intent_and_not_ready(tmp_path: Path) -> 
     )
     prov = FakeProvisioner()
     with pytest.raises(FileNotFoundError, match="msc2020-l2"):
-        provision_chain(missing_spec, provisioner=prov, env=ready_env())
+        provision_chain(missing_spec, provisioner=prov)
     assert prov.provision_calls == []
     assert not missing_spec.data_dir.exists()
 
-    not_ready_prov = FakeProvisioner(ready_issues=("Docker daemon is not running.",))
-    with pytest.raises(SetupError, match="Docker daemon is not running"):
-        provision_chain(
-            ChainSetupSpec(chain_id="nr-1", data_dir=tmp_path / "nr"),
-            provisioner=not_ready_prov,
-            env=ready_env(),
-        )
+
+def test_runner_checks_docker_before_writing_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = ChainSetupSpec(chain_id="nr-1", data_dir=tmp_path / "nr")
+
+    def fail_probe(cmd: list[str], **_kwargs: object) -> None:
+        raise subprocess.CalledProcessError(1, cmd, stderr="connection refused")
+
+    monkeypatch.setattr("discovery_net.setup.preflight.subprocess.run", fail_probe)
+    with pytest.raises(SetupError, match=r"Docker daemon is not running.*connection refused"):
+        provision_chain(spec)
+    assert not spec.data_dir.exists()
 
 
 def test_multi_chain_compose_env_is_distinct_and_absolute(tmp_path: Path) -> None:
@@ -294,13 +288,13 @@ def test_multi_chain_compose_env_is_distinct_and_absolute(tmp_path: Path) -> Non
         chain_id="chain-alpha",
         moniker="node-a",
         data_dir=tmp_path / "a",
-        backend=DockerLocalnetBackend(rpc_port=26657),
+        backend=DockerBackend(rpc_port=26657),
     )
     spec_b = ChainSetupSpec(
         chain_id="chain-beta",
         moniker="node-a",
         data_dir=tmp_path / "b",
-        backend=DockerLocalnetBackend(rpc_port=26667),
+        backend=DockerBackend(rpc_port=26667),
     )
     env_a = compose_environment(
         spec_a,
@@ -324,13 +318,11 @@ def test_multi_chain_compose_env_is_distinct_and_absolute(tmp_path: Path) -> Non
     assert Path(env_a["COMETBFT_DATA_DIRECTORY"]).is_absolute()
 
 
-def test_docker_provisioner_check_ready_and_p2p_internal_mismatch(
+def test_docker_missing_compose_file_and_p2p_internal_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    spec = ChainSetupSpec(chain_id="chain-alpha", data_dir=tmp_path / "a")
-    prov = DockerProvisioner(compose_file=tmp_path / "missing.yaml")
-    issues = prov.check_ready(spec, ready_env())
-    assert any("compose.yaml" in msg for msg in issues)
+    with pytest.raises(SetupError, match=r"missing\.yaml"):
+        DockerProvisioner(compose_file=tmp_path / "missing.yaml")
 
     monkeypatch.setattr(
         "discovery_net.setup.docker.subprocess.run",
@@ -357,7 +349,7 @@ def test_docker_provisioner_provision_happy_path_mocked(
         chain_id="local-1",
         moniker="node-a",
         data_dir=data_dir,
-        backend=DockerLocalnetBackend(rpc_port=26657),
+        backend=DockerBackend(rpc_port=26657),
     )
     commands: list[list[str]] = []
 
@@ -382,7 +374,9 @@ def test_docker_provisioner_provision_happy_path_mocked(
     assert chain.chain_id == "local-1"
     assert chain.rpc_url == "http://127.0.0.1:26657"
     assert chain.env_file.is_file()
-    assert chain.stop_command == compose_down_command(chain.env_file, COMPOSE_FILE)
+    assert chain.stop_command == compose_down_command(
+        chain.env_file, COMPOSE_FILE, project=compose_project_name(spec.chain_id, spec.moniker)
+    )
     assert any(cmd[:4] == ["docker", "network", "create", "--internal"] for cmd in commands)
     assert not any("show-node-id" in cmd for cmd in commands)
     assert progress
@@ -404,7 +398,6 @@ def test_docker_provisioner_mid_formation_failure_recovers_state(
         DockerProvisioner(compose_file=COMPOSE_FILE).provision(mid_spec)
     assert mid_exc.value.interrupted is False
     assert mid_exc.value.state.data_dir == mid_dir.resolve()
-    assert mid_exc.value.state.compose_file == COMPOSE_FILE.resolve()
     assert mid_exc.value.state.containers_started is False
     assert mid_exc.value.state.stop_command is None
 
@@ -431,7 +424,8 @@ def test_docker_provisioner_rpc_mismatch_sets_stop_command(
         DockerProvisioner(compose_file=COMPOSE_FILE).provision(rpc_spec)
     assert rpc_exc.value.interrupted is False
     assert rpc_exc.value.state.containers_started is True
-    assert rpc_exc.value.state.env_file == (rpc_dir / "node-a.env").resolve()
     assert rpc_exc.value.state.stop_command == compose_down_command(
-        rpc_dir / "node-a.env", COMPOSE_FILE
+        rpc_dir / "node-a.env",
+        COMPOSE_FILE,
+        project=compose_project_name(rpc_spec.chain_id, rpc_spec.moniker),
     )
