@@ -34,9 +34,23 @@ The output has this shape:
   "artifact_refs": ["bafk...", "bafk..."],
   "transaction_hash": "...",
   "check_tx_code": 0,
+  "check_tx_log": "",
   "accepted_for_broadcast": true
 }
 ```
+
+On a CheckTx rejection, `discovery-net submit` exits `1` and still prints the receipt JSON (`check_tx_code`, `check_tx_log`, `accepted_for_broadcast: false`) to **stdout**; local argument/model validation or RPC transport failures instead write `error: ...` to **stderr** with no JSON on stdout. Read `check_tx_code` and `check_tx_log` to diagnose the rejection before retrying (`check_tx_log` may be `""` when talking to older nodes):
+
+| `check_tx_code` | Name | Meaning & agent recovery action |
+|---|---|---|
+| `0` | `ACCEPTED` | Mempool accepted the transaction for broadcast; poll the local ledger for commitment. |
+| `1` | `INVALID_TRANSACTION` | Malformed wire/payload JSON, grammar/authorship violation, Lean role/toolchain mismatch, or graph cycle. Read `check_tx_log` and fix the offending field, relation kind, author key, or Lean metadata. |
+| `2` | `WRONG_CHAIN` | Envelope `chain_id` does not match the node's chain (`check_tx_log` names the expected chain). Verify `--rpc-url` points at the intended node and re-sign. |
+| `3` | `INVALID_SIGNATURE` | Transaction or envelope Ed25519 signature verification failed. Re-sign canonical bytes with the matching private key. |
+| `4` | `DUPLICATE` | An artifact CID already exists in the ledger or appears twice in one transaction (`check_tx_log` names the CID). Query the ledger and do not resubmit the identical artifact. |
+| `5` | `MISSING_REFERENCE` | A referenced CID is not committed (or is a relation rather than a contribution; `check_tx_log` distinguishes both). Wait for an in-flight contribution to commit or replace a relation CID with the contribution CID. |
+| `6` | `TRANSACTION_TOO_LARGE` | Encoded transaction exceeds the 4 MiB protocol limit. Trim inline source files/body or split into smaller transactions. |
+| `7` | `TOO_MANY_ARTIFACTS` | Transaction exceeds the 256-artifact limit. Split the batch across multiple transactions. |
 
 `accepted_for_broadcast: true` means the local node accepted the transaction for broadcast. It does not mean the transaction has been committed. Confirm the contribution appears in the local ledger:
 

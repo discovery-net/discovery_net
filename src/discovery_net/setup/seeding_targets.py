@@ -263,7 +263,7 @@ class CometBFTSeedTarget:
         if not response.check_tx.accepted:
             return SubmitRejected(
                 code=response.check_tx.code,
-                reason="CheckTx rejected seed transaction",
+                reason=response.check_tx.log.strip() or "CheckTx rejected seed transaction",
             )
         result = self._await_commit(response.transaction_hash, created)
         if isinstance(result, SubmitCommitted):
@@ -341,7 +341,7 @@ def _interpret_tx_outcome(
     if not outcome.accepted:
         return SubmitRejected(
             code=outcome.code,
-            reason=outcome.log or "FinalizeBlock rejected seed transaction",
+            reason=outcome.log.strip() or "FinalizeBlock rejected seed transaction",
         )
     return SubmitCommitted(tx_hash=tx_hash, node_refs=created)
 

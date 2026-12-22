@@ -68,7 +68,9 @@ class _FakeCometBFTState:
         self.request_count = 0
         self.pending_polls_before_commit = 1
         self.force_check_tx_code: int | None = None
+        self.force_check_tx_log: str = ""
         self.force_deliver_code: int | None = None
+        self.force_deliver_log: str = "deliver failed"
         self.corrupt_broadcast_hash = False
         self._txs: dict[str, tuple[int, int, str, int]] = {}
 
@@ -96,17 +98,30 @@ class _FakeCometBFTState:
             return {
                 "jsonrpc": "2.0",
                 "id": 1,
-                "result": {"hash": returned_hash, "code": self.force_check_tx_code},
+                "result": {
+                    "hash": returned_hash,
+                    "code": self.force_check_tx_code,
+                    "log": self.force_check_tx_log,
+                },
             }
         verdict = self.validator.validate(raw, self.ledger)
         if verdict.code is not TransactionCode.ACCEPTED:
             return {
                 "jsonrpc": "2.0",
                 "id": 1,
-                "result": {"hash": returned_hash, "code": int(verdict.code)},
+                "result": {
+                    "hash": returned_hash,
+                    "code": int(verdict.code),
+                    "log": verdict.reason or "",
+                },
             }
         if self.force_deliver_code is not None:
-            self._txs[tx_hash] = (self.height + 1, self.force_deliver_code, "deliver failed", 0)
+            self._txs[tx_hash] = (
+                self.height + 1,
+                self.force_deliver_code,
+                self.force_deliver_log,
+                0,
+            )
             return {"jsonrpc": "2.0", "id": 1, "result": {"hash": returned_hash, "code": 0}}
         self.height += 1
         entry = ArtifactLedgerEntry(
@@ -342,16 +357,30 @@ def test_cometbft_target_rejections_hash_mismatch_and_timeout(tmp_path: Path) ->
             )
         )
         state.force_check_tx_code = 7
+        state.force_check_tx_log = "transaction exceeds maximum of 256 artifacts"
         rejected = target.submit(pack.nodes[:1], (), resolved={})
         assert isinstance(rejected, SubmitRejected)
         assert rejected.code == 7
+        assert rejected.reason == "transaction exceeds maximum of 256 artifacts"
+
+        state.force_check_tx_log = "   "
+        blank_rejected = target.submit(pack.nodes[:1], (), resolved={})
+        assert isinstance(blank_rejected, SubmitRejected)
+        assert blank_rejected.reason == "CheckTx rejected seed transaction"
 
         state.force_check_tx_code = None
+        state.force_check_tx_log = ""
         state.force_deliver_code = 9
         deliver_rejected = target.submit(pack.nodes[:1], (), resolved={})
         assert isinstance(deliver_rejected, SubmitRejected)
         assert deliver_rejected.code == 9
         assert "deliver failed" in deliver_rejected.reason
+
+        state.force_deliver_log = "  \t "
+        blank_deliver = target.submit(pack.nodes[:1], (), resolved={})
+        assert isinstance(blank_deliver, SubmitRejected)
+        assert blank_deliver.reason == "FinalizeBlock rejected seed transaction"
+        state.force_deliver_log = "deliver failed"
 
         state.force_deliver_code = None
         state.corrupt_broadcast_hash = True
@@ -478,6 +507,7 @@ def test_cli_seed_translates_rejection_without_uncaught_runtime_error(
 ) -> None:
     state = _FakeCometBFTState(chain_id="seed-reject")
     state.force_check_tx_code = 7
+    state.force_check_tx_log = "transaction exceeds maximum of 256 artifacts"
     with _mock_rpc_server(state) as rpc_url:
         code = main(
             [
@@ -491,7 +521,9 @@ def test_cli_seed_translates_rejection_without_uncaught_runtime_error(
             ]
         )
     assert code == 1
-    assert "seed submission rejected for pack 'arxiv-math' (code 7)" in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    assert "seed submission rejected for pack 'arxiv-math' (code 7)" in stderr
+    assert "transaction exceeds maximum of 256 artifacts" in stderr
 
 
 def test_cli_seed_unified_compound_and_constituent_license_acceptance(
