@@ -112,7 +112,7 @@ class _FakeCometBFTState:
                 "result": {
                     "hash": returned_hash,
                     "code": int(verdict.code),
-                    "log": verdict.reason or "",
+                    "log": verdict.reason,
                 },
             }
         if self.force_deliver_code is not None:
@@ -122,7 +122,11 @@ class _FakeCometBFTState:
                 self.force_deliver_log,
                 0,
             )
-            return {"jsonrpc": "2.0", "id": 1, "result": {"hash": returned_hash, "code": 0}}
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"hash": returned_hash, "code": TransactionCode.ACCEPTED},
+            }
         self.height += 1
         entry = ArtifactLedgerEntry(
             transaction=decode_transaction(raw),
@@ -132,8 +136,17 @@ class _FakeCometBFTState:
         self.ledger, _ = self.ledger.append_transaction(entry)
         if self.store is not None:
             self.store.append_block(height=self.height, new_entries=(entry,))
-        self._txs[tx_hash] = (self.height, 0, "", self.pending_polls_before_commit)
-        return {"jsonrpc": "2.0", "id": 1, "result": {"hash": returned_hash, "code": 0}}
+        self._txs[tx_hash] = (
+            self.height,
+            TransactionCode.ACCEPTED,
+            "",
+            self.pending_polls_before_commit,
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"hash": returned_hash, "code": TransactionCode.ACCEPTED},
+        }
 
     def _handle_tx_lookup(self, hash_b64: str) -> dict[str, Any]:
         tx_hash = base64.b64decode(hash_b64).hex().upper()
@@ -356,11 +369,11 @@ def test_cometbft_target_rejections_hash_mismatch_and_timeout(tmp_path: Path) ->
                 poll_interval_seconds=0.01,
             )
         )
-        state.force_check_tx_code = 7
+        state.force_check_tx_code = TransactionCode.TOO_MANY_ARTIFACTS
         state.force_check_tx_log = "transaction exceeds maximum of 256 artifacts"
         rejected = target.submit(pack.nodes[:1], (), resolved={})
         assert isinstance(rejected, SubmitRejected)
-        assert rejected.code == 7
+        assert rejected.code == TransactionCode.TOO_MANY_ARTIFACTS
         assert rejected.reason == "transaction exceeds maximum of 256 artifacts"
 
         state.force_check_tx_log = "   "
@@ -506,7 +519,7 @@ def test_cli_seed_translates_rejection_without_uncaught_runtime_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     state = _FakeCometBFTState(chain_id="seed-reject")
-    state.force_check_tx_code = 7
+    state.force_check_tx_code = TransactionCode.TOO_MANY_ARTIFACTS
     state.force_check_tx_log = "transaction exceeds maximum of 256 artifacts"
     with _mock_rpc_server(state) as rpc_url:
         code = main(

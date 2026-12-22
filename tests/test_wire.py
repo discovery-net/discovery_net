@@ -516,3 +516,11 @@ def test_decode_transaction_preserves_nested_scrubbed_lean_path_reason() -> None
     with pytest.raises(CodecError) as noncanon_err:
         decode_payload(PayloadType.CONTRIBUTION, payload.replace(b'":"', b'": "', 1))
     assert "UTC 'Z' timestamps" in (noncanon_err.value.public_reason or "")
+
+
+def test_transaction_code_lives_in_wire_and_matches_node_reexport() -> None:
+    from discovery_net.node import TransactionCode as NodeTransactionCode
+    from discovery_net.wire import TransactionCode as WireTransactionCode
+
+    assert WireTransactionCode is NodeTransactionCode
+    assert [int(code) for code in WireTransactionCode] == list(range(8))

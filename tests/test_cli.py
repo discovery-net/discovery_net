@@ -159,7 +159,7 @@ def test_cli_builds_and_submits_a_contribution_to_the_local_node(
 ) -> None:
     """Path: CLI arguments → contribution → submitter; guards the agent-facing boundary."""
     key_path = _write_private_key(tmp_path)
-    submitter = _mock_submitter("bafy-artifact", 0)
+    submitter = _mock_submitter("bafy-artifact", TransactionCode.ACCEPTED)
     args = (
         "submit",
         "contribution",
@@ -177,7 +177,7 @@ def test_cli_builds_and_submits_a_contribution_to_the_local_node(
     assert json.loads(captured.out) == {
         "artifact_refs": ["bafy-artifact"],
         "transaction_hash": TRANSACTION_HASH,
-        "check_tx_code": 0,
+        "check_tx_code": TransactionCode.ACCEPTED,
         "check_tx_log": "",
         "accepted_for_broadcast": True,
     }
@@ -202,7 +202,7 @@ def test_cli_returns_failure_when_check_tx_rejects_the_contribution(
         artifact_refs=(ArtifactRef("bafy-rejected"),),
         transaction_hash=TRANSACTION_HASH,
         check_tx=TxOutcome(
-            code=2,
+            code=TransactionCode.WRONG_CHAIN,
             log="transaction chain_id does not match node chain 'discovery-net-devnet'",
         ),
     )
@@ -222,7 +222,10 @@ def test_cli_returns_failure_when_check_tx_rejects_the_contribution(
         exit_code = main(args)
     assert exit_code == 1
     output = json.loads(capsys.readouterr().out)
-    assert output["transaction_hash"] == TRANSACTION_HASH and output["check_tx_code"] == 2
+    assert (
+        output["transaction_hash"] == TRANSACTION_HASH
+        and output["check_tx_code"] == TransactionCode.WRONG_CHAIN
+    )
     assert (
         output["check_tx_log"]
         == "transaction chain_id does not match node chain 'discovery-net-devnet'"
@@ -239,7 +242,7 @@ def test_cli_submits_a_post_hoc_relation_between_existing_contributions(
     submitter.submit_relation.return_value = SubmissionReceipt(
         artifact_refs=(ArtifactRef("bafy-relation"),),
         transaction_hash=TRANSACTION_HASH,
-        check_tx=TxOutcome(code=0),
+        check_tx=TxOutcome(code=TransactionCode.ACCEPTED),
     )
     args = (
         "submit",
@@ -414,7 +417,7 @@ def test_cli_submits_contribution_with_files_and_lean_spec(
     helper_file, main_file = tmp_path / "helper.lean", tmp_path / "main.lean"
     helper_file.write_bytes(b"def k : Nat := 2\r\n")
     main_file.write_text("import CliDemo.Helper\ntheorem t : k = 2 := rfl\n", encoding="utf-8")
-    submitter = _mock_submitter("bafy-lean", 0)
+    submitter = _mock_submitter("bafy-lean", TransactionCode.ACCEPTED)
     args = (
         "submit",
         "contribution",
@@ -1450,7 +1453,7 @@ def _single(index: int, item: _Single) -> ArtifactLedgerEntry:
     return _lean_entry(index, spec)
 
 
-def _mock_submitter(ref_id: str, check_tx_code: int) -> MagicMock:
+def _mock_submitter(ref_id: str, check_tx_code: TransactionCode) -> MagicMock:
     submitter = MagicMock(spec=ArtifactSubmitter)
     submitter.submit_contribution.return_value = SubmissionReceipt(
         artifact_refs=(ArtifactRef(ref_id),),

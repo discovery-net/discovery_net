@@ -25,6 +25,7 @@ from discovery_net.submission.models import (
     TxOutcome,
     validate_tx_hash,
 )
+from discovery_net.wire import TransactionCode
 
 _JSON_RPC_ID: Final[Literal[1]] = 1
 _RPC_TIMEOUT_SECONDS: Final[int] = 10
@@ -112,7 +113,8 @@ class _TxOutcomePayload(BaseModel):
 
     def to_outcome(self) -> TxOutcome:
         """Translate this wire ABCI payload into a ``TxOutcome``."""
-        return TxOutcome(code=self.code, log=self.log)
+        code: int = TransactionCode(self.code) if self.code in TransactionCode else self.code
+        return TxOutcome(code=code, log=self.log)
 
 
 class _BroadcastResult(_TxOutcomePayload):

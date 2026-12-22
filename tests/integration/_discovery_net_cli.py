@@ -26,7 +26,7 @@ from pydantic import (
 )
 
 from discovery_net.knowledge_graph import ArtifactRef, ContributionKind, RelationKind
-from discovery_net.wire import parse_artifact_ref
+from discovery_net.wire import TransactionCode, parse_artifact_ref
 
 _CLI_TIMEOUT_SECONDS = 15
 
@@ -58,7 +58,7 @@ class _SubmissionOutput(BaseModel):
 
     @model_validator(mode="after")
     def validate_acceptance(self) -> _SubmissionOutput:
-        if self.accepted_for_broadcast != (self.check_tx_code == 0):
+        if self.accepted_for_broadcast != (self.check_tx_code == TransactionCode.ACCEPTED):
             raise ValueError("accepted_for_broadcast must reflect check_tx_code")
         return self
 
