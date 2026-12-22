@@ -223,7 +223,7 @@ class CometBFTRPCClient:
             raise SubmissionError("CometBFT returned a hash for a different transaction")
         return BroadcastResponse(
             transaction_hash=result.hash,
-            check_tx=TxOutcome(code=result.code),
+            check_tx=result.to_outcome(),
         )
 
     def fetch_chain_id(self) -> str:
