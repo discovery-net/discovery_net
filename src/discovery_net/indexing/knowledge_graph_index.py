@@ -1,10 +1,19 @@
-# Projects committed artifacts into an in-memory knowledge graph.
+"""In-memory graph queries over committed ledger artifacts.
+
+The index reads committed artifacts in ledger order. A failed refresh or
+append leaves the previous view available to queries.
+
+Typical usage example:
+    index = KnowledgeGraphIndex()
+    index.refresh(snapshot)
+    index.append(entries=later_entries, height=height)
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
-from typing import final
+from dataclasses import dataclass, field, replace
+from typing import assert_never, final
 
 from discovery_net.knowledge_graph import (
     Artifact,
@@ -79,19 +88,65 @@ type _AdjacencyKey = ArtifactRef | _ContributionKindNode | _RelationKindNode
 
 @dataclass(frozen=True, slots=True)
 class _GraphState:
+    """A graph projection at one committed ledger height."""
+
     height: int
     nodes: dict[ArtifactRef, IndexedArtifact]
     adjacency: dict[_AdjacencyKey, tuple[ArtifactRef, ...]]
 
+    @classmethod
+    def empty(cls) -> _GraphState:
+        """Returns the graph before the first commit."""
+        return cls(height=0, nodes={}, adjacency={})
+
+    def with_entries(
+        self,
+        entries: tuple[ArtifactLedgerEntry, ...],
+        *,
+        height: int,
+        duplicate_message: str = "entries must not contain duplicate artifacts",
+    ) -> _GraphState:
+        """Returns a new state, rejecting duplicate artifact references."""
+        if not entries:
+            return replace(self, height=height)
+
+        nodes = self.nodes.copy()
+        adjacency = defaultdict(list, {key: list(refs) for key, refs in self.adjacency.items()})
+        artifacts = (
+            IndexedArtifact(ledger_entry=entry, artifact_index=i)
+            for entry in entries
+            for i in range(len(entry.transaction.envelopes))
+        )
+        for indexed in artifacts:
+            reference = indexed.artifact_ref
+            if reference in nodes:
+                raise ValueError(duplicate_message)
+            nodes[reference] = indexed
+            match indexed.artifact:
+                case Contribution(kind=kind):
+                    adjacency[_ContributionKindNode(kind)].append(reference)
+                case ContributionRelation() as relation:
+                    adjacency[_RelationKindNode(relation.kind)].append(reference)
+                    adjacency[relation.from_contribution].append(reference)
+                    adjacency[relation.to_contribution].append(reference)
+                case unexpected:
+                    assert_never(unexpected)
+
+        return _GraphState(
+            height=height,
+            nodes=nodes,
+            adjacency={key: tuple(refs) for key, refs in adjacency.items()},
+        )
+
 
 @final
 class KnowledgeGraphIndex:
-    """Provides in-memory graph queries over a committed ledger snapshot."""
+    """An in-memory view of committed artifacts in ledger order."""
 
     __slots__ = ("_state",)
 
     def __init__(self) -> None:
-        self._state = _GraphState(height=0, nodes={}, adjacency={})
+        self._state = _GraphState.empty()
 
     @property
     def indexed_height(self) -> int:
@@ -99,10 +154,14 @@ class KnowledgeGraphIndex:
         return self._state.height
 
     def refresh(self, snapshot: ArtifactLedgerSnapshot) -> None:
-        """Atomically rebuild the index from a committed ledger snapshot."""
+        """Replaces the index atomically, clearing it for an empty snapshot."""
         if not isinstance(snapshot, ArtifactLedgerSnapshot):
             raise TypeError("snapshot must be an ArtifactLedgerSnapshot")
-        self._state = _build_state(snapshot)
+        self._state = _GraphState.empty().with_entries(
+            snapshot.entries,
+            height=snapshot.height,
+            duplicate_message="snapshot must not contain duplicate artifacts",
+        )
 
     def append(
         self,
@@ -110,7 +169,10 @@ class KnowledgeGraphIndex:
         entries: tuple[ArtifactLedgerEntry, ...],
         height: int,
     ) -> None:
-        """Atomically append newly committed entries and advance the indexed height."""
+        """Adds entries after the current height through ``height`` in ledger order.
+
+        An empty batch can advance the height without rebuilding the graph.
+        """
         if not isinstance(entries, tuple):
             raise TypeError("entries must be a tuple")
         if any(not isinstance(entry, ArtifactLedgerEntry) for entry in entries):
@@ -125,7 +187,7 @@ class KnowledgeGraphIndex:
             raise ValueError("entry height must not exceed the indexed height")
         if height == self._state.height and entries:
             raise ValueError("entries cannot change an already indexed height")
-        self._state = _append_state(self._state, entries=entries, height=height)
+        self._state = self._state.with_entries(entries, height=height)
 
     def artifacts(self) -> tuple[IndexedArtifact, ...]:
         """Return all artifacts in canonical ledger order."""
@@ -196,72 +258,6 @@ class KnowledgeGraphIndex:
             and indexed.artifact.from_contribution == artifact_ref
             and (kind is None or indexed.artifact.kind is kind)
         )
-
-
-def _build_state(snapshot: ArtifactLedgerSnapshot) -> _GraphState:
-    nodes: dict[ArtifactRef, IndexedArtifact] = {}
-    adjacency: defaultdict[_AdjacencyKey, list[ArtifactRef]] = defaultdict(list)
-
-    for ledger_entry in snapshot.entries:
-        for artifact_index in range(len(ledger_entry.transaction.envelopes)):
-            indexed = IndexedArtifact(
-                ledger_entry=ledger_entry,
-                artifact_index=artifact_index,
-            )
-            reference = indexed.artifact_ref
-            if reference in nodes:
-                raise ValueError("snapshot must not contain duplicate artifacts")
-            nodes[reference] = indexed
-            _connect(indexed, reference, adjacency)
-
-    return _GraphState(
-        height=snapshot.height,
-        nodes=nodes,
-        adjacency={key: tuple(references) for key, references in adjacency.items()},
-    )
-
-
-def _append_state(
-    state: _GraphState,
-    *,
-    entries: tuple[ArtifactLedgerEntry, ...],
-    height: int,
-) -> _GraphState:
-    nodes = dict(state.nodes)
-    adjacency = defaultdict(list, {key: list(refs) for key, refs in state.adjacency.items()})
-
-    for ledger_entry in entries:
-        for artifact_index in range(len(ledger_entry.transaction.envelopes)):
-            indexed = IndexedArtifact(
-                ledger_entry=ledger_entry,
-                artifact_index=artifact_index,
-            )
-            reference = indexed.artifact_ref
-            if reference in nodes:
-                raise ValueError("entries must not contain duplicate artifacts")
-            nodes[reference] = indexed
-            _connect(indexed, reference, adjacency)
-
-    return _GraphState(
-        height=height,
-        nodes=nodes,
-        adjacency={key: tuple(references) for key, references in adjacency.items()},
-    )
-
-
-def _connect(
-    indexed: IndexedArtifact,
-    reference: ArtifactRef,
-    adjacency: defaultdict[_AdjacencyKey, list[ArtifactRef]],
-) -> None:
-    artifact = indexed.artifact
-    if isinstance(artifact, Contribution):
-        adjacency[_ContributionKindNode(artifact.kind)].append(reference)
-        return
-
-    adjacency[_RelationKindNode(artifact.kind)].append(reference)
-    adjacency[artifact.from_contribution].append(reference)
-    adjacency[artifact.to_contribution].append(reference)
 
 
 def _indexed_neighbors(

@@ -29,6 +29,21 @@ def test_empty_index_has_no_artifacts() -> None:
     assert index.relations() == ()
 
 
+def test_empty_append_keeps_artifacts_but_empty_refresh_clears_them() -> None:
+    index = KnowledgeGraphIndex()
+    entry = _entry(_contribution(ContributionKind.CLAIM, "First"))
+    index.refresh(_snapshot(1, entry))
+
+    index.append(entries=(), height=2)
+    assert index.indexed_height == 2
+    assert _refs(index.artifacts()) == (_ref(entry),)
+
+    index.refresh(_snapshot(3))
+    assert index.indexed_height == 3
+    assert index.artifacts() == ()
+    assert index.contributions(ContributionKind.CLAIM) == ()
+
+
 def test_refresh_preserves_canonical_provenance_without_copying_it() -> None:
     # The indexed view decodes the payload but keeps position and envelope on one ledger entry.
     contribution = _contribution(ContributionKind.CLAIM, "A finding")
@@ -194,21 +209,23 @@ def test_append_extends_the_index_without_rebuilding_committed_history() -> None
 
 
 def test_failed_append_leaves_the_previous_projection_intact() -> None:
-    # Duplicate or non-forward changes fail before replacing the visible graph state.
+    # A late duplicate must not expose earlier artifacts from the failed batch.
     first = _entry(_contribution(ContributionKind.CLAIM, "First"))
+    second = _entry(_contribution(ContributionKind.CLAIM, "Second"), height=2)
     duplicate = ArtifactLedgerEntry(
         transaction=first.transaction,
         height=2,
-        transaction_index=0,
+        transaction_index=1,
     )
     index = KnowledgeGraphIndex()
     index.append(entries=(first,), height=1)
 
     with pytest.raises(ValueError, match="duplicate artifacts"):
-        index.append(entries=(duplicate,), height=2)
+        index.append(entries=(second, duplicate), height=2)
 
     assert index.indexed_height == 1
     assert _refs(index.artifacts()) == (_ref(first),)
+    assert _refs(index.contributions(ContributionKind.CLAIM)) == (_ref(first),)
 
 
 def test_failed_refresh_leaves_the_previous_projection_intact() -> None:
