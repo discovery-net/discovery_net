@@ -1,8 +1,8 @@
-"""Interactive and programmatic chain setup orchestration for ``discovery-net init``.
+"""Interactive Textual TUI and programmatic chain setup orchestration for ``discovery-net init``.
 
-Exports the versioned setup spec, intent-based seeding resolver, provisioning
-runner, and plain wizard state machine while avoiding eager imports of ``node``,
-``inspector``, ``grpc``, ``google.protobuf``, ``tomlkit``, or ``textual``.
+Exports the versioned setup spec, intent-based seeding resolver, and provisioning
+runner while avoiding eager imports of ``node``, ``inspector``, ``grpc``,
+``google.protobuf``, ``tomlkit``, or ``textual``.
 """
 
 from discovery_net.setup.intent import ResolvedSeedPlan, SeedIntent, resolve_seed_intent
@@ -15,7 +15,6 @@ from discovery_net.setup.spec import (
     KeyPolicy,
     SeedingSpec,
 )
-from discovery_net.setup.wizard import WizardAction, WizardResult, run_wizard
 
 __all__ = [
     "ChainSetupSpec",
@@ -30,9 +29,6 @@ __all__ = [
     "ResolvedSeedPlan",
     "SeedIntent",
     "SeedingSpec",
-    "WizardAction",
-    "WizardResult",
     "provision_chain",
     "resolve_seed_intent",
-    "run_wizard",
 ]

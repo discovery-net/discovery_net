@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import json
 import shlex
-import shutil
 import sys
 from contextlib import suppress
 from typing import Final
 
-from discovery_net.setup.docker_localnet import compose_down_command, run_compose_down
+from discovery_net.setup.docker_localnet import compose_down_command
 from discovery_net.setup.interfaces import (
     PartialProvisionState,
-    Prompter,
     ProvisionedChain,
     ProvisioningInterruptedError,
-    WizardCancelled,
 )
 from discovery_net.setup.runner import ProvisionOutcome
 from discovery_net.setup.spec import (
@@ -27,12 +24,7 @@ from discovery_net.setup.spec import (
 _PUBLIC_DOMAIN_LICENSE: Final[str] = "CC0-1.0"
 
 
-def emit_outcome(
-    outcome: ProvisionOutcome,
-    *,
-    json_output: bool,
-    prompter: Prompter | None,
-) -> None:
+def emit_outcome(outcome: ProvisionOutcome, *, json_output: bool) -> None:
     """Render a dry-run or live chain-ready summary card (or machine-readable JSON)."""
     if json_output:
         payload = {
@@ -56,72 +48,13 @@ def emit_outcome(
 
     title = "Dry-run summary" if outcome.dry_run else "Chain ready + Next steps"
     body = _format_dry_run_body(outcome) if outcome.dry_run else _format_chain_ready_body(outcome)
-    if prompter is not None:
-        prompter.note(title, body)
-    else:
-        sys.stdout.write(f"\n=== {title} ===\n{body}\n")
+    sys.stdout.write(f"\n=== {title} ===\n{body}\n")
 
 
-def print_partial_state(
-    error: ProvisioningInterruptedError,
-    *,
-    prompter: Prompter | None,
-) -> None:
+def print_partial_state(error: ProvisioningInterruptedError) -> None:
     """Display exact teardown and resume commands after mid-execution interruption or failure."""
     body = _format_partial_state_body(error)
-    if prompter is not None:
-        prompter.note("Partial state (nothing auto-deleted)", body)
-    else:
-        sys.stderr.write(f"\n=== Partial state ===\n{body}\n")
-
-
-def offer_interactive_teardown(prompter: Prompter, state: PartialProvisionState) -> None:
-    """Offer confirmed ``docker compose down -v`` before any optional directory removal."""
-    if not state.containers_started or state.env_file is None or state.compose_file is None:
-        return
-    try:
-        stop = prompter.confirm(
-            "Stop started Docker containers now (docker compose down -v)?", default=False
-        )
-    except WizardCancelled:
-        return
-    if not stop:
-        return
-    run_compose_down(state.env_file, state.compose_file, remove_volumes=True)
-    try:
-        remove_dir = prompter.confirm(
-            f"Containers stopped. Remove partial data directory {state.data_dir}?",
-            default=False,
-        )
-    except WizardCancelled:
-        return
-    if remove_dir and state.data_dir.is_dir():
-        shutil.rmtree(state.data_dir)
-
-
-def maybe_prompt_inspector(
-    *,
-    prompter: Prompter,
-    chain: ProvisionedChain,
-    inspector: InspectorSpec,
-    force_serve: bool,
-) -> None:
-    """Prompt interactively to launch the foreground Web Inspector after the Ready card."""
-    if not force_serve and not inspector.enabled:
-        return
-    url = f"http://{inspector.listen_host}:{inspector.listen_port}"
-    should_serve = force_serve
-    if not should_serve:
-        try:
-            should_serve = prompter.confirm(
-                f"Launch Inspector now at {url}? "
-                "(blocks terminal; Ctrl-C stops Inspector only, node keeps running)",
-                default=True,
-            )
-        except WizardCancelled:
-            return
-    if should_serve:
-        serve_live_inspector(chain, inspector)
+    sys.stderr.write(f"\n=== Partial state ===\n{body}\n")
 
 
 def serve_live_inspector(chain: ProvisionedChain, inspector: InspectorSpec) -> None:

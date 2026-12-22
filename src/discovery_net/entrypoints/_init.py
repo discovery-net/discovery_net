@@ -1,18 +1,13 @@
 """CLI wiring for ``discovery-net init`` (Textual split-pane TUI + intent CLI flags).
 
-Keeps ``WizardCancelled`` (exit 130), non-TTY usage errors (exit 2), partial
-failure recovery cards, lazy Textual TUI loading, and post-card ``InspectorServer``
-handoff isolated from ``entrypoints/cli.py``.
+Keeps non-TTY usage errors (exit 2), partial failure recovery cards, lazy Textual
+TUI loading, and ``InspectorServer`` handoff isolated from ``entrypoints/cli.py``.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
-import signal
 import sys
-import threading
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -20,8 +15,6 @@ from pydantic import ValidationError
 
 from discovery_net.entrypoints._init_output import (
     emit_outcome,
-    maybe_prompt_inspector,
-    offer_interactive_teardown,
     print_partial_state,
     serve_demo_inspector,
     serve_live_inspector,
@@ -33,17 +26,11 @@ from discovery_net.setup.intent import (
     intent_from_cli,
     resolve_seed_intent,
 )
-from discovery_net.setup.interfaces import (
-    Prompter,
-    ProvisioningInterruptedError,
-    WizardCancelled,
-)
+from discovery_net.setup.interfaces import ProvisioningInterruptedError
 from discovery_net.setup.preflight import (
-    EnvironmentReport,
     discover_packs_dir,
     probe_environment,
 )
-from discovery_net.setup.prompter_plain import PlainStdinPrompter
 from discovery_net.setup.runner import ProvisionOptions, provision_chain
 from discovery_net.setup.spec import (
     ChainSetupSpec,
@@ -53,20 +40,11 @@ from discovery_net.setup.spec import (
     SeedingSpec,
     load_setup_spec,
 )
-from discovery_net.setup.wizard import WizardAction, WizardResult, run_wizard
 
 EXIT_USAGE_ERROR: Final[int] = 2
 EXIT_CANCELLED: Final[int] = 130
 _TAXONOMY_CLI_CHOICES: Final[tuple[str, ...]] = tuple(opt.cli_value for opt in TAXONOMY_OPTIONS)
 _STATEMENTS_CLI_CHOICES: Final[tuple[str, ...]] = ("none", "fc", "fc+sa", "fc+arxiv", "all")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _PlainLaunch:
-    prompter: Prompter
-    wizard_result: WizardResult
-    arguments: argparse.Namespace
-    env: EnvironmentReport
 
 
 def add_init_command(
@@ -130,7 +108,6 @@ def _add_seeding_and_runtime_args(init: argparse.ArgumentParser) -> None:
     init.add_argument("--yes", "-y", action="store_true", help="run non-interactively")
     init.add_argument("--dry-run", action="store_true", help="validate with zero writes/Docker")
     init.add_argument("--write-config", action="store_true", help="write chain-setup.json")
-    init.add_argument("--plain", action="store_true", help="use minimal plain stdin/stdout prompts")
     init.add_argument("--no-inspector", action="store_true", help="disable Web Inspector in spec")
     init.add_argument("--inspector-host", help="Web Inspector listen host (default: 127.0.0.1)")
     init.add_argument(
@@ -175,8 +152,7 @@ def run_init(arguments: argparse.Namespace) -> int:
             return EXIT_USAGE_ERROR
         return _run_non_interactive(arguments)
 
-    use_plain = bool(arguments.plain) or os.environ.get("TERM", "").lower() == "dumb"
-    return _run_plain_interactive(arguments) if use_plain else _run_tui_interactive(arguments)
+    return _run_tui_interactive(arguments)
 
 
 def _run_non_interactive(arguments: argparse.Namespace) -> int:
@@ -192,7 +168,7 @@ def _run_non_interactive(arguments: argparse.Namespace) -> int:
         )
         outcome = provision_chain(spec, options=opts)
     except ProvisioningInterruptedError as error:
-        print_partial_state(error, prompter=None)
+        print_partial_state(error)
         return EXIT_CANCELLED if error.interrupted else 1
     except (
         FileExistsError,
@@ -205,7 +181,7 @@ def _run_non_interactive(arguments: argparse.Namespace) -> int:
         sys.stderr.write(f"error: {error}\n")
         return 1
 
-    emit_outcome(outcome, json_output=bool(arguments.json_output), prompter=None)
+    emit_outcome(outcome, json_output=bool(arguments.json_output))
     if not outcome.dry_run and outcome.chain is not None and arguments.serve_inspector:
         serve_live_inspector(outcome.chain, outcome.spec.inspector)
     return 0
@@ -237,7 +213,7 @@ def _run_tui_interactive(arguments: argparse.Namespace) -> int:
         )
         return 0
     if tui_result.interrupted_error is not None:
-        print_partial_state(tui_result.interrupted_error, prompter=None)
+        print_partial_state(tui_result.interrupted_error)
         return EXIT_CANCELLED if tui_result.interrupted_error.interrupted else 1
     if (
         tui_result.open_inspector
@@ -245,81 +221,6 @@ def _run_tui_interactive(arguments: argparse.Namespace) -> int:
         and tui_result.outcome.chain is not None
     ):
         serve_live_inspector(tui_result.outcome.chain, tui_result.outcome.spec.inspector)
-    return 0
-
-
-def _run_plain_interactive(arguments: argparse.Namespace) -> int:
-    prompter = PlainStdinPrompter()
-    env = probe_environment(
-        packs_dir=arguments.packs_dir,
-        compose_file=arguments.compose_file,
-        rpc_port=arguments.rpc_port or 26657,
-        inspector_port=arguments.inspector_port or 8765,
-    )
-    try:
-        initial = _build_spec_from_args(arguments) if _has_cli_inputs(arguments) else None
-        wizard_result = run_wizard(prompter, env, initial_spec=initial)
-    except WizardCancelled:
-        sys.stdout.write("Cancelled. No files were written.\n")
-        return EXIT_CANCELLED
-    except (OSError, ValidationError, ValueError) as error:
-        sys.stderr.write(f"error: {error}\n")
-        return 1
-
-    if wizard_result.action is WizardAction.DEMO_INSPECTOR:
-        serve_demo_inspector(
-            host=arguments.inspector_host or "127.0.0.1",
-            port=arguments.inspector_port or 8765,
-        )
-        return 0
-
-    return _execute_plain_result(
-        _PlainLaunch(
-            prompter=prompter,
-            wizard_result=wizard_result,
-            arguments=arguments,
-            env=env,
-        )
-    )
-
-
-def _execute_plain_result(launch: _PlainLaunch) -> int:
-    assert launch.wizard_result.spec is not None
-    effective_dry_run = (
-        bool(launch.arguments.dry_run) or launch.wizard_result.action is WizardAction.DRY_RUN
-    )
-    opts = ProvisionOptions(
-        accepted_licenses=(
-            launch.wizard_result.accepted_licenses | frozenset(launch.arguments.accepted_licenses)
-        ),
-        reuse_existing=launch.wizard_result.reuse_existing or bool(launch.arguments.reuse_existing),
-        dry_run=effective_dry_run,
-        write_config=launch.wizard_result.write_config or bool(launch.arguments.write_config),
-        compose_file=launch.arguments.compose_file or launch.env.compose_file,
-        on_progress=_print_progress,
-    )
-    prev_handler = _save_sigint_handler()
-    try:
-        outcome = provision_chain(launch.wizard_result.spec, options=opts, env=launch.env)
-    except ProvisioningInterruptedError as error:
-        _restore_sigint_handler(prev_handler)
-        print_partial_state(error, prompter=launch.prompter)
-        offer_interactive_teardown(launch.prompter, error.state)
-        return EXIT_CANCELLED if error.interrupted else 1
-    except (FileExistsError, FileNotFoundError, OSError, RuntimeError, ValueError) as error:
-        _restore_sigint_handler(prev_handler)
-        sys.stderr.write(f"error: {error}\n")
-        return 1
-
-    emit_outcome(outcome, json_output=bool(launch.arguments.json_output), prompter=launch.prompter)
-    _restore_sigint_handler(prev_handler)
-    if not outcome.dry_run and outcome.chain is not None:
-        maybe_prompt_inspector(
-            prompter=launch.prompter,
-            chain=outcome.chain,
-            inspector=outcome.spec.inspector,
-            force_serve=bool(launch.arguments.serve_inspector),
-        )
     return 0
 
 
@@ -429,20 +330,6 @@ def _override_inspector(spec: ChainSetupSpec, arguments: argparse.Namespace) -> 
         ),
         open_browser=spec.inspector.open_browser,
     )
-
-
-def _save_sigint_handler() -> object:
-    if threading.current_thread() is not threading.main_thread():
-        return None
-    return signal.getsignal(signal.SIGINT)
-
-
-# lint-reason: signal handler opaque stdlib type boundary
-def _restore_sigint_handler(previous: object) -> None:
-    if threading.current_thread() is not threading.main_thread() or previous is None:
-        return
-    if callable(previous) or isinstance(previous, int):
-        signal.signal(signal.SIGINT, previous)
 
 
 def _print_progress(message: str) -> None:

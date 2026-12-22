@@ -29,7 +29,6 @@ _FORBIDDEN_ON_IMPORT = (
         "discovery_net.setup",
         "discovery_net.setup.intent",
         "discovery_net.setup.seeding_targets",
-        "discovery_net.setup.wizard",
         "discovery_net.entrypoints._init",
     ),
 )

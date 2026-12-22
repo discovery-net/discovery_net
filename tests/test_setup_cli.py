@@ -1,8 +1,7 @@
-"""CLI, intent-flag, PlainStdinPrompter, and Docker smoke tests for ``discovery-net init``."""
+"""CLI, intent-flag, preflight, and Docker smoke tests for ``discovery-net init``."""
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import sys
@@ -11,9 +10,8 @@ from pathlib import Path
 import pytest
 
 from discovery_net.entrypoints.cli import main
-from discovery_net.setup.interfaces import Choice, ProvisionedChain, WizardCancelled
+from discovery_net.setup.interfaces import ProvisionedChain
 from discovery_net.setup.preflight import find_available_port, is_port_available, probe_environment
-from discovery_net.setup.prompter_plain import PlainStdinPrompter
 from discovery_net.setup.runner import ProvisionOutcome
 from discovery_net.setup.spec import ChainSetupSpec, write_setup_spec
 
@@ -249,47 +247,14 @@ def test_init_pack_override_clears_intent_uses_upward_packs_and_partial_resume_a
             accepted_licenses=("Apache-2.0 AND CC-BY-4.0",),
         ),
     )
-    print_partial_state(err, prompter=None)
+    print_partial_state(err)
     err_text = capsys.readouterr().err
     assert "Resume setup:" in err_text
     assert "--accept-license 'Apache-2.0 AND CC-BY-4.0'" in err_text
     assert "discovery-net seed formal-conjectures-arxiv" in err_text
 
 
-def test_plain_stdin_prompter_and_cancellation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    inp = io.StringIO("bad\nok-id\n99\n1\n2,1\ny\n")
-    out = io.StringIO()
-    prompter = PlainStdinPrompter(input_stream=inp, output_stream=out)
-    prompter.banner("Title", "Sub")
-    prompter.note("Card", "Line 1")
-    assert (
-        prompter.text("ID", validate=lambda v: None if v == "ok-id" else "must be ok-id") == "ok-id"
-    )
-    assert (
-        prompter.select(
-            "Pick",
-            (Choice("a", "Alpha", group="G"), Choice("b", "Beta", disabled="locked", group="G")),
-            default="a",
-        )
-        == "a"
-    )
-    assert prompter.multiselect("Many", (Choice("p1", "One"), Choice("p2", "Two"))) == ("p2", "p1")
-    assert prompter.confirm("Go?", default=False) is True
-    with prompter.status("Working"):
-        pass
-
-    with pytest.raises(WizardCancelled):
-        PlainStdinPrompter(input_stream=io.StringIO(""), output_stream=io.StringIO()).confirm("Go?")
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.stdin", io.StringIO(""))
-    _force_tty(monkeypatch, is_tty=True)
-    assert main(["init", "--plain"]) == 130
-    assert "No files were written" in capsys.readouterr().out
-    assert list(tmp_path.iterdir()) == []
-
+def test_preflight_probe_and_ports() -> None:
     report = probe_environment(start_dir=_REPO_ROOT)
     assert report.packs_dir == _PACKS_ROOT.resolve()
     assert report.compose_file == (_REPO_ROOT / "localnet" / "compose.yaml").resolve()
