@@ -23,6 +23,12 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
+from discovery_net.entrypoints._seeding_target import (
+    CometBFTSeedTarget,
+    SeedDelta,
+    SeedTargetOptions,
+    count_seed_delta,
+)
 from discovery_net.entrypoints.cli import main
 from discovery_net.knowledge_graph import Contribution, ContributionKind
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerEntry, LocalArtifactLedger
@@ -37,12 +43,6 @@ from discovery_net.seeding import (
     SubmitCommitted,
     SubmitRejected,
     load_seed_packs,
-)
-from discovery_net.setup.seeding_targets import (
-    CometBFTSeedTarget,
-    SeedDelta,
-    SeedTargetOptions,
-    count_seed_delta,
 )
 from discovery_net.submission import SubmissionError
 from discovery_net.wire import (

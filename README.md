@@ -34,79 +34,35 @@ Discovery Net’s build of CometBFT v0.40.0 waits for the final address book wri
 - **Docker** — Run `docker build -f deploy/docker/Dockerfile -t discovery-net-node:local .` and recreate your containers with their existing data directories.
 - **Native** — With Go 1.25, run `build/cometbft/build.sh ./cometbft` and pass `--cometbft-binary "$PWD/cometbft"` to `discovery-cometbft`.
 
-## Start a new one-validator network
+## Node tools
 
-Run the CLI from the checkout with Docker Compose v2 available. Choose an unused chain ID and a fresh data directory. Use `--dry-run` to preview the setup without writing files or calling Docker. Pass `--yes` with the setup options to start one validator with RPC on loopback and an internal Docker P2P network.
-
-```bash
-ROOT="$PWD/run/demo"
-discovery-net init --dry-run --chain-id demo --moniker node-a --data-dir "$ROOT"
-discovery-net init --yes --chain-id demo --moniker node-a --data-dir "$ROOT"
-curl -fsS http://127.0.0.1:26657/status
-```
-
-`init` builds the node image if missing. It writes `chain-setup.json`, `genesis.json` and `node-a.env` under `$ROOT`. Keep the validator home private. For a multi-validator genesis, each operator should run `discovery-network initialize-validator` and `export-validator`, then combine the public descriptors in a single `create-genesis` invocation and install that genesis on each validator.
-
-## Join an existing network
-
-The following example adds a non-voting peer to the demo on the same Docker host. It reads the peer ID and expected digest from the validator you just started.
+Use `discovery-network` to prepare a validator home, export its public descriptor, create a shared genesis from the descriptors, and install it on each validator. Keep private keys on their respective machines. The application and CometBFT run as separate processes.
 
 ```bash
-NODE_ID=$(curl -fsS http://127.0.0.1:26657/status | \
-  python -c 'import json, sys; print(json.load(sys.stdin)["result"]["node_info"]["id"])')
-DIGEST=$(sed -n 's/^GENESIS_SHA256=//p' "$ROOT/node-a.env")
-
-discovery-net join --chain-id demo --moniker node-b --data-dir "$ROOT" \
-  --peer "$NODE_ID@node-a:26656" --genesis "$ROOT/genesis.json" \
-  --genesis-sha256 "$DIGEST" --rpc-port 26667
-
-curl -fsS http://127.0.0.1:26667/status
-curl -fsS http://127.0.0.1:26667/net_info
+discovery-network --help
+discovery-node --help
+discovery-cometbft --help
 ```
 
-To invite another operator, share the chain ID, `genesis.json`, its trusted SHA-256 digest and a reachable peer address (`node-id@host:port`). Send the digest through a trusted channel. Each operator chooses their own moniker and local paths. Never share private keys.
+The [Docker Compose stack](https://github.com/discovery-net/discovery_net/blob/main/deploy/docker/compose.yaml) runs the application, CometBFT and a loopback RPC proxy. It expects a provisioned node, a trusted genesis file and an existing P2P network. It publishes no inbound P2P port.
 
-Keep the genesis file at the supplied path for future starts. Use `--p2p-network NAME` if the operator uses a custom Docker network. Choose a free RPC port.
-
-The launcher creates persistent node keys. Contributor signing keys are separate. A successful command means the local RPC reports the expected chain. Check the peer list, block height and `catching_up` in the RPC responses to confirm synchronization.
-
-For a remote peer, use `--egress` with a dedicated Docker network and a reachable peer address. Use `--advertise HOST` when the remote address book requires a routable host. This allows outbound connections without publishing a P2P port. The default stack publishes no inbound P2P port. For two separate hosts, the operator must arrange a reachable P2P endpoint first. The `node-a` alias in the example works only on the shared Docker network.
-
-## Manage an existing node
-
-Use the node's saved environment file with Docker Compose. This also works with files written by the former shell script. Keep the original paths, project name, image and network. Before switching the Compose file path, stop the old stack using its original checkout. Unset exported Compose settings that could override the saved values when running Compose directly.
+For an existing deployment, keep the original data directories, project name, environment file and network. Stop the old stack from its original checkout before switching Compose files. Unset exported Compose settings that would override the saved values. Set `NODE_ENV_FILE` to the path of the node’s environment file.
 
 ```bash
-docker compose --env-file "$ROOT/node-b.env" -f deploy/docker/compose.yaml logs --tail 50
-docker compose --env-file "$ROOT/node-b.env" -f deploy/docker/compose.yaml down
-docker compose --env-file "$ROOT/node-b.env" -f deploy/docker/compose.yaml up -d
+docker compose --env-file "$NODE_ENV_FILE" -f deploy/docker/compose.yaml up -d
+docker compose --env-file "$NODE_ENV_FILE" -f deploy/docker/compose.yaml logs --tail 50
+docker compose --env-file "$NODE_ENV_FILE" -f deploy/docker/compose.yaml down
 ```
 
-Restart a peer with `up -d`. The `join` command refuses an existing node directory, environment file or Compose project.
+## Seed an existing network
 
-When migrating automation, use `--data-dir` for the former `--root` and `--moniker` for the node name. Use a fresh directory for a new chain. To use a custom build for new nodes, tag it as `discovery-net-node:local`. For individual seed pack IDs, use `discovery-net seed` after setup.
-
-## Seed a new network
-
-New chains start with an empty graph by default. To preview a chain with MSC2020 subject areas and Formal Conjectures, run this command from the checkout.
+Choose [seed packs](https://github.com/discovery-net/discovery_net/blob/main/seed/README.md) by ID. From the repository root, preview the public-domain arXiv categories without starting a node or signing a transaction.
 
 ```bash
-discovery-net init --dry-run --chain-id my-local-chain --rpc-port 26677 \
-  --taxonomy msc2020-l2 --statements fc
+discovery-net seed arxiv-math --dry-run
 ```
 
-Review the [seed pack licenses](https://github.com/discovery-net/discovery_net/blob/main/seed/README.md#license-isolation). If you accept them, start the chain on a free RPC port.
-
-```bash
-discovery-net init --yes --chain-id my-local-chain --rpc-port 26677 \
-  --taxonomy msc2020-l2 --statements fc \
-  --accept-license CC-BY-NC-SA-4.0 \
-  --accept-license 'Apache-2.0 AND CC-BY-4.0'
-```
-
-Run `discovery-net init --help` for all taxonomy and statement choices. The CLI adds matching MSC2020 mapping packs automatically. Use `--json` for machine-readable output.
-
-To save a plan without launching Docker, combine `--dry-run` with `--write-config`. Load the saved plan with `--config PATH`. Pass the required `--accept-license` flags again because `chain-setup.json` never records license acceptance. Use `--reuse-existing` only when you intend to reuse a nonempty data directory.
+The loader includes declared dependencies. Select mapping packs explicitly. To apply a pack to a running node, provide `--ledger-path` to skip committed entries and choose `--private-key PATH` or `--ephemeral-key` to sign. Review the pack licenses and pass `--accept-license` for any required terms you accept.
 
 ## Contributing
 

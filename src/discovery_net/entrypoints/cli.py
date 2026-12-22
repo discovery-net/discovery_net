@@ -19,8 +19,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints._cli_parser import build_argument_parser
-from discovery_net.entrypoints._init import run_init
-from discovery_net.entrypoints._join import run_join
+from discovery_net.entrypoints._seeding_target import (
+    CometBFTSeedTarget,
+    SeedDelta,
+    SeedTargetOptions,
+    count_seed_delta,
+)
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
     verify_ledger_artifact,
@@ -43,12 +47,6 @@ from discovery_net.seeding import (
     apply_seed_packs,
     check_seed_licenses,
     load_seed_packs,
-)
-from discovery_net.setup.seeding_targets import (
-    CometBFTSeedTarget,
-    SeedDelta,
-    SeedTargetOptions,
-    count_seed_delta,
 )
 from discovery_net.submission import (
     ArtifactSubmitter,
@@ -175,11 +173,7 @@ _argument_parser = build_argument_parser
 def main(arguments: Sequence[str] | None = None) -> int:
     """Runs one Discovery Net command and returns its process exit code."""
     parsed = _argument_parser().parse_args(arguments)
-    if parsed.command == "init":
-        return run_init(parsed)
     try:
-        if parsed.command == "join":
-            return run_join(parsed)
         if parsed.command == "submit":
             return _submit(parsed)
         if parsed.command == "query":

@@ -113,11 +113,9 @@ def _extract_cli_invocations(markdown: str) -> list[list[str]]:
     return invocations
 
 
-def _substitute_placeholders(tokens: list[str], sample_ref: str) -> list[str]:
+def _substitute_placeholder_refs(tokens: list[str], sample_ref: str) -> list[str]:
     return [
-        sample_ref
-        if token == "<artifact_ref>"
-        else _PLACEHOLDER_REF_RE.sub(sample_ref, token.replace("$NODE_ID", "a" * 40))
+        sample_ref if token == "<artifact_ref>" else _PLACEHOLDER_REF_RE.sub(sample_ref, token)
         for token in tokens
     ]
 
@@ -170,7 +168,7 @@ def test_documented_cli_and_graphql_examples_validate_against_live_schema() -> N
         for raw_tokens in _extract_cli_invocations(path.read_text(encoding="utf-8"))
     ]
     for path, raw_tokens in examples:
-        parsed = parser.parse_args(_substitute_placeholders(raw_tokens, sample_ref))
+        parsed = parser.parse_args(_substitute_placeholder_refs(raw_tokens, sample_ref))
         cli_count += 1
         if parsed.command == "graphql":
             _validate_graphql_example(

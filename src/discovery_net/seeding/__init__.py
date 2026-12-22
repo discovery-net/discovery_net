@@ -1,18 +1,9 @@
-"""Protocol-agnostic models, catalog, loader, and target interface for network seeding.
+"""Load and apply seed packs independently of the node, wire format and graph model.
 
-Defines immutable seed-pack records, fast metadata catalog discovery,
-loader/selection/applier helpers backed by ``graphlib.TopologicalSorter``, and
-the ``SeedTarget`` I/O seam for Issue #71.
-
-This package stays decoupled from internal graph, wire, node, and verification
-layers.
+The loader resolves dependencies in topological order. A ``SeedTarget`` supplies
+existing artifacts and submits the missing nodes and edges.
 """
 
-from discovery_net.seeding.catalog import (
-    SeedCatalog,
-    SeedPackSummary,
-    discover_seed_catalog,
-)
 from discovery_net.seeding.interfaces import SeedTarget
 from discovery_net.seeding.loader import (
     PUBLIC_DOMAIN_LICENSE,
@@ -48,7 +39,6 @@ __all__ = [
     "ExistingArtifacts",
     "LogicalId",
     "Ref",
-    "SeedCatalog",
     "SeedEdge",
     "SeedEdgeKind",
     "SeedLeanRole",
@@ -57,7 +47,6 @@ __all__ = [
     "SeedNode",
     "SeedNodeKind",
     "SeedPack",
-    "SeedPackSummary",
     "SeedSource",
     "SeedSourceFile",
     "SeedTarget",
@@ -66,7 +55,6 @@ __all__ = [
     "SubmitResult",
     "apply_seed_packs",
     "check_seed_licenses",
-    "discover_seed_catalog",
     "license_allowed",
     "load_seed_pack",
     "load_seed_packs",

@@ -30,7 +30,11 @@ from discovery_net.seeding import (
     SubmitRejected,
     SubmitResult,
     apply_seed_packs,
+    check_seed_licenses,
+    license_allowed,
     load_seed_packs,
+    parse_spdx_terms,
+    select_seed_packs,
 )
 from discovery_net.wire.codec import (
     artifact_ref,
@@ -480,3 +484,46 @@ def test_apply_seed_packs_partial_retry_skips_committed() -> None:
         (_edge("test:b", "test:a"),),
     ]
     assert apply_seed_packs((p_retry,), retry_target) == ()
+
+
+def test_arxiv_statement_pack_retains_license_and_attribution() -> None:
+    pack = _PACKS_ROOT / "formal-conjectures-arxiv"
+    assert (pack / "LICENSE").is_file()
+    assert "per-paper license terms" in (pack / "NOTICE").read_text(encoding="utf-8")
+
+
+def test_unified_license_matching_parity_across_loader_and_seed_gate() -> None:
+    assert parse_spdx_terms("Apache-2.0 AND CC-BY-4.0") == ("Apache-2.0", "CC-BY-4.0")
+    with pytest.raises(ValueError, match="malformed SPDX"):
+        parse_spdx_terms("AND")
+
+    assert license_allowed("Apache-2.0 AND CC-BY-4.0", {"Apache-2.0 AND CC-BY-4.0"}) is True
+    assert license_allowed("Apache-2.0 AND CC-BY-4.0", {"Apache-2.0", "CC-BY-4.0"}) is True
+    assert license_allowed("Apache-2.0 AND CC-BY-4.0", {"CC-BY-4.0 AND Apache-2.0"}) is True
+    assert license_allowed("Apache-2.0 AND CC-BY-NC-SA-4.0", {"Apache-2.0"}) is False
+    assert license_allowed("CC-BY-NC-SA-4.0", {"Apache-2.0"}) is False
+    assert license_allowed("Apache-2.0 AND CC-BY-SA-4.0", {"Apache-2.0 AND CC-BY-4.0"}) is False
+    assert license_allowed("MIT", {"MIT OR Apache-2.0"}) is False
+
+    fc_arxiv = load_seed_packs(_PACKS_ROOT, ("formal-conjectures-arxiv",))
+    check_seed_licenses(fc_arxiv, frozenset({"Apache-2.0 AND CC-BY-4.0"}))
+    check_seed_licenses(fc_arxiv, ("Apache-2.0", "CC-BY-4.0"))
+
+    selected_expr = select_seed_packs(
+        _PACKS_ROOT,
+        ("formal-conjectures-arxiv",),
+        allowed_licenses={"Apache-2.0 AND CC-BY-4.0"},
+    )
+    selected_terms = select_seed_packs(
+        _PACKS_ROOT,
+        ("formal-conjectures-arxiv",),
+        allowed_licenses={"Apache-2.0", "CC-BY-4.0"},
+    )
+    assert [p.manifest.pack_id for p in selected_expr] == ["formal-conjectures-arxiv"]
+    assert [p.manifest.pack_id for p in selected_terms] == ["formal-conjectures-arxiv"]
+
+    msc = load_seed_packs(_PACKS_ROOT, ("msc2020-l1",))
+    with pytest.raises(ValueError, match=r"CC-BY-NC-SA-4\.0"):
+        check_seed_licenses(msc, frozenset({"Apache-2.0"}))
+    with pytest.raises(ValueError, match=r"Apache-2\.0 AND CC-BY-4\.0"):
+        check_seed_licenses(fc_arxiv, frozenset({"Apache-2.0"}))

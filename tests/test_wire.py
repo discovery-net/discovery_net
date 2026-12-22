@@ -1,10 +1,15 @@
+"""Wire format, signing, verification and private key loading tests."""
+
+import os
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from multiformats import CID
 
 from discovery_net.knowledge_graph import (
@@ -30,12 +35,14 @@ from discovery_net.wire import (
     encode_payload,
     encode_signing_payload,
     encode_transaction,
+    load_ed25519_private_key,
     parse_artifact_ref,
     sign_artifact,
     sign_transaction,
     verify_envelope,
     verify_transaction,
 )
+from discovery_net.wire.keys import _MAX_PRIVATE_KEY_BYTES
 
 PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 SECOND_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(1, 33)))
@@ -524,3 +531,43 @@ def test_transaction_code_lives_in_wire_and_matches_node_reexport() -> None:
 
     assert WireTransactionCode is NodeTransactionCode
     assert [int(code) for code in WireTransactionCode] == list(range(8))
+
+
+def test_load_ed25519_private_key_hygiene_and_toctou_size_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = Ed25519PrivateKey.generate()
+    pem = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    good = tmp_path / "good.pem"
+    good.write_bytes(pem)
+    good.chmod(0o600)
+    loaded = load_ed25519_private_key(good)
+    assert loaded.public_key().public_bytes_raw() == key.public_key().public_bytes_raw()
+
+    link = tmp_path / "link.pem"
+    link.symlink_to(good)
+    with pytest.raises(ValueError, match="symlink"):
+        load_ed25519_private_key(link)
+    with pytest.raises(ValueError, match="regular file"):
+        load_ed25519_private_key(tmp_path)
+    if os.name == "posix":
+        loose = tmp_path / "loose.pem"
+        loose.write_bytes(pem)
+        loose.chmod(0o644)
+        with pytest.raises(ValueError, match="overly permissive"):
+            load_ed25519_private_key(loose)
+
+    oversized = tmp_path / "big.pem"
+    oversized.write_bytes(b"x" * (_MAX_PRIVATE_KEY_BYTES + 1))
+    oversized.chmod(0o600)
+    with pytest.raises(ValueError, match="exceeds"):
+        load_ed25519_private_key(oversized)
+
+    real_fstat = os.fstat
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda fd: type("_Stat", (), {"st_mode": real_fstat(fd).st_mode, "st_size": 64})(),
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        load_ed25519_private_key(oversized)
