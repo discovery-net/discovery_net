@@ -12,17 +12,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import BaseModel, ConfigDict
 
 from discovery_net.entrypoints._cli_parser import build_argument_parser
-from discovery_net.entrypoints._seeding_target import (
-    CometBFTSeedTarget,
-    SeedDelta,
-    SeedTargetOptions,
-    check_seed_licenses,
-    count_seed_delta,
-)
+from discovery_net.entrypoints._init import run_init
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
     VerificationCliResult,
@@ -41,7 +34,18 @@ from discovery_net.knowledge_graph import (
 )
 from discovery_net.node import ArtifactLedgerSnapshot
 from discovery_net.query import KnowledgeGraphQueries
-from discovery_net.seeding import SeedPack, apply_seed_packs, load_seed_packs
+from discovery_net.seeding import (
+    SeedPack,
+    apply_seed_packs,
+    check_seed_licenses,
+    load_seed_packs,
+)
+from discovery_net.setup.seeding_targets import (
+    CometBFTSeedTarget,
+    SeedDelta,
+    SeedTargetOptions,
+    count_seed_delta,
+)
 from discovery_net.submission import (
     ArtifactSubmitter,
     IncomingRelation,
@@ -51,6 +55,7 @@ from discovery_net.submission import (
 )
 from discovery_net.verification import AssessmentStatus
 from discovery_net.wire import PayloadType
+from discovery_net.wire.keys import load_ed25519_private_key
 
 
 class _SubmissionOutput(BaseModel):
@@ -179,6 +184,8 @@ _argument_parser = build_argument_parser
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run one Discovery Net command and return its process exit code."""
     parsed = _argument_parser().parse_args(arguments)
+    if parsed.command == "init":
+        return run_init(parsed)
     try:
         if parsed.command == "submit":
             return _submit(parsed)
@@ -232,7 +239,7 @@ def _seed(arguments: argparse.Namespace) -> int:
     if options.ephemeral_key:
         private_key = Ed25519PrivateKey.generate()
     elif options.private_key_path is not None:
-        private_key = _load_private_key(options.private_key_path)
+        private_key = load_ed25519_private_key(options.private_key_path)
     else:
         raise ValueError("seed requires --private-key or --ephemeral-key (unless --dry-run)")
 
@@ -279,7 +286,7 @@ def _submit_contribution(
 
 
 def _submit(arguments: argparse.Namespace) -> int:
-    private_key = _load_private_key(arguments.private_key)
+    private_key = load_ed25519_private_key(arguments.private_key)
     submitter = ArtifactSubmitter(private_key=private_key, cometbft_rpc_url=arguments.rpc_url)
     if arguments.submission == "contribution":
         receipt = _submit_contribution(submitter, arguments)
@@ -469,19 +476,6 @@ def _write_output(output: BaseModel) -> None:
 
 def _write_error(error: Exception) -> None:
     sys.stderr.write(f"error: {error}\n")
-
-
-def _load_private_key(path: Path) -> Ed25519PrivateKey:
-    encoded = path.read_bytes()
-    try:
-        private_key = load_pem_private_key(encoded, password=None)
-    except (TypeError, ValueError) as error:
-        raise ValueError(
-            "private key file must contain an unencrypted Ed25519 PEM private key"
-        ) from error
-    if not isinstance(private_key, Ed25519PrivateKey):
-        raise ValueError("private key file must contain an Ed25519 private key")
-    return private_key
 
 
 if __name__ == "__main__":

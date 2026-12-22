@@ -17,6 +17,12 @@ Coordinate the upgrade across nodes. Preserve the old ledger and signing keys. L
 pip install discovery-net==0.3.0
 ```
 
+For the interactive `discovery-net init` terminal wizard, install the optional `tui` extra:
+
+```bash
+pip install 'discovery-net[tui]'
+```
+
 Pure-Python commands (`discovery-net`, `discovery-inspector`, the Python SDK, and local Strawberry GraphQL queries) work directly after `pip install`. Running a local validator node also requires Docker (below) or a `cometbft` v0.40 binary.
 
 Run `discovery-inspector --demo` for a local example without starting a node. To follow the Docker walkthrough below, check out the matching release first. The Docker files live in the repository.
@@ -32,6 +38,35 @@ Discovery Net’s build of CometBFT v0.40.0 waits for the final address book wri
 
 - **Docker** — Run `bash localnet/localnet.sh build` and recreate your containers with their existing data directories.
 - **Native** — With Go 1.25, run `localnet/cometbft/build.sh ./cometbft` and pass `--cometbft-binary "$PWD/cometbft"` to `discovery-cometbft`.
+
+## Quick start with `discovery-net init`
+
+From a repository checkout with Docker available, run the interactive setup wizard (requires `pip install 'discovery-net[tui]'`):
+
+```bash
+discovery-net init
+```
+
+For scripted or headless setups (no `[tui]` extra required), pass `--yes` with plain-English seeding options:
+
+```bash
+# Preview the setup plan with zero disk writes or Docker calls:
+discovery-net init --yes --dry-run --taxonomy arxiv
+
+# Provision a local one-validator chain with MSC2020 areas and Formal Conjectures:
+discovery-net init --yes \
+  --chain-id my-local-chain \
+  --taxonomy msc2020-l2 \
+  --statements fc \
+  --accept-license CC-BY-NC-SA-4.0 \
+  --accept-license 'Apache-2.0 AND CC-BY-4.0'
+
+# Replay a saved chain-setup.json (non-CC0 licenses must still be accepted explicitly):
+discovery-net init --yes --config ./chain-setup.json \
+  --accept-license CC-BY-NC-SA-4.0
+```
+
+Supported `--taxonomy` values are `none`, `arxiv`, `msc2020-l1`, `msc2020-l2`, and `msc2020-l3`; `--statements` accepts `none`, `fc`, `fc+sa`, `fc+arxiv`, and `all` (automatically attaching matching MSC2020 mapping packs). Non-CC0 licenses are never written to `chain-setup.json`, and existing data directories are preserved unless `--reuse-existing` is passed. Combine `--dry-run --write-config` to save `chain-setup.json` without launching Docker, or pass `--json` for machine-readable output.
 
 ## Start a new one-validator network
 

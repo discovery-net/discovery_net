@@ -1,7 +1,13 @@
-"""Concrete ``SeedTarget`` adapter binding ``discovery_net.seeding`` to a node and ledger.
+"""Concrete ``SeedTarget`` adapter and ledger delta scanning for CometBFT nodes.
 
-Keeps all wire, signing, RPC, and SQLite dependencies inside ``entrypoints`` so
-``discovery_net.seeding`` remains isolated from lower protocol layers (DN008).
+Shared by ``discovery-net seed`` and ``discovery-net init``. Keeps
+``SQLiteArtifactLedgerReader`` lazily imported inside ``_scan_ledger`` so
+importing ``discovery_net.setup.seeding_targets`` never pulls in ``node``,
+``grpc``, or ``google.protobuf``.
+
+TODO(#101): Move ``CometBFTSeedTarget``, ``SeedTargetOptions``, ``SeedDelta``,
+and ``count_seed_delta`` into ``discovery_net.submission`` once a neutral
+``storage/`` SQLite reader removes the ``inspector`` dependency.
 """
 
 from __future__ import annotations
@@ -16,7 +22,6 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
@@ -40,7 +45,7 @@ from discovery_net.seeding import (
     SubmitRejected,
     SubmitResult,
 )
-from discovery_net.submission import CometBFTRPCClient, SubmissionError
+from discovery_net.submission import CometBFTRPCClient, CommittedTx, SubmissionError
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
     SignedEnvelope,
@@ -52,7 +57,6 @@ from discovery_net.wire import (
     sign_transaction,
 )
 
-_PUBLIC_DOMAIN_LICENSE = "CC0-1.0"
 _UTC_NOW: Callable[[], datetime] = partial(datetime.now, UTC)
 
 
@@ -67,6 +71,7 @@ class SeedTargetOptions:
     poll_interval_seconds: float = 0.25
     trusted_signers: frozenset[bytes] | None = None
     clock: Callable[[], datetime] = _UTC_NOW
+    on_chunk_submitted: Callable[[int, int, str], None] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.commit_timeout_seconds, bool) or self.commit_timeout_seconds <= 0:
@@ -109,33 +114,29 @@ class _LedgerScan:
     chain_ids: frozenset[str]
 
 
-def check_seed_licenses(packs: Sequence[SeedPack], accepted: frozenset[str]) -> None:
-    """Raises ``ValueError`` if any non-CC0 pack license lacks explicit acceptance."""
-    missing: dict[str, list[str]] = {}
-    for pack in packs:
-        license_id = pack.manifest.license
-        if license_id != _PUBLIC_DOMAIN_LICENSE and license_id not in accepted:
-            missing.setdefault(license_id, []).append(pack.manifest.pack_id)
-    if missing:
-        details = "; ".join(
-            f"{license_id} ({', '.join(pack_ids)})"
-            for license_id, pack_ids in sorted(missing.items())
-        )
-        flags = " ".join(f"--accept-license {license_id}" for license_id in sorted(missing))
-        raise ValueError(
-            f"seed pack content is written permanently to the ledger; "
-            f"accept non-CC0 license(s) to continue: {details}. Pass: {flags}"
-        )
-
-
 def _delta_from_scan(packs: Sequence[SeedPack], scan: _LedgerScan) -> SeedDelta:
-    resolved: dict[LogicalId, Ref] = {}
-    for node in (node for pack in packs for node in pack.nodes):
-        if (ref := scan.node_refs_by_key.get((node.kind, node.title, node.body))) is not None:
-            resolved[node.logical_id] = ref
+    resolved = {
+        node.logical_id: ref
+        for pack in packs
+        for node in pack.nodes
+        if (ref := scan.node_refs_by_key.get((node.kind, node.title, node.body))) is not None
+    }
     skipped_nodes = len(resolved)
     nodes_to_submit = sum(len(pack.nodes) for pack in packs) - skipped_nodes
-    seen_existing = set(scan.edges)
+    edges_to_submit, skipped_edges = _count_edge_delta(packs, resolved, scan.edges)
+    return SeedDelta(
+        nodes_to_submit=nodes_to_submit,
+        edges_to_submit=edges_to_submit,
+        skipped_nodes=skipped_nodes,
+        skipped_edges=skipped_edges,
+    )
+
+
+def _count_edge_delta(
+    packs: Sequence[SeedPack],
+    resolved: Mapping[LogicalId, Ref],
+    existing_edges: frozenset[tuple[Ref, Ref, SeedEdgeKind]],
+) -> tuple[int, int]:
     seen_ref_keys: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
     seen_logical_keys: set[tuple[LogicalId, LogicalId, SeedEdgeKind]] = set()
     edges_to_submit = 0
@@ -145,25 +146,16 @@ def _delta_from_scan(packs: Sequence[SeedPack], scan: _LedgerScan) -> SeedDelta:
         to_ref = resolved.get(edge.to_id)
         if from_ref is None or to_ref is None:
             logical_key = (edge.from_id, edge.to_id, edge.kind)
-            if logical_key in seen_logical_keys:
-                continue
+            edges_to_submit += int(logical_key not in seen_logical_keys)
             seen_logical_keys.add(logical_key)
-            edges_to_submit += 1
             continue
         ref_key = (from_ref, to_ref, edge.kind)
-        if ref_key in seen_existing:
+        if ref_key in existing_edges:
             skipped_edges += 1
-            continue
-        if ref_key in seen_ref_keys:
-            continue
-        seen_ref_keys.add(ref_key)
-        edges_to_submit += 1
-    return SeedDelta(
-        nodes_to_submit=nodes_to_submit,
-        edges_to_submit=edges_to_submit,
-        skipped_nodes=skipped_nodes,
-        skipped_edges=skipped_edges,
-    )
+        elif ref_key not in seen_ref_keys:
+            seen_ref_keys.add(ref_key)
+            edges_to_submit += 1
+    return edges_to_submit, skipped_edges
 
 
 def count_seed_delta(
@@ -184,12 +176,14 @@ def _scan_ledger(
     if ledger_path is None or not ledger_path.is_file():
         return _LedgerScan(node_refs_by_key={}, edges=frozenset(), chain_ids=frozenset())
 
+    # Lazy import keeps discovery_net.setup decoupled from node/grpc/protobuf (#101, #111).
+    from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
+
     update = SQLiteArtifactLedgerReader(path=ledger_path).updates_after(0)
     node_refs: dict[tuple[SeedNodeKind, str, str], Ref] = {}
     edges: set[tuple[Ref, Ref, SeedEdgeKind]] = set()
     chain_ids = {entry.transaction.chain_id for entry in update.entries}
-    envelopes = (env for entry in update.entries for env in entry.transaction.envelopes)
-    for envelope in envelopes:
+    for envelope in (env for entry in update.entries for env in entry.transaction.envelopes):
         artifact = decode_payload(envelope.payload_type, envelope.payload)
         if (
             isinstance(artifact, Contribution)
@@ -221,7 +215,7 @@ class CometBFTSeedTarget:
         self._scan: _LedgerScan | None = None
 
     def resolve_existing(self, pack: SeedPack) -> ExistingArtifacts:
-        """Matches ``pack`` nodes against committed ``(title, body)`` pairs in the ledger."""
+        """Match ``pack`` nodes against committed ``(title, body)`` pairs in the ledger."""
         scan = self._load_scan()
         nodes = {
             node.logical_id: ref
@@ -249,7 +243,7 @@ class CometBFTSeedTarget:
         *,
         resolved: Mapping[LogicalId, Ref],
     ) -> SubmitResult:
-        """Signs, validates, broadcasts, and awaits block commit for one chunk."""
+        """Sign, validate, broadcast, and await block commit for one chunk."""
         if self._chain_id is None:
             self._chain_id = self._rpc_client.fetch_chain_id()
         scan = self._load_scan()
@@ -278,6 +272,8 @@ class CometBFTSeedTarget:
         result = self._await_commit(expected_hash, created)
         if isinstance(result, SubmitCommitted):
             self._scan = None
+            if self._options.on_chunk_submitted is not None:
+                self._options.on_chunk_submitted(len(nodes), len(edges), result.tx_hash)
         return result
 
     def _encode_transaction(self, envelopes: tuple[SignedEnvelope, ...]) -> bytes:
@@ -304,29 +300,11 @@ class CometBFTSeedTarget:
         envelopes: list[SignedEnvelope] = []
         created: dict[LogicalId, Ref] = {}
         for node in nodes:
-            files = tuple(SourceFile(path=f.path, content=f.content) for f in node.files)
-            lean: LeanSpec | None = None
-            if node.lean is not None:
-                dep_refs = tuple(
-                    sorted({ArtifactRef(known[dep]) for dep in node.lean.dependencies})
-                )
-                lean = LeanSpec(
-                    toolchain=node.lean.toolchain,
-                    role=LeanRole.CONTEXT if node.lean.role == "context" else LeanRole.STATEMENT,
-                    entrypoint=node.lean.entrypoint,
-                    declaration=node.lean.declaration,
-                    dependencies=dep_refs,
-                )
-            envelope = sign_artifact(
+            envelope = _sign_seed_node(
+                node,
+                known=known,
                 chain_id=chain_id,
-                artifact=Contribution(
-                    kind=_NODE_KIND_MAP[node.kind],
-                    title=node.title,
-                    body=node.body,
-                    created_at=created_at,
-                    files=files,
-                    lean=lean,
-                ),
+                created_at=created_at,
                 private_key=self._options.private_key,
             )
             ref = Ref(artifact_ref(envelope))
@@ -352,18 +330,56 @@ class CometBFTSeedTarget:
         deadline = time.monotonic() + self._options.commit_timeout_seconds
         while True:
             outcome = self._rpc_client.fetch_tx_outcome(tx_hash)
-            if outcome is None:
-                if time.monotonic() >= deadline:
-                    raise SubmissionError(
-                        f"timed out waiting for seed transaction {tx_hash} to commit"
-                    )
-                time.sleep(self._options.poll_interval_seconds)
-                continue
-            if outcome.transaction_hash != tx_hash:
-                raise SubmissionError("CometBFT returned commit info for a different hash")
-            if outcome.code != 0:
-                return SubmitRejected(
-                    code=outcome.code,
-                    reason=outcome.log or "FinalizeBlock rejected seed transaction",
-                )
-            return SubmitCommitted(tx_hash=tx_hash, node_refs=created)
+            if outcome is not None:
+                return _interpret_tx_outcome(outcome, tx_hash, created)
+            if time.monotonic() >= deadline:
+                raise SubmissionError(f"timed out waiting for seed transaction {tx_hash} to commit")
+            time.sleep(self._options.poll_interval_seconds)
+
+
+def _interpret_tx_outcome(
+    outcome: CommittedTx,
+    tx_hash: str,
+    created: dict[LogicalId, Ref],
+) -> SubmitResult:
+    if outcome.transaction_hash != tx_hash:
+        raise SubmissionError("CometBFT returned commit info for a different hash")
+    if outcome.code != 0:
+        return SubmitRejected(
+            code=outcome.code,
+            reason=outcome.log or "FinalizeBlock rejected seed transaction",
+        )
+    return SubmitCommitted(tx_hash=tx_hash, node_refs=created)
+
+
+def _sign_seed_node(
+    node: SeedNode,
+    *,
+    known: Mapping[LogicalId, Ref],
+    chain_id: str,
+    created_at: datetime,
+    private_key: Ed25519PrivateKey,
+) -> SignedEnvelope:
+    files = tuple(SourceFile(path=f.path, content=f.content) for f in node.files)
+    lean: LeanSpec | None = None
+    if node.lean is not None:
+        dep_refs = tuple(sorted({ArtifactRef(known[dep]) for dep in node.lean.dependencies}))
+        lean = LeanSpec(
+            toolchain=node.lean.toolchain,
+            role=LeanRole.CONTEXT if node.lean.role == "context" else LeanRole.STATEMENT,
+            entrypoint=node.lean.entrypoint,
+            declaration=node.lean.declaration,
+            dependencies=dep_refs,
+        )
+    return sign_artifact(
+        chain_id=chain_id,
+        artifact=Contribution(
+            kind=_NODE_KIND_MAP[node.kind],
+            title=node.title,
+            body=node.body,
+            created_at=created_at,
+            files=files,
+            lean=lean,
+        ),
+        private_key=private_key,
+    )

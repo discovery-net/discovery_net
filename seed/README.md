@@ -73,10 +73,11 @@ Code in this repository is Apache-2.0. Individual seed packs carry isolated
   on `CC-BY-NC-SA-4.0`. No `arxiv-math` mapping pack is fabricated because
   upstream carries no official `math.XX` taxonomy tags.
 
-`/seed` is excluded from `sdist` builds in `pyproject.toml`, and
-`src/discovery_net/seeding` stays excluded from wheel/sdist builds until the
-CLI lands. `src/discovery_net/inspector/seed.py` is strictly the inspector's
-`--demo` fixture and is unrelated to packs in this directory.
+`/seed` is excluded from `sdist` builds in `pyproject.toml`, while the
+protocol-agnostic `discovery_net.seeding` library ships in the package to power
+`discovery-net seed` and `discovery-net init`. `src/discovery_net/inspector/seed.py`
+is strictly the inspector's `--demo` fixture and is unrelated to packs in this
+directory.
 
 ## Formal Conjectures verification note
 

@@ -7,11 +7,13 @@ checks, and bounded chunk submission.
 """
 
 import json
+import shlex
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from types import MappingProxyType
+from typing import Final
 
 from discovery_net.seeding.interfaces import SeedTarget
 from discovery_net.seeding.models import (
@@ -27,6 +29,8 @@ from discovery_net.seeding.models import (
     SubmitCommitted,
     SubmitRejected,
 )
+
+PUBLIC_DOMAIN_LICENSE: Final[str] = "CC0-1.0"
 
 _MAX_ARTIFACTS_PER_SUBMIT = 256
 _MAX_ESTIMATED_BYTES_PER_SUBMIT = 512 * 1024
@@ -134,22 +138,63 @@ def apply_seed_packs(
     return tuple(commits)
 
 
-def _license_allowed(expression: str, allowed_licenses: Collection[str]) -> bool:
-    """Evaluates a single SPDX ID or flat uppercase `` AND `` conjunction; fails closed."""
+def parse_spdx_terms(expression: str) -> tuple[str, ...]:
+    """Parse a single SPDX ID or flat uppercase `` AND `` conjunction; fails closed."""
     normalized = " ".join(expression.split())
     if not normalized:
         raise ValueError("license expression must not be blank")
-    raw_tokens = normalized.split(" ")
-    for token in raw_tokens:
+    for token in normalized.split(" "):
         if token in _UNSUPPORTED_SPDX_TOKENS:
             raise ValueError(f"unsupported SPDX operator {token!r} in license {expression!r}")
         if "(" in token or ")" in token or token.startswith("LicenseRef-"):
             raise ValueError(f"unsupported SPDX syntax {token!r} in license {expression!r}")
-    parts = [part.strip() for part in normalized.split(" AND ")]
-    if any(not part or " " in part for part in parts):
+    parts = tuple(part.strip() for part in normalized.split(" AND "))
+    if any(not part or " " in part or part == "AND" for part in parts):
         raise ValueError(f"malformed SPDX AND expression: {expression!r}")
-    allowed = set(allowed_licenses)
-    return all(part in allowed for part in parts)
+    return tuple(dict.fromkeys(parts))
+
+
+def license_allowed(expression: str, allowed_licenses: Collection[str]) -> bool:
+    """Evaluate a single SPDX ID or flat uppercase `` AND `` conjunction; fails closed.
+
+    Each entry in ``allowed_licenses`` may be either an individual SPDX identifier
+    (e.g. ``"Apache-2.0"``) or a flat uppercase `` AND `` conjunction matching a
+    pack's ``manifest.license`` (e.g. ``"Apache-2.0 AND CC-BY-4.0"``). Partial
+    acceptance never unlocks missing constituent terms.
+    """
+    required_terms = parse_spdx_terms(expression)
+    allowed_terms: set[str] = set()
+    for entry in allowed_licenses:
+        try:
+            allowed_terms.update(parse_spdx_terms(entry))
+        except ValueError:
+            continue
+    return all(term in allowed_terms for term in required_terms)
+
+
+def check_seed_licenses(
+    packs: Sequence[SeedPack],
+    accepted_licenses: Collection[str],
+) -> None:
+    """Raise ``ValueError`` if any non-CC0 pack license lacks explicit acceptance."""
+    effective = frozenset(accepted_licenses) | frozenset({PUBLIC_DOMAIN_LICENSE})
+    missing: dict[str, list[str]] = {}
+    for pack in packs:
+        license_id = pack.manifest.license
+        if not license_allowed(license_id, effective):
+            missing.setdefault(license_id, []).append(pack.manifest.pack_id)
+    if missing:
+        details = "; ".join(
+            f"{license_id} ({', '.join(pack_ids)})"
+            for license_id, pack_ids in sorted(missing.items())
+        )
+        flags = " ".join(
+            f"--accept-license {shlex.quote(license_id)}" for license_id in sorted(missing)
+        )
+        raise ValueError(
+            f"seed pack content is written permanently to the ledger; "
+            f"accept non-CC0 license(s) to continue: {details}. Pass: {flags}"
+        )
 
 
 def _load_closure_ordered(packs_root: Path, pack_ids: Sequence[str]) -> tuple[SeedPack, ...]:
@@ -201,7 +246,7 @@ def _validate_transitive_licenses(
             required_by.setdefault(dep, pack.manifest.pack_id)
     for pack in packs:
         pack_id = pack.manifest.pack_id
-        if _license_allowed(pack.manifest.license, allowed_licenses):
+        if license_allowed(pack.manifest.license, allowed_licenses):
             continue
         owner = required_by.get(pack_id)
         if owner is not None and pack_id not in requested_ids:

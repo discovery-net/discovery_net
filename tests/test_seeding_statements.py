@@ -43,11 +43,12 @@ from discovery_net.seeding import (
     SubmitCommitted,
     SubmitResult,
     apply_seed_packs,
+    license_allowed,
     load_seed_pack,
     load_seed_packs,
     select_seed_packs,
 )
-from discovery_net.seeding.loader import _MAX_SINGLE_NODE_ENCODED_BYTES, _license_allowed
+from discovery_net.seeding.loader import _MAX_SINGLE_NODE_ENCODED_BYTES
 from discovery_net.seeding.models import (
     MAX_SEED_FILE_PATH_BYTES,
     MAX_SEED_FILE_SEGMENT_BYTES,
@@ -331,9 +332,9 @@ def test_seed_lean_validation_rejects_bad_paths_and_roles() -> None:
 
 
 def test_license_allowed_flat_and_fail_closed() -> None:
-    assert _license_allowed("Apache-2.0 AND CC-BY-4.0", {"Apache-2.0", "CC-BY-4.0"}) is True
-    assert _license_allowed("Apache-2.0 AND CC-BY-4.0", {"Apache-2.0"}) is False
-    assert _license_allowed("StandardML-NJ", {"StandardML-NJ"}) is True
+    assert license_allowed("Apache-2.0 AND CC-BY-4.0", {"Apache-2.0", "CC-BY-4.0"}) is True
+    assert license_allowed("Apache-2.0 AND CC-BY-4.0", {"Apache-2.0"}) is False
+    assert license_allowed("StandardML-NJ", {"StandardML-NJ"}) is True
     for expr in (
         "",
         "   ",
@@ -344,7 +345,7 @@ def test_license_allowed_flat_and_fail_closed() -> None:
         "LicenseRef-custom",
     ):
         with pytest.raises(ValueError):
-            _license_allowed(expr, {"MIT", "Apache-2.0"})
+            license_allowed(expr, {"MIT", "Apache-2.0"})
 
 
 def test_transitive_license_error_names_offending_dependency() -> None:

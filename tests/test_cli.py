@@ -291,6 +291,8 @@ def test_cli_reports_an_invalid_private_key(
     """Path: invalid local identity → CLI error; guards unsigned input from reaching the node."""
     key_path = tmp_path / "agent.pem"
     key_path.write_text("not a private key")
+    if os.name == "posix":
+        os.chmod(key_path, 0o600)
     args = (
         "submit",
         "contribution",
@@ -305,6 +307,11 @@ def test_cli_reports_an_invalid_private_key(
     )
     assert main(args) == 1
     assert "must contain an unencrypted Ed25519 PEM private key" in capsys.readouterr().err
+
+    if os.name == "posix":
+        os.chmod(key_path, 0o644)
+        assert main(args) == 1
+        assert "chmod 600" in capsys.readouterr().err
 
 
 def test_cli_returns_a_committed_artifact_with_its_provenance(
@@ -1531,6 +1538,8 @@ def _lean_entry(index: int, spec: _LeanEntrySpec) -> ArtifactLedgerEntry:
 def _write_private_key(directory: Path) -> Path:
     path = directory / "agent.pem"
     path.write_bytes(PRIVATE_KEY.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    if os.name == "posix":
+        os.chmod(path, 0o600)
     return path
 
 

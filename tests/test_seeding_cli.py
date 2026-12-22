@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
 import threading
 from collections.abc import Iterator
@@ -23,12 +24,6 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
-from discovery_net.entrypoints._seeding_target import (
-    CometBFTSeedTarget,
-    SeedDelta,
-    SeedTargetOptions,
-    count_seed_delta,
-)
 from discovery_net.entrypoints.cli import main
 from discovery_net.knowledge_graph import Contribution, ContributionKind
 from discovery_net.node.local_artifact_ledger import ArtifactLedgerEntry, LocalArtifactLedger
@@ -43,6 +38,12 @@ from discovery_net.seeding import (
     SubmitCommitted,
     SubmitRejected,
     load_seed_packs,
+)
+from discovery_net.setup.seeding_targets import (
+    CometBFTSeedTarget,
+    SeedDelta,
+    SeedTargetOptions,
+    count_seed_delta,
 )
 from discovery_net.submission import SubmissionError
 from discovery_net.wire import (
@@ -178,9 +179,11 @@ def _mock_rpc_server(state: _FakeCometBFTState) -> Iterator[str]:
         server.server_close()
 
 
-def _write_pem_key(path: Path) -> Ed25519PrivateKey:
+def _write_pem_key(path: Path, *, mode: int = 0o600) -> Ed25519PrivateKey:
     key = Ed25519PrivateKey.generate()
     path.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    if os.name == "posix":
+        os.chmod(path, mode)
     return key
 
 
@@ -292,6 +295,24 @@ def test_cli_seed_license_gate_dry_run_and_pem_key(
         applied = json.loads(capsys.readouterr().out)
         assert applied["nodes_to_submit"] == 63
         assert applied["transactions_committed"] == 1
+
+        if os.name == "posix":
+            loose_key = tmp_path / "loose.pem"
+            _write_pem_key(loose_key, mode=0o644)
+            bad_code = main(
+                [
+                    "seed",
+                    "arxiv-math",
+                    "--packs-dir",
+                    str(_PACKS_ROOT),
+                    "--rpc-url",
+                    rpc_url,
+                    "--private-key",
+                    str(loose_key),
+                ]
+            )
+            assert bad_code == 1
+            assert "chmod 600" in capsys.readouterr().err
 
 
 def test_cli_seed_rejects_missing_key_and_missing_pack_arg(
@@ -471,3 +492,38 @@ def test_cli_seed_translates_rejection_without_uncaught_runtime_error(
         )
     assert code == 1
     assert "seed submission rejected for pack 'arxiv-math' (code 7)" in capsys.readouterr().err
+
+
+def test_cli_seed_unified_compound_and_constituent_license_acceptance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger = tmp_path / "ledger.sqlite"
+    state = _FakeCometBFTState(chain_id="seed-fc", ledger_path=ledger)
+    base = [
+        "seed",
+        "formal-conjectures-arxiv",
+        "--packs-dir",
+        str(_PACKS_ROOT),
+        "--ledger-path",
+        str(ledger),
+        "--ephemeral-key",
+    ]
+    with _mock_rpc_server(state) as rpc_url:
+        assert main([*base, "--rpc-url", rpc_url, "--accept-license", "Apache-2.0"]) == 1
+        assert "Apache-2.0 AND CC-BY-4.0" in capsys.readouterr().err
+        code1 = main([*base, "--rpc-url", rpc_url, "--accept-license", "Apache-2.0 AND CC-BY-4.0"])
+        assert code1 == 0
+        assert json.loads(capsys.readouterr().out)["nodes_to_submit"] == 2
+        code2 = main(
+            [
+                *base,
+                "--rpc-url",
+                rpc_url,
+                "--accept-license",
+                "Apache-2.0",
+                "--accept-license",
+                "CC-BY-4.0",
+            ]
+        )
+        assert code2 == 0
+        assert json.loads(capsys.readouterr().out)["skipped_nodes"] == 2
