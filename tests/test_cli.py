@@ -738,19 +738,24 @@ def test_draft_rejects_ambiguous_entrypoint_and_missing_or_invalid_references(
     assert "does not match" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("use_checker_cache", [False, True])
+@pytest.mark.parametrize("disk_proofs", [False, True])
 def test_cli_checker_cache_is_independent_of_proof_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_checker_cache: bool, disk_proofs: bool
 ) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     source = tmp_path / "proof.lean"
     source.write_text("theorem p : True := trivial\n", encoding="utf-8")
-    args = ("verify-draft", f"--file=Proof.lean={source}", "--lean-declaration=p")
+    args = ["verify-draft", f"--file=Proof.lean={source}", "--lean-declaration=p"]
+    if disk_proofs:
+        args.append(f"--cache-dir={tmp_path / 'proofs'}")
+    if not use_checker_cache:
+        args.append("--no-checker-cache")
     with patch("discovery_net.entrypoints._verification.LeanArtifactChecker") as checker:
         checker.return_value.warm_up.return_value = Incomplete("sandbox_unavailable")
         assert main(args) == 1
-        assert checker.call_args.args[0].checker_cache_dir == tmp_path / "discovery-net/checker"
-        assert main((*args, "--no-checker-cache", f"--cache-dir={tmp_path / 'proofs'}")) == 1
-        assert checker.call_args.args[0].checker_cache_dir is None
+        expected = tmp_path / "discovery-net/checker" if use_checker_cache else None
+        assert checker.call_args.args[0].checker_cache_dir == expected
 
 
 @requires_lean_436

@@ -92,12 +92,20 @@ def _check_incremental(rows: list[IncrementalSample]) -> None:
         raise ValueError("Incomplete incremental run")
 
 
-def _check_thresholds(report: Report) -> None:
-    """Checks work counts without imposing hardware-dependent timing limits."""
-    for index, pair in enumerate(report.startup):
-        expected = 0 if index and report.startup[0].first.native else 1
+def _check_startup(rows: list[StartupPair]) -> None:
+    """Requires a cold native build and at least one fresh process using it."""
+    if len(rows) < 2 or rows[0].first.native is not True:
+        raise ValueError("Checker reuse requires a native build and at least two processes")
+    for index, pair in enumerate(rows):
+        expected = 1 if index == 0 else 0
         if pair.first.builds != expected or pair.repeat.builds:
             raise ValueError(f"Expected {expected} startup builds and zero on repeat: {pair}")
+
+
+def _check_thresholds(report: Report) -> None:
+    """Checks work counts without imposing hardware-dependent timing limits."""
+    if report.startup:
+        _check_startup(report.startup)
     for row in report.imports:
         if row.launches > 2:
             raise ValueError(f"More than one compile and one kernel command: {row}")
@@ -186,7 +194,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--mathlib-root", type=Path, default=os.getenv("DISCOVERY_NET_TEST_MATHLIB")
     )
     parser.add_argument("--out", type=Path, required=True, help="JSON output file")
-    parser.add_argument("--assert-thresholds", action="store_true", help="check work counts")
+    parser.add_argument(
+        "--assert-thresholds",
+        action="store_true",
+        help="check work counts (startup requires a native build and at least two trials)",
+    )
     args = parser.parse_args(argv)
     if args.trials < 1 or args.proofs < 2:
         parser.error("--trials must be positive and --proofs must be at least two")

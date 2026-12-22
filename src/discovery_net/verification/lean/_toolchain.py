@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Final, NamedTuple, Protocol
+from typing import Final, Protocol
 
 from ..budget import Budget
 from ..models import Incomplete
@@ -102,14 +102,33 @@ class _DiscoveredLean:
 
 
 @dataclass(frozen=True, slots=True)
+class _NativeChecker:
+    """A probed kernel checker executable in the private workspace."""
+
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class _InterpretedChecker:
+    """A Lean runner with its compiled checker module in the same workspace."""
+
+    path: Path
+
+
+type _PreparedChecker = _NativeChecker | _InterpretedChecker
+
+
+@dataclass(frozen=True, slots=True)
 class _ToolchainInfo:
     """Resolved local Lean 4 installation paired with its compiled kernel checker."""
 
     lean: _DiscoveredLean
-    checker_dir: Path
-    checker_runner: Path
-    checker_executable: Path | None
+    checker: _PreparedChecker
     mathlib: MathlibInstallation | None = None
+
+    @property
+    def checker_dir(self) -> Path:
+        return self.checker.path.parent
 
     @property
     def library_paths(self) -> tuple[Path, ...]:
@@ -233,14 +252,6 @@ def _check_mathlib_version_match(lean_version: str, expected_version: str) -> No
         raise _ToolchainError("mathlib_unavailable", detail=detail)
 
 
-class _CheckerPaths(NamedTuple):
-    """Owned workspace, interpreted runner and optional native executable."""
-
-    directory: Path
-    runner: Path
-    executable: Path | None
-
-
 class _ToolchainManager:
     """Thread-safe lazy Lean 4 toolchain discoverer and single-build checker cache."""
 
@@ -290,16 +301,9 @@ class _ToolchainManager:
                 return self._info
             lean = self._ensure_discovered(budget)
             mathlib = self._ensure_mathlib(lean.version, budget)
-            checker_dir, checker_runner, exe = self._build_checker_dir(lean, budget)
-            info = _ToolchainInfo(
-                lean=lean,
-                checker_dir=checker_dir,
-                checker_runner=checker_runner,
-                checker_executable=exe,
-                mathlib=mathlib,
-            )
-            self._info = info
-            return info
+            checker = self._build_checker_dir(lean, budget)
+            self._info = _ToolchainInfo(lean, checker, mathlib)
+            return self._info
 
     def _ensure_mathlib(self, lean_version: str, budget: Budget) -> MathlibInstallation | None:
         mathlib_root = self._config.mathlib_root
@@ -437,48 +441,50 @@ class _ToolchainManager:
 
     def _compile_checker_in_dir(
         self, checker_dir: Path, lean: _DiscoveredLean, budget: Budget
-    ) -> Path | None:
+    ) -> _PreparedChecker:
+        exe = self._try_native_build(checker_dir, lean, budget)
+        if exe is not None:
+            return _NativeChecker(exe)
         checker_src = checker_dir / _CHECKER_MODULE_PATH
         write_new_file(checker_src, self._checker_source)
-        exe = self._try_native_build(checker_dir, lean, budget)
-        if exe is None:
-            env = build_clean_env(
-                lean_path=str(lean.libdir),
-                home_dir=checker_dir / "home",
-                tmp_dir=checker_dir / "tmp",
-            )
-            olean = checker_src.with_suffix(".olean")
-            cmd = (lean.lean_exe, f"--root={checker_dir}", "-o", str(olean), str(checker_src))
-            self._run_build_step(cmd, checker_dir, env, budget)
-        return exe
+        runner = checker_dir / "RunChecker.lean"
+        write_new_file(runner, _CHECKER_RUNNER_SOURCE)
+        env = build_clean_env(
+            lean_path=str(lean.libdir),
+            home_dir=checker_dir / "home",
+            tmp_dir=checker_dir / "tmp",
+        )
+        olean = checker_src.with_suffix(".olean")
+        cmd = (lean.lean_exe, f"--root={checker_dir}", "-o", str(olean), str(checker_src))
+        self._run_build_step(cmd, checker_dir, env, budget)
+        return _InterpretedChecker(runner)
 
     def _prepare_checker(
         self, checker_dir: Path, lean: _DiscoveredLean, budget: Budget
-    ) -> Path | None:
+    ) -> _PreparedChecker:
         cache = _native_cache(self._config.checker_cache_dir, lean, self._checker_source)
         if cache is None or _is_noexec_mount(checker_dir):
             return self._compile_checker_in_dir(checker_dir, lean, budget)
         exe = checker_dir / _NATIVE_NAME
         if cache.restore(exe, budget):
             if self._verify_native_executable(checker_dir, exe, lean, budget):
-                return exe
+                return _NativeChecker(exe)
             exe.unlink()
-        built = self._compile_checker_in_dir(checker_dir, lean, budget)
-        if built is not None:
-            cache.store(built, budget)
-        return built
+        checker = self._compile_checker_in_dir(checker_dir, lean, budget)
+        match checker:
+            case _NativeChecker(executable):
+                cache.store(executable, budget)
+        return checker
 
-    def _build_checker_dir(self, lean: _DiscoveredLean, budget: Budget) -> _CheckerPaths:
+    def _build_checker_dir(self, lean: _DiscoveredLean, budget: Budget) -> _PreparedChecker:
         checker_dir = make_private_tempdir("dn_v2_checker_", base_dir=self._workspace_base)
         try:
             for sub in ("home", "tmp"):
                 make_private_dir(checker_dir / sub)
-            checker_runner = checker_dir / "RunChecker.lean"
-            write_new_file(checker_runner, _CHECKER_RUNNER_SOURCE)
-            exe = self._prepare_checker(checker_dir, lean, budget)
+            checker = self._prepare_checker(checker_dir, lean, budget)
             set_tree_readonly(checker_dir, preserve_executable=True)
         except BaseException:
             cleanup_owned_dir(checker_dir)
             raise
         self._finalizer = weakref.finalize(self, cleanup_owned_dir, checker_dir)
-        return _CheckerPaths(checker_dir, checker_runner, exe)
+        return checker

@@ -30,7 +30,12 @@ from discovery_net.verification.lean._runner import (
     _ProcessSpec,
 )
 from discovery_net.verification.lean._sandbox import select_default_runner
-from discovery_net.verification.lean._toolchain import _DiscoveredLean, _ToolchainManager
+from discovery_net.verification.lean._toolchain import (
+    _DiscoveredLean,
+    _NativeChecker,
+    _PreparedChecker,
+    _ToolchainManager,
+)
 from discovery_net.verification.models import Proof, Ref, Source
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -65,13 +70,13 @@ def _observe_startup(checker: LeanArtifactChecker) -> Startup:
 
     def timed(
         manager: _ToolchainManager, directory: Path, lean: _DiscoveredLean, budget: Budget
-    ) -> Path | None:
+    ) -> _PreparedChecker:
         nonlocal builds, build_ms, native
         start = perf_counter_ns()
         result = compile_checker(manager, directory, lean, budget)
         build_ms += (perf_counter_ns() - start) / _NS_PER_MS
         builds += 1
-        native = result is not None
+        native = isinstance(result, _NativeChecker)
         return result
 
     with patch.object(_ToolchainManager, "_compile_checker_in_dir", timed):

@@ -38,7 +38,7 @@ from ._runner import (
     build_clean_env,
     map_process_outcome,
 )
-from ._toolchain import _ToolchainInfo
+from ._toolchain import _InterpretedChecker, _NativeChecker, _ToolchainInfo
 from ._workspace import make_private_dir, write_new_file
 
 
@@ -102,14 +102,21 @@ def _build_command(
     )
 
 
+def _checker_args(tc: _ToolchainInfo, req_path: Path) -> tuple[str, ...]:
+    """Selects the executable and arguments for the prepared checker."""
+    match tc.checker:
+        case _NativeChecker(executable):
+            return (str(executable), str(req_path))
+        case _InterpretedChecker(runner):
+            return (tc.lean.lean_exe, "--threads=1", "--run", str(runner), str(req_path))
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
 def _checker_spec(
     tc: _ToolchainInfo, req_path: Path, ctx: _ExecutionContext, *, is_statement: bool
 ) -> _ProcessSpec:
-    args = (
-        (str(tc.checker_executable), str(req_path))
-        if tc.checker_executable is not None
-        else (tc.lean.lean_exe, "--threads=1", "--run", str(tc.checker_runner), str(req_path))
-    )
+    args = _checker_args(tc, req_path)
     lean_entries = (str(tc.lean.libdir), str(tc.checker_dir), *(str(p) for p in tc.library_paths))
     env = build_clean_env(
         lean_path=os.pathsep.join(lean_entries),
@@ -117,14 +124,11 @@ def _checker_spec(
         tmp_dir=ctx.ws.tmp,
         shared_lib_dir=tc.lean.libdir,
     )
-    exec_path = (
-        tc.checker_executable if tc.checker_executable is not None else Path(tc.lean.lean_exe)
-    )
     rw_paths = (
         (ctx.ws.checker_work, ctx.ws.sealed_staging) if is_statement else (ctx.ws.checker_work,)
     )
     mounts = _SandboxMountSpec(
-        exec_path=exec_path,
+        exec_path=Path(args[0]),
         ro_paths=(
             tc.lean.sysroot,
             tc.lean.libdir,

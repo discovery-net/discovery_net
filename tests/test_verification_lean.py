@@ -88,6 +88,8 @@ from discovery_net.verification.lean._runner import (
 )
 from discovery_net.verification.lean._toolchain import (
     _DiscoveredLean,
+    _InterpretedChecker,
+    _NativeChecker,
     _ToolchainError,
     _ToolchainInfo,
     _ToolchainManager,
@@ -1104,7 +1106,7 @@ def _mock_toolchain(tmp_path: Path) -> _ToolchainInfo:
     exe = cdir / "checker"
     exe.write_bytes(b"")
     lean = _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/mock/lean")
-    return _ToolchainInfo(lean, cdir, cdir / "Run.lean", exe)
+    return _ToolchainInfo(lean, _NativeChecker(exe))
 
 
 def test_toolchain_negative_discovery_cache(
@@ -1308,7 +1310,8 @@ def test_toolchain_noexec_mount_falls_back_to_interpreted_runner(
     mgr._discovered = _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/fake/lean")
     info = mgr.ensure(_budget())
     try:
-        assert info.checker_executable is None
+        assert isinstance(info.checker, _InterpretedChecker)
+        assert info.checker.path.is_file()
         assert len(calls) == 1 and "-o" in calls[0]
         assert not any("leanc" in arg for call in calls for arg in call)
     finally:
@@ -1345,7 +1348,7 @@ def test_toolchain_unexecutable_native_binary_falls_back_to_interpreted_runner(
     mgr._discovered = _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/fake/lean")
     info = mgr.ensure(_budget())
     try:
-        assert info.checker_executable is None
+        assert isinstance(info.checker, _InterpretedChecker)
         assert not (info.checker_dir / "discovery_verify_checker").exists()
         assert any(call[0].endswith("discovery_verify_checker") for call in calls)
         assert any("-o" in call and call[-1].endswith("Checker.lean") for call in calls)
@@ -2199,7 +2202,7 @@ def test_live_duplicate_self_module_rejected(
         r1.bundle, max_bundle_bytes=1024 * 1024, max_olean_bytes=1024 * 1024, budget=_budget()
     )
     entry = dec.entry_for("self_olean", "Red.Dup")
-    assert entry is not None and tc.checker_executable is not None
+    assert entry is not None and isinstance(tc.checker, _NativeChecker)
     ol = tmp_path / "Dup.olean"
     ol.write_bytes(bytes(dec.payload_view(entry)))
     resp, req_file = tmp_path / "resp.json", tmp_path / "req.json"
@@ -2216,7 +2219,7 @@ def test_live_duplicate_self_module_rejected(
         ),
         encoding="utf-8",
     )
-    assert subprocess.run([str(tc.checker_executable), str(req_file)], check=False).returncode == 0
+    assert subprocess.run([str(tc.checker.path), str(req_file)], check=False).returncode == 0
     parsed_dup = parse_checker_response(resp, root_dir=tmp_path, budget=_budget())
     assert isinstance(parsed_dup, _CheckerRejected) and parsed_dup.code == "conflicting_module"
 
