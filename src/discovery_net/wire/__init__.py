@@ -22,6 +22,7 @@ from discovery_net.wire.signing import (
     verify_envelope,
     verify_transaction,
 )
+from discovery_net.wire.transaction_code import TransactionCode
 from discovery_net.wire.transaction_limits import (
     TRANSACTION_LIMITS,
     TransactionLimit,
@@ -35,6 +36,7 @@ __all__ = [
     "PayloadType",
     "SignedEnvelope",
     "SignedTransaction",
+    "TransactionCode",
     "TransactionLimit",
     "TransactionLimitError",
     "artifact_ref",

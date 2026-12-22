@@ -1,7 +1,7 @@
 # Validates encoded network transactions without changing node state.
 
 from dataclasses import dataclass
-from enum import Enum, IntEnum
+from enum import Enum
 from graphlib import CycleError, TopologicalSorter
 from typing import Final
 
@@ -29,6 +29,7 @@ from discovery_net.wire import (
     decode_transaction,
     verify_transaction,
 )
+from discovery_net.wire import TransactionCode as TransactionCode
 
 MAX_TRANSACTION_REASON_LENGTH: Final[int] = 256
 _DEFAULT_REJECTION_REASON: Final[str] = "transaction rejected"
@@ -42,19 +43,6 @@ def _bound_reason(reason: str) -> str:
     if len(cleaned) > MAX_TRANSACTION_REASON_LENGTH:
         return f"{cleaned[: MAX_TRANSACTION_REASON_LENGTH - 3]}..."
     return cleaned
-
-
-class TransactionCode(IntEnum):
-    """Stable application codes returned to CometBFT for transactions."""
-
-    ACCEPTED = 0
-    INVALID_TRANSACTION = 1
-    WRONG_CHAIN = 2
-    INVALID_SIGNATURE = 3
-    DUPLICATE = 4
-    MISSING_REFERENCE = 5
-    TRANSACTION_TOO_LARGE = 6
-    TOO_MANY_ARTIFACTS = 7
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

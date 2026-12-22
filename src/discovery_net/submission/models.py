@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from discovery_net.knowledge_graph import ArtifactRef, RelationKind
+from discovery_net.wire import TransactionCode
 
 MAX_UINT32: Final[int] = (1 << 32) - 1
 _UPPER_HEX: Final[frozenset[str]] = frozenset("0123456789ABCDEF")
@@ -33,8 +34,8 @@ class TxOutcome:
 
     @property
     def accepted(self) -> bool:
-        """Return whether ABCI accepted the transaction (code == 0)."""
-        return self.code == 0
+        """Return whether ABCI accepted the transaction."""
+        return self.code == TransactionCode.ACCEPTED
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

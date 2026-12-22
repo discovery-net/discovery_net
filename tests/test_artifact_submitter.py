@@ -30,6 +30,7 @@ from discovery_net.submission import (
 )
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
+    TransactionCode,
     artifact_ref,
     decode_payload,
     decode_transaction,
@@ -131,7 +132,7 @@ def test_submitter_atomically_broadcasts_a_contribution_and_both_relation_direct
         artifact_ref(envelope) for envelope in transaction.envelopes
     )
     assert receipt.transaction_hash == sha256(captured_transaction).hexdigest().upper()
-    assert receipt.check_tx == TxOutcome(code=0)
+    assert receipt.check_tx == TxOutcome(code=TransactionCode.ACCEPTED)
     assert receipt.accepted
 
 
@@ -170,7 +171,7 @@ def test_submitter_broadcasts_a_post_hoc_relation_as_one_artifact_transaction() 
     assert decode_payload(envelope.payload_type, envelope.payload) == relation
     assert receipt.artifact_refs == (artifact_ref(envelope),)
     assert receipt.transaction_hash == sha256(captured_transaction).hexdigest().upper()
-    assert receipt.check_tx == TxOutcome(code=0)
+    assert receipt.check_tx == TxOutcome(code=TransactionCode.ACCEPTED)
 
 
 def test_submitter_reports_a_rejected_check_tx_without_claiming_commitment() -> None:
@@ -178,7 +179,11 @@ def test_submitter_reports_a_rejected_check_tx_without_claiming_commitment() -> 
         _client: CometBFTRPCClient,
         transaction: bytes,
     ) -> BroadcastResponse:
-        return _response(transaction, check_tx_code=2, check_tx_log="wrong chain")
+        return _response(
+            transaction,
+            check_tx_code=TransactionCode.WRONG_CHAIN,
+            check_tx_log="wrong chain",
+        )
 
     with (
         patch.object(CometBFTRPCClient, "fetch_chain_id", autospec=True, return_value=CHAIN_ID),
@@ -186,7 +191,7 @@ def test_submitter_reports_a_rejected_check_tx_without_claiming_commitment() -> 
     ):
         receipt = _submitter().submit_contribution(ARTIFACT)
 
-    assert receipt.check_tx == TxOutcome(code=2, log="wrong chain")
+    assert receipt.check_tx == TxOutcome(code=TransactionCode.WRONG_CHAIN, log="wrong chain")
     assert not receipt.accepted
 
 
@@ -195,7 +200,7 @@ def test_rpc_client_rejects_a_response_for_another_transaction() -> None:
         {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"hash": "0" * 64, "code": 0, "log": ""},
+            "result": {"hash": "0" * 64, "code": TransactionCode.ACCEPTED, "log": ""},
         }
     )
     with (
@@ -208,7 +213,10 @@ def test_rpc_client_rejects_a_response_for_another_transaction() -> None:
         {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"hash": "0" * 64, "tx_result": {"code": 0, "log": ""}},
+            "result": {
+                "hash": "0" * 64,
+                "tx_result": {"code": TransactionCode.ACCEPTED, "log": ""},
+            },
         }
     )
     with (
@@ -264,7 +272,11 @@ def test_rpc_client_encodes_broadcast_tx_sync_and_decodes_check_tx() -> None:
         {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"hash": transaction_hash, "code": 3, "log": "wrong chain"},
+            "result": {
+                "hash": transaction_hash,
+                "code": TransactionCode.INVALID_SIGNATURE,
+                "log": "invalid signature",
+            },
         }
     )
 
@@ -285,8 +297,9 @@ def test_rpc_client_encodes_broadcast_tx_sync_and_decodes_check_tx() -> None:
     assert request.get_header("Content-type") == "application/json"
     assert result == BroadcastResponse(
         transaction_hash=transaction_hash,
-        check_tx=TxOutcome(code=3, log="wrong chain"),
+        check_tx=TxOutcome(code=TransactionCode.INVALID_SIGNATURE, log="invalid signature"),
     )
+    assert result.check_tx.code is TransactionCode.INVALID_SIGNATURE
 
 
 def test_rpc_client_defaults_missing_broadcast_log_to_empty_string() -> None:
@@ -296,7 +309,7 @@ def test_rpc_client_defaults_missing_broadcast_log_to_empty_string() -> None:
         {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"hash": transaction_hash, "code": 0},
+            "result": {"hash": transaction_hash, "code": TransactionCode.ACCEPTED},
         }
     )
 
@@ -305,8 +318,9 @@ def test_rpc_client_defaults_missing_broadcast_log_to_empty_string() -> None:
 
     assert result == BroadcastResponse(
         transaction_hash=transaction_hash,
-        check_tx=TxOutcome(code=0, log=""),
+        check_tx=TxOutcome(code=TransactionCode.ACCEPTED, log=""),
     )
+    assert result.check_tx.code is TransactionCode.ACCEPTED
 
 
 def test_rpc_client_discovers_the_active_chain() -> None:
@@ -375,12 +389,29 @@ def test_rpc_client_decodes_and_validates_committed_tx_outcomes() -> None:
         {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"hash": tx_hash, "height": "7", "tx_result": {"code": 5, "log": "missing"}},
+            "result": {
+                "hash": tx_hash,
+                "height": "7",
+                "tx_result": {"code": TransactionCode.MISSING_REFERENCE, "log": "missing"},
+            },
         }
     )
     with patch("discovery_net.submission._cometbft_rpc.urlopen", return_value=ok):
         committed = CometBFTRPCClient(url=RPC_URL).fetch_tx_outcome(tx_hash)
-    assert committed == TxOutcome(code=5, log="missing")
+    assert committed == TxOutcome(code=TransactionCode.MISSING_REFERENCE, log="missing")
+    assert committed is not None and committed.code is TransactionCode.MISSING_REFERENCE
+
+    unknown_code = _http_response(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"hash": tx_hash, "tx_result": {"code": 99, "log": "future code"}},
+        }
+    )
+    with patch("discovery_net.submission._cometbft_rpc.urlopen", return_value=unknown_code):
+        future = CometBFTRPCClient(url=RPC_URL).fetch_tx_outcome(tx_hash)
+    assert future == TxOutcome(code=99, log="future code")
+    assert future is not None and type(future.code) is int
 
     bad_code = _http_response(
         {
@@ -397,8 +428,8 @@ def test_rpc_client_decodes_and_validates_committed_tx_outcomes() -> None:
 
 
 def test_tx_outcome_validates_uint32_bounds() -> None:
-    assert TxOutcome(code=0).accepted
-    assert not TxOutcome(code=1, log="rejected").accepted
+    assert TxOutcome(code=TransactionCode.ACCEPTED).accepted
+    assert not TxOutcome(code=TransactionCode.INVALID_TRANSACTION, log="rejected").accepted
     for invalid in (-1, 1 << 32, True):
         with pytest.raises(ValueError, match="unsigned 32-bit integer"):
             TxOutcome(code=invalid)
@@ -522,7 +553,7 @@ def _submitter() -> ArtifactSubmitter:
 def _response(
     transaction: bytes,
     *,
-    check_tx_code: int = 0,
+    check_tx_code: int = TransactionCode.ACCEPTED,
     check_tx_log: str = "",
 ) -> BroadcastResponse:
     return BroadcastResponse(
