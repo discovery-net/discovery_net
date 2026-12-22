@@ -187,10 +187,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return _graphql(parsed)
 
         # Native peer operations require POSIX file locking.
-        from discovery_net.entrypoints._formation import run_formation
+        from discovery_net.entrypoints._peer_commands import run_peer_command
 
         try:
-            return run_formation(parsed)
+            return run_peer_command(parsed)
         except subprocess.TimeoutExpired as error:
             raise RuntimeError("CometBFT command timed out") from error
     except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError, SubmissionError) as error:

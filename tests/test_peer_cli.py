@@ -24,3 +24,18 @@ def test_invalid_validator_input_is_not_echoed(
     error = capsys.readouterr().err
     assert "invalid public validator descriptor" in error
     assert "private material" not in error
+
+
+def test_uninitialized_start_does_not_create_a_home_or_unlink_unrelated_sockets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    monkeypatch.chdir(tmp_path)
+    assert main(("start", "--home", "missing")) == 1
+    assert not Path("missing").exists()
+    with socket.socket(socket.AF_UNIX) as unrelated:
+        unrelated.bind(".stop.sock")
+        assert main(("start", "--home", ".")) == 1
+        assert main(("stop", "--home", ".")) == 1
+        assert Path(".stop.sock").is_socket()

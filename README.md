@@ -36,13 +36,44 @@ Discovery Net’s build of CometBFT v0.40.0 waits for the final address book wri
 
 ## Node tools
 
-### Prepare a chain offline
+Native peer commands require a POSIX host. Put the project build of `cometbft` on `PATH` or pass `--cometbft-binary PATH` to each command that runs it. Keep peer homes private. The examples use the checkout's ignored `run/` directory.
 
-Put the project build of `cometbft` on `PATH`, or pass `--cometbft-binary PATH` to `init-peer` and `create-chain`. Native peer commands require a POSIX host. Choose a fresh directory for each peer.
+### Run two peers on one machine
+
+From the repository root, start a fresh one-validator chain in a foreground terminal.
 
 ```bash
-discovery-net init-peer --home alice --validator
-discovery-net create-chain --chain-id pilot --validator alice/validator.json
+discovery-net quick-start --home run/alice --chain-id pilot
+```
+
+The first JSON line reports the public genesis file, chain ID, SHA-256 and node ID. In a second terminal, set `GENESIS_HASH` and `ALICE_NODE_ID` to the printed `sha256` and `node_id`. Use separate loopback ports for Bob.
+
+```bash
+discovery-net quick-join --home run/bob --chain-id pilot \
+  --genesis run/alice/genesis.json --sha256 "$GENESIS_HASH" \
+  --peer "$ALICE_NODE_ID@127.0.0.1:26656" --p2p-listen 127.0.0.1:27656 --rpc-port 27657
+```
+
+A listening peer may still be catching up. Check Bob's `sync_info` and committed knowledge from a third terminal. Stop just Bob, then resume with the same identity, ledger, trusted genesis, ports and peer addresses.
+
+```bash
+curl -s http://127.0.0.1:27657/status
+discovery-net query --ledger-path run/bob/artifact-ledger.sqlite contributions
+discovery-net stop --home run/bob
+discovery-net start --home run/bob
+```
+
+Use Ctrl+C in each foreground terminal or `discovery-net stop --home PATH` for graceful shutdown. Each quick command requires a fresh home. If a genesis check fails after initialization, correct the trusted inputs with `install-genesis`, then run `start` with the desired peer and ports.
+
+RPC and ABCI stay on loopback. To accept connections from another host, use a reachable `--p2p-listen HOST:PORT` and `--p2p-advertise HOST:PORT`. Exchange only public genesis information and P2P addresses. Repeat `--peer ID@HOST:PORT` to replace the saved peer list.
+
+### Prepare a chain offline
+
+For manual formation, choose fresh homes independent of the quick example.
+
+```bash
+discovery-net init-peer --home run/validator --validator
+discovery-net create-chain --chain-id pilot --validator run/validator/validator.json
 ```
 
 `init-peer` prints the node ID used to dial the peer. The validator descriptor is public. Keep the rest of the home private. For multiple validators, repeat `--validator PATH` with each independently generated descriptor. Give each validator home a distinct name.
@@ -50,12 +81,23 @@ discovery-net create-chain --chain-id pilot --validator alice/validator.json
 `create-chain` writes `genesis.json` and reports its SHA-256. Set `GENESIS_HASH` to that value. Distribute the file and communicate the expected chain ID and hash through a trusted channel.
 
 ```bash
-discovery-net install-genesis --home alice --genesis genesis.json --chain-id pilot --sha256 "$GENESIS_HASH"
-discovery-net init-peer --home bob
-discovery-net install-genesis --home bob --genesis genesis.json --chain-id pilot --sha256 "$GENESIS_HASH"
+discovery-net install-genesis --home run/validator --genesis genesis.json --chain-id pilot --sha256 "$GENESIS_HASH"
+discovery-net init-peer --home run/follower
+discovery-net install-genesis --home run/follower --genesis genesis.json --chain-id pilot --sha256 "$GENESIS_HASH"
 ```
 
-Alice must be listed in genesis. Bob must be absent. Both keep their own ledger and installed genesis. Use a separate author key for submissions.
+The validator must be listed in genesis. The follower must be absent. Start them in separate terminals, using the P2P node ID from the validator's `init-peer` output as `VALIDATOR_ID`.
+
+```bash
+discovery-net start --home run/validator
+```
+
+```bash
+discovery-net start --home run/follower --peer "$VALIDATOR_ID@127.0.0.1:26656" \
+  --p2p-listen 127.0.0.1:27656 --rpc-port 27657
+```
+
+Use a separate author key for submissions. Each peer's ledger is at `HOME/artifact-ledger.sqlite`.
 
 ### Low-level tools
 
