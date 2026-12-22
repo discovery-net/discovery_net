@@ -178,7 +178,7 @@ def test_submitter_reports_a_rejected_check_tx_without_claiming_commitment() -> 
         _client: CometBFTRPCClient,
         transaction: bytes,
     ) -> BroadcastResponse:
-        return _response(transaction, check_tx_code=2)
+        return _response(transaction, check_tx_code=2, check_tx_log="wrong chain")
 
     with (
         patch.object(CometBFTRPCClient, "fetch_chain_id", autospec=True, return_value=CHAIN_ID),
@@ -186,7 +186,7 @@ def test_submitter_reports_a_rejected_check_tx_without_claiming_commitment() -> 
     ):
         receipt = _submitter().submit_contribution(ARTIFACT)
 
-    assert receipt.check_tx == TxOutcome(code=2)
+    assert receipt.check_tx == TxOutcome(code=2, log="wrong chain")
     assert not receipt.accepted
 
 
@@ -285,7 +285,27 @@ def test_rpc_client_encodes_broadcast_tx_sync_and_decodes_check_tx() -> None:
     assert request.get_header("Content-type") == "application/json"
     assert result == BroadcastResponse(
         transaction_hash=transaction_hash,
-        check_tx=TxOutcome(code=3),
+        check_tx=TxOutcome(code=3, log="wrong chain"),
+    )
+
+
+def test_rpc_client_defaults_missing_broadcast_log_to_empty_string() -> None:
+    transaction = b"accepted transaction"
+    transaction_hash = sha256(transaction).hexdigest().upper()
+    response = _http_response(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"hash": transaction_hash, "code": 0},
+        }
+    )
+
+    with patch("discovery_net.submission._cometbft_rpc.urlopen", return_value=response):
+        result = CometBFTRPCClient(url=RPC_URL).broadcast_transaction(transaction)
+
+    assert result == BroadcastResponse(
+        transaction_hash=transaction_hash,
+        check_tx=TxOutcome(code=0, log=""),
     )
 
 
@@ -499,10 +519,15 @@ def _submitter() -> ArtifactSubmitter:
     )
 
 
-def _response(transaction: bytes, *, check_tx_code: int = 0) -> BroadcastResponse:
+def _response(
+    transaction: bytes,
+    *,
+    check_tx_code: int = 0,
+    check_tx_log: str = "",
+) -> BroadcastResponse:
     return BroadcastResponse(
         transaction_hash=sha256(transaction).hexdigest().upper(),
-        check_tx=TxOutcome(code=check_tx_code),
+        check_tx=TxOutcome(code=check_tx_code, log=check_tx_log),
     )
 
 
