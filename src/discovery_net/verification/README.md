@@ -34,3 +34,19 @@ Both calls share one cumulative `Budget` (work, transient bytes, wall-clock seco
 3. **Checking:** `CheckSession` hashes exact policy fingerprints and bound prerequisite instances into `CheckKey`s, pins cached records in `CheckStore`, enforces `reuse` / `replay` / `rebuild` / `rebuild_closure`, and promotes contradictory conclusive verdicts into terminal, non-evictable `Dispute` markers.
 4. **Evaluation:** `assess()` and `check_derivation()` evaluate grounded support, refutation, open premises, and proof/refutation conflicts over the current context snapshot without performing I/O.
 5. **Teardown:** Callers drain `engine.operation()`, then close in strict order: `engine.close()` → `checker.close()` → `store.close()`.
+
+## What the verifier owns
+
+These decisions from [#176](https://github.com/discovery-net/discovery_net/issues/176) describe the requirements an alternative implementation would need to meet.
+
+- **Lean checks.** Keep the current `ArtifactChecker` backend and use Lean's kernel replay API. Discovery Net checks the target even when the proof has a different name or its type agrees only after reduction. It checks refutations against the negated claim and audits every declaration in a proof file.
+- **Imports and scope.** The header scanner keeps planning independent of a Lean process. Python's `graphlib.TopologicalSorter` orders local imports. The persistent module index shares inherited names across branches and detects conflicting owners. Copying a dictionary per scope exceeds the [memory threshold for a 1,024-node chain](../../../benchmarks/planning_bench.py).
+- **Bundles and storage.** The bundle format binds compiled files to their roles and dependencies. The store must protect records in active use and preserve conflicting verdicts for the same key as a permanent `Dispute`. A change to the checker source changes the policy fingerprint, so replay needs a fresh record even when the bundle format stays the same.
+- **Limits.** Work, reserved bytes and elapsed time can each stop a check. Each compile or replay attempt carries its own budget in its execution context. Traversals share the batching rules in `budget.py` and keep pending charges local.
+
+### Alternative checkers on Lean 4.36.0
+
+The current backend needs the pinned Lean installation and the host sandbox. We maintain the checks for allowed assumptions, statement sealing and stable type identities. A replacement must also support cached replay and preserve these checks inside the sandbox.
+
+- Lean 4.36.0 includes `lake comparator` and its exporter. Its [sandbox requires Linux and bubblewrap](https://github.com/leanprover/lean4/blob/v4.36.0/src/lake/Lake/CLI/Check.lean#L599-L621). It [compares exported statements by name](https://github.com/leanprover/lean4/blob/v4.36.0/src/lake/Lake/Check/Compare.lean#L67-L89). Using it for additional checks on matching examples is feasible. A general adapter would need to handle renamed proofs, reduction, refutations and declarations outside the selected export.
+- [SafeVerify's dependencies](https://github.com/GasStationManager/SafeVerify/blob/b291b588a53999a7e837dda61c7dbfe8c550c814/lakefile.lean) include Mathlib and Lean CLI at 4.27. Adopting that revision would require porting its axiom collection to 4.36 and adapting its [disproof naming convention](https://github.com/GasStationManager/SafeVerify/blob/b291b588a53999a7e837dda61c7dbfe8c550c814/Main.lean#L70-L101).

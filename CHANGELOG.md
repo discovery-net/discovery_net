@@ -9,6 +9,10 @@ All notable changes to Discovery Net are documented in this file.
 - **Consolidated `discovery_net.submission` outcome models around `TxOutcome`:** `BroadcastResponse` and `SubmissionReceipt` now compose `TxOutcome(code, log="")` via `.check_tx`, `CometBFTRPCClient.fetch_tx_outcome` returns `TxOutcome | None` directly (removing `CommittedTx`, unused `height` parsing, redundant single-class micro-modules, and private `_BroadcastResponse` / `_CommittedTx` / `_CometBFTRPCClient` aliases), and `CometBFTRPCClient` owns transaction-hash integrity checks at the RPC boundary.
 - **Standalone `discovery_net.verification` engine rewrite and CLI schema update:** Replaced the legacy Lean 4 verifier (`LeanVerifier`, `tests/test_lean4_verifier.py`, `tests/test_lean4_sandbox_dos.py`) with the rewritten, stdlib-only, fail-closed sandboxed `discovery_net.verification` engine (`Engine`, `LeanArtifactChecker`, `DiskCheckStore`, `MemoryCheckStore`, `Budget`/`Limits`, `VerificationObserver`) and packaged it in wheel/sdist distributions. `discovery-net verify` now emits the first-principles verification JSON schema (`artifact_ref`, `status`, `role`, `declaration`, `target`, `open_premises`, `conflicts`, `dispute_detected`, `reason`), adds `--cache-dir`, `--cgroup-root`, and `--mode {reuse,replay,rebuild,rebuild_closure}` (`--mode replay` requires `--cache-dir`), exits non-zero whenever `dispute_detected` is `true`, raises the default `MemoryCheckStore` ceiling to `256 MiB`, and removes legacy compatibility fields (`axioms`, `undischarged_assumptions`, `discharged_assumptions`, `refuted_assumptions`).
 
+### Changed
+
+- Lean verification now uses the current kernel replay API and assembles cached bundles with fewer copies. The updated checker has a new cache fingerprint. After upgrading, run `verify --cache-dir <dir>` in the default reuse mode for each artifact before using `--mode replay` with the same directory.
+
 ### Added
 
 - `discovery-net verify-draft` checks a local Lean proof before submission. It runs the same sandboxed verifier as `verify` and can check the proof against a committed claim without signing, broadcasting, or changing the ledger.
