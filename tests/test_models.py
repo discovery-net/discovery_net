@@ -18,6 +18,7 @@ from discovery_net.knowledge_graph import (
     LeanSpec,
     RelationKind,
     SourceFile,
+    ValidationFailure,
 )
 
 NOW = datetime(2026, 8, 23, tzinfo=UTC)
@@ -491,3 +492,49 @@ def test_lean_spec_enforces_reference_caps_and_rejects_root_or_underscore_segmen
             role=LeanRole.CONTEXT,
             entrypoint=f"Topic/A{max_lean_name}",
         )
+
+
+def test_validation_failure_scrubs_untrusted_paths_from_public_reason() -> None:
+    secret_segment = "Topic/Bad-SecretToken123.lean"
+    with pytest.raises(ValidationFailure) as seg_error:
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.CONTEXT,
+            entrypoint=secret_segment,
+        )
+    assert "SecretToken123" not in seg_error.value.public_reason
+    assert "invalid module segment" in seg_error.value.public_reason
+
+    with pytest.raises(ValidationFailure) as root_error:
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.CONTEXT,
+            entrypoint="iNiT/Leak.lean",
+        )
+    assert "iNiT" not in root_error.value.public_reason
+    assert "reserved top-level module" in root_error.value.public_reason
+    assert "case-insensitive" in root_error.value.public_reason
+
+    with pytest.raises(ValidationFailure) as blank_dep_error:
+        LeanSpec(
+            toolchain="leanprover/lean4:v4.36.0",
+            role=LeanRole.CONTEXT,
+            entrypoint="Topic/Defs.lean",
+            dependencies=(ArtifactRef("   "),),
+        )
+    assert blank_dep_error.value.public_reason == "dependencies entries must not be blank"
+
+    with pytest.raises(ValidationFailure) as collision_error:
+        Contribution(
+            kind=ContributionKind.REVIEW,
+            title="Collision",
+            body="",
+            created_at=NOW,
+            files=(
+                SourceFile(path="SecretDir", content="x"),
+                SourceFile(path="SecretDir/LeafSecret.txt", content="y"),
+            ),
+        )
+    assert "SecretDir" not in collision_error.value.public_reason
+    assert "LeafSecret" not in collision_error.value.public_reason
+    assert "directory prefix" in collision_error.value.public_reason

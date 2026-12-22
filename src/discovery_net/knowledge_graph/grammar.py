@@ -12,9 +12,13 @@ from discovery_net.knowledge_graph.enums import (
     NodeSort,
     RelationKind,
 )
+from discovery_net.knowledge_graph.errors import ValidationFailure
+from discovery_net.knowledge_graph.identifiers import ArtifactRef
 
 if TYPE_CHECKING:
     from discovery_net.knowledge_graph.models import Contribution, LeanSpec
+
+type LeanEndpoint = "Contribution | tuple[ArtifactRef, Contribution]"
 
 _CONTRIBUTION_SORTS: Final[dict[ContributionKind, NodeSort]] = {
     ContributionKind.DEFINITION: NodeSort.DEFINITION,
@@ -190,12 +194,12 @@ def validate_contribution_lean_coherence(
         return
     expected_role = _EXPECTED_LEAN_ROLES.get(kind)
     if expected_role is None:
-        raise ValueError(
+        raise ValidationFailure(
             f"contribution kind '{kind.value}' ({plane_of(kind).value} plane) "
             "cannot carry a LeanSpec"
         )
     if lean.role is not expected_role:
-        raise ValueError(
+        raise ValidationFailure(
             f"contribution kind '{kind.value}' requires LeanRole '{expected_role.value}', "
             f"got '{lean.role.value}'"
         )
@@ -212,74 +216,136 @@ def validate_relation_endpoints(
 
     if kind is RelationKind.FORMALIZES:
         if plane_of(source.kind) is not NodePlane.DEDUCTIVE:
-            raise ValueError("formalizes source must be a deductive contribution")
+            raise ValidationFailure(
+                f"formalizes source must be a deductive contribution, got '{source.kind.value}'"
+            )
         if source.lean is None:
-            raise ValueError("formalizes source must carry a LeanSpec")
+            raise ValidationFailure("formalizes source must carry a LeanSpec")
         if plane_of(target.kind) is not NodePlane.DEDUCTIVE:
-            raise ValueError("formalizes target must be a deductive contribution")
+            raise ValidationFailure(
+                f"formalizes target must be a deductive contribution, got '{target.kind.value}'"
+            )
         if target.lean is not None:
-            raise ValueError("formalizes target must be an unformalized contribution")
+            raise ValidationFailure("formalizes target must be an unformalized contribution")
         if source.kind is not target.kind:
-            raise ValueError(
+            raise ValidationFailure(
                 f"formalizes endpoints must share kind: "
                 f"'{source.kind.value}' vs '{target.kind.value}'"
             )
         return
 
     if kind in AUTHOR_GATED_DEDUCTIVE_RELATIONS and source.lean is not None:
-        raise ValueError(
+        raise ValidationFailure(
             f"deductive relation '{kind.value}' cannot originate from a Lean contribution; "
             "formal links belong in LeanSpec"
         )
 
     allowed_sources, allowed_targets = _KIND_ENDPOINT_RULES[kind]
     if source.kind not in allowed_sources:
-        raise ValueError(
-            f"relation '{kind.value}' does not allow source kind '{source.kind.value}'"
+        allowed = ", ".join(sorted(k.value for k in allowed_sources))
+        raise ValidationFailure(
+            f"relation '{kind.value}' does not allow source kind '{source.kind.value}' "
+            f"(allowed: {allowed})"
         )
     if target.kind not in allowed_targets:
-        raise ValueError(
-            f"relation '{kind.value}' does not allow target kind '{target.kind.value}'"
+        allowed = ", ".join(sorted(k.value for k in allowed_targets))
+        raise ValidationFailure(
+            f"relation '{kind.value}' does not allow target kind '{target.kind.value}' "
+            f"(allowed: {allowed})"
+        )
+
+
+def _unpack_lean_endpoint(endpoint: LeanEndpoint) -> tuple[ArtifactRef | None, Contribution]:
+    match endpoint:
+        case (ref, contribution):
+            return ref, contribution
+        case contribution:
+            return None, contribution
+
+
+def _short_toolchain(value: str, *, limit: int = 64) -> str:
+    return value if len(value) <= limit else f"{value[: limit - 3]}..."
+
+
+def _describe_lean_role(contribution: Contribution) -> str:
+    if contribution.lean is None:
+        return f"unformalized '{contribution.kind.value}'"
+    return f"'{contribution.lean.role.value}'"
+
+
+def _validate_lean_target(spec: LeanSpec, endpoint: LeanEndpoint) -> None:
+    ref, target_contrib = _unpack_lean_endpoint(endpoint)
+    label = f" {ref}" if ref is not None else ""
+    if target_contrib.lean is None or target_contrib.lean.role is not LeanRole.STATEMENT:
+        raise ValidationFailure(
+            f"Lean target{label} must be a Lean statement, "
+            f"got {_describe_lean_role(target_contrib)}"
+        )
+    if target_contrib.lean.toolchain != spec.toolchain:
+        raise ValidationFailure(
+            f"Lean target{label} toolchain '{_short_toolchain(target_contrib.lean.toolchain)}' "
+            f"does not match contribution toolchain '{_short_toolchain(spec.toolchain)}'"
+        )
+    if spec.role is LeanRole.PROOF and target_contrib.kind is not ContributionKind.CLAIM:
+        raise ValidationFailure(f"Lean proof target{label} must be a claim, not an axiom")
+
+
+def _validate_lean_dependency(
+    spec: LeanSpec,
+    allowed_dep_roles: frozenset[LeanRole],
+    allowed_dep_names: str,
+    endpoint: LeanEndpoint,
+) -> None:
+    ref, dep = _unpack_lean_endpoint(endpoint)
+    label = f" {ref}" if ref is not None else ""
+    if dep.lean is None or dep.lean.role not in allowed_dep_roles:
+        raise ValidationFailure(
+            f"Lean '{spec.role.value}' dependency{label} requires role in "
+            f"({allowed_dep_names}), got {_describe_lean_role(dep)}"
+        )
+    if dep.lean.toolchain != spec.toolchain:
+        raise ValidationFailure(
+            f"Lean dependency{label} toolchain '{_short_toolchain(dep.lean.toolchain)}' "
+            f"does not match contribution toolchain '{_short_toolchain(spec.toolchain)}'"
+        )
+
+
+def _validate_lean_assumption(spec: LeanSpec, endpoint: LeanEndpoint) -> None:
+    ref, assumption = _unpack_lean_endpoint(endpoint)
+    label = f" {ref}" if ref is not None else ""
+    if assumption.lean is None or assumption.lean.role is not LeanRole.STATEMENT:
+        raise ValidationFailure(
+            f"Lean assumption{label} must be a Lean statement (claim or axiom), "
+            f"got {_describe_lean_role(assumption)}"
+        )
+    if assumption.lean.toolchain != spec.toolchain:
+        raise ValidationFailure(
+            f"Lean assumption{label} toolchain '{_short_toolchain(assumption.lean.toolchain)}' "
+            f"does not match contribution toolchain '{_short_toolchain(spec.toolchain)}'"
         )
 
 
 def validate_lean_reference_endpoints(
     source: Contribution,
     *,
-    dependencies: Iterable[Contribution] = (),
-    assumptions: Iterable[Contribution] = (),
-    target: Contribution | None = None,
+    dependencies: Iterable[LeanEndpoint] = (),
+    assumptions: Iterable[LeanEndpoint] = (),
+    target: LeanEndpoint | None = None,
 ) -> None:
     """Validate LeanSpec dependency, assumption, and target endpoint parity."""
     spec = source.lean
     if spec is None:
-        raise ValueError("source contribution must carry a LeanSpec")
+        raise ValidationFailure("source contribution must carry a LeanSpec")
 
     allowed_dep_roles = (
         frozenset({LeanRole.CONTEXT})
         if spec.role in (LeanRole.CONTEXT, LeanRole.STATEMENT)
         else _CONTEXT_OR_PROOF_ROLES
     )
-
-    for dep in dependencies:
-        if dep.lean is None or dep.lean.role not in allowed_dep_roles:
-            raise ValueError(
-                f"Lean '{spec.role.value}' dependency requires role in "
-                f"{sorted(role.value for role in allowed_dep_roles)}"
-            )
-        if dep.lean.toolchain != spec.toolchain:
-            raise ValueError("Lean dependency toolchain must match source toolchain")
-
-    for assumption in assumptions:
-        if assumption.lean is None or assumption.lean.role is not LeanRole.STATEMENT:
-            raise ValueError("Lean assumption must be a Lean statement (claim or axiom)")
-        if assumption.lean.toolchain != spec.toolchain:
-            raise ValueError("Lean assumption toolchain must match source toolchain")
-
+    allowed_dep_names = ", ".join(sorted(role.value for role in allowed_dep_roles))
+    for endpoint in dependencies:
+        _validate_lean_dependency(spec, allowed_dep_roles, allowed_dep_names, endpoint)
+    for endpoint in assumptions:
+        _validate_lean_assumption(spec, endpoint)
     if target is not None:
-        if target.lean is None or target.lean.role is not LeanRole.STATEMENT:
-            raise ValueError("Lean target must be a Lean statement")
-        if target.lean.toolchain != spec.toolchain:
-            raise ValueError("Lean target toolchain must match source toolchain")
-        if spec.role is LeanRole.PROOF and target.kind is not ContributionKind.CLAIM:
-            raise ValueError("Lean proof target must be a claim, not an axiom")
+        _validate_lean_target(spec, target)

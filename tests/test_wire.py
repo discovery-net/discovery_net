@@ -397,3 +397,121 @@ def test_lean_spec_encoding_rejects_non_cid_references() -> None:
 
     with pytest.raises(CodecError, match="artifact fields are invalid"):
         encode_payload(contribution)
+
+
+def test_codec_error_public_reason_is_fail_closed_and_propagates_cid_diagnostics() -> None:
+    assert CodecError("internal failure").public_reason is None
+
+    bad_cid_payload = (
+        b'{"created_at":"2026-08-24T12:30:00Z",'
+        b'"from_contribution":"SECRET_NOT_A_CID",'
+        b'"kind":"about",'
+        b'"to_contribution":"' + artifact_ref(signed()).encode() + b'"}'
+    )
+    with pytest.raises(CodecError) as cid_err:
+        decode_payload(PayloadType.CONTRIBUTION_RELATION, bad_cid_payload)
+    assert (
+        cid_err.value.public_reason
+        == "artifact reference must be a valid CID (field 'from_contribution')"
+    )
+    assert "SECRET_NOT_A_CID" not in (cid_err.value.public_reason or "")
+
+    base58_ref = CID.decode(artifact_ref(signed())).encode("base58btc").encode()
+    noncanonical_cid_payload = (
+        b'{"created_at":"2026-08-24T12:30:00Z",'
+        b'"from_contribution":"' + base58_ref + b'",'
+        b'"kind":"about",'
+        b'"to_contribution":"' + artifact_ref(signed(area_contribution())).encode() + b'"}'
+    )
+    with pytest.raises(CodecError) as noncanon_err:
+        decode_payload(PayloadType.CONTRIBUTION_RELATION, noncanonical_cid_payload)
+    assert (
+        noncanon_err.value.public_reason
+        == "artifact reference must be canonical CIDv1 raw sha2-256 base32 "
+        "(field 'from_contribution')"
+    )
+
+
+def test_codec_error_public_reason_never_reflects_extra_keys_or_bad_inputs() -> None:
+    extra_payload = (
+        b'{"body":"x","created_at":"2026-08-24T12:30:00Z","kind":"claim",'
+        b'"title":"x","SECRET_EXTRA_KEY":true}'
+    )
+    with pytest.raises(CodecError) as extra_err:
+        decode_payload(PayloadType.CONTRIBUTION, extra_payload)
+    assert extra_err.value.public_reason == "payload fields are invalid: unexpected field"
+    assert "SECRET_EXTRA_KEY" not in (extra_err.value.public_reason or "")
+
+    bad_enum_payload = (
+        b'{"body":"x","created_at":"2026-08-24T12:30:00Z","kind":"SECRET_KIND","title":"x"}'
+    )
+    with pytest.raises(CodecError) as enum_err:
+        decode_payload(PayloadType.CONTRIBUTION, bad_enum_payload)
+    assert enum_err.value.public_reason == "payload fields are invalid: invalid field 'kind'"
+    assert "SECRET_KIND" not in (enum_err.value.public_reason or "")
+
+
+def test_decode_transaction_preserves_signed_transaction_reasons() -> None:
+    sig = b"00" * 64
+    with pytest.raises(CodecError) as empty_err:
+        decode_transaction(b'{"envelopes":[],"signature":"' + sig + b'"}')
+    assert empty_err.value.public_reason == "transaction must contain at least one envelope"
+
+    first_env = encode_envelope(signed())
+    other_chain_env = encode_envelope(replace(signed(area_contribution()), chain_id="other-chain"))
+    mixed_chain_tx = b'{"envelopes":[' + first_env + b"," + other_chain_env + b'],"signature":"'
+    with pytest.raises(CodecError) as chain_err:
+        decode_transaction(mixed_chain_tx + sig + b'"}')
+    assert chain_err.value.public_reason == "transaction envelopes must use one chain"
+
+    other_signer = sign_artifact(
+        chain_id="discovery-net-devnet",
+        artifact=area_contribution(),
+        private_key=SECOND_PRIVATE_KEY,
+    )
+    mixed_signer_tx = (
+        b'{"envelopes":[' + first_env + b"," + encode_envelope(other_signer) + b'],"signature":"'
+    )
+    with pytest.raises(CodecError) as signer_err:
+        decode_transaction(mixed_signer_tx + sig + b'"}')
+    assert signer_err.value.public_reason == "transaction envelopes must have one signer"
+
+
+def test_decode_transaction_preserves_nested_scrubbed_lean_path_reason() -> None:
+    sig = b"00" * 64
+    bad_lean_tx = (
+        b'{"envelopes":[{"chain_id":"discovery-net-devnet","payload":'
+        b'{"body":"","created_at":"2026-08-24T12:30:00Z",'
+        b'"files":[{"content":"def x := 1","path":"Topic/Bad-SecretPath.lean"}],'
+        b'"kind":"definition","lean":{"assumptions":[],"declaration":null,"dependencies":[],'
+        b'"entrypoint":"Topic/Bad-SecretPath.lean","role":"context","target":null,'
+        b'"toolchain":"leanprover/lean4:v4.36.0"},"title":"Bad"},'
+        b'"payload_type":"contribution","signature":"' + sig + b'",'
+        b'"signer_public_key":"' + PUBLIC_KEY.hex().encode() + b'"}],'
+        b'"signature":"' + sig + b'"}'
+    )
+    with pytest.raises(CodecError) as nested_err:
+        decode_transaction(bad_lean_tx)
+    assert nested_err.value.public_reason is not None
+    assert "invalid module segment" in nested_err.value.public_reason
+    assert "SecretPath" not in nested_err.value.public_reason
+    assert not nested_err.value.public_reason.startswith("envelope ")
+
+    # Multi-envelope transaction prefixes failing inner envelope with its index.
+    good_env = encode_envelope(signed())
+    bad_env = (
+        b'{"chain_id":"discovery-net-devnet","payload":'
+        b'{"body":"","created_at":"2026-08-24T12:30:00Z","kind":"claim","title":"   "},'
+        b'"payload_type":"contribution","signature":"' + sig + b'",'
+        b'"signer_public_key":"' + PUBLIC_KEY.hex().encode() + b'"}'
+    )
+    batch_tx = b'{"envelopes":[' + good_env + b"," + bad_env + b'],"signature":"' + sig + b'"}'
+    with pytest.raises(CodecError) as batch_err:
+        decode_transaction(batch_tx)
+    assert batch_err.value.public_reason == "envelope 1: title must not be blank"
+
+    # Canonical JSON hint mentions UTC 'Z' timestamps.
+    _, payload = encode_payload(sample_contribution())
+    with pytest.raises(CodecError) as noncanon_err:
+        decode_payload(PayloadType.CONTRIBUTION, payload.replace(b'":"', b'": "', 1))
+    assert "UTC 'Z' timestamps" in (noncanon_err.value.public_reason or "")

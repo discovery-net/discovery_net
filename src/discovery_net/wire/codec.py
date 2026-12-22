@@ -17,6 +17,7 @@ from pydantic import (
 )
 
 from discovery_net.knowledge_graph.enums import ContributionKind, LeanRole, RelationKind
+from discovery_net.knowledge_graph.errors import ValidationFailure
 from discovery_net.knowledge_graph.identifiers import ArtifactRef
 from discovery_net.knowledge_graph.models import (
     Artifact,
@@ -25,13 +26,17 @@ from discovery_net.knowledge_graph.models import (
     LeanSpec,
     SourceFile,
 )
+from discovery_net.wire._codec_errors import (
+    CodecError as CodecError,
+)
+from discovery_net.wire._codec_errors import (
+    prefix_envelope_error,
+    pydantic_public_reason,
+    translate_decode_error,
+)
 from discovery_net.wire.envelope import PayloadType, SignedEnvelope, SignedTransaction
 
 type JSONObject = dict[str, object]
-
-
-class CodecError(ValueError):
-    """Raised when application bytes do not follow the canonical wire format."""
 
 
 class _WireModel(BaseModel):
@@ -100,7 +105,7 @@ class _EnvelopePayload(_WireModel):
     @classmethod
     def validate_chain_id(cls, value: str) -> str:
         if not value.strip():
-            raise ValueError("chain_id must not be blank")
+            raise ValidationFailure("chain_id must not be blank")
         return value
 
     @field_validator("signature")
@@ -167,7 +172,12 @@ def encode_payload(artifact: Artifact) -> tuple[PayloadType, bytes]:
             )
             return PayloadType.CONTRIBUTION_RELATION, _canonical_json(_relation_value(relation))
     except ValidationError as error:
-        raise CodecError("artifact fields are invalid") from error
+        raise CodecError(
+            "artifact fields are invalid",
+            public_reason=pydantic_public_reason(
+                error, "artifact fields are invalid", scope="artifact"
+            ),
+        ) from error
 
     raise TypeError("artifact must be a Contribution or ContributionRelation")
 
@@ -214,17 +224,26 @@ def decode_payload(payload_type: PayloadType, data: bytes) -> Artifact:
                 created_at=relation.created_at,
             )
         else:
-            raise CodecError("payload type is not supported")
-    except ValidationError as error:
-        raise CodecError("payload fields are invalid") from error
-    except (TypeError, ValueError) as error:
-        if isinstance(error, CodecError):
-            raise
-        raise CodecError("payload fields are invalid") from error
+            raise CodecError(
+                "payload type is not supported",
+                public_reason="payload type is not supported",
+            )
+    except CodecError:
+        raise
+    except (ValidationError, ValidationFailure, TypeError, ValueError) as error:
+        raise translate_decode_error(
+            error, label="payload fields are invalid", scope="payload"
+        ) from error
 
     _, canonical = encode_payload(artifact)
     if canonical != data:
-        raise CodecError("payload is not canonical")
+        raise CodecError(
+            "payload is not canonical",
+            public_reason=(
+                "payload is not canonical JSON "
+                "(must be sorted, compact, use UTC 'Z' timestamps, and omit empty files/null lean)"
+            ),
+        )
     return artifact
 
 
@@ -249,13 +268,21 @@ def decode_envelope(data: bytes) -> SignedEnvelope:
     try:
         model = _EnvelopePayload.model_validate_json(data)
         envelope = _envelope_from_model(model)
-    except ValidationError as error:
-        raise CodecError("envelope fields are invalid") from error
-    except (TypeError, ValueError) as error:
-        raise CodecError("envelope fields are invalid") from error
+    except CodecError:
+        raise
+    except (ValidationError, ValidationFailure, TypeError, ValueError) as error:
+        raise translate_decode_error(
+            error, label="envelope fields are invalid", scope="envelope"
+        ) from error
 
     if encode_envelope(envelope) != data:
-        raise CodecError("envelope is not canonical")
+        raise CodecError(
+            "envelope is not canonical",
+            public_reason=(
+                "envelope is not canonical JSON "
+                "(must be sorted, compact, and use UTC 'Z' timestamps)"
+            ),
+        )
     return envelope
 
 
@@ -276,17 +303,37 @@ def decode_transaction(data: bytes) -> SignedTransaction:
 
     try:
         model = _TransactionPayload.model_validate_json(data)
+    except (ValidationError, ValidationFailure, TypeError, ValueError) as error:
+        raise translate_decode_error(
+            error, label="transaction fields are invalid", scope="transaction"
+        ) from error
+
+    decoded_envelopes: list[SignedEnvelope] = []
+    total_envelopes = len(model.envelopes)
+    for index, envelope in enumerate(model.envelopes):
+        try:
+            decoded_envelopes.append(_envelope_from_model(envelope))
+        except CodecError as error:
+            raise prefix_envelope_error(error, index=index, total=total_envelopes) from error
+
+    try:
         transaction = SignedTransaction(
-            envelopes=tuple(_envelope_from_model(envelope) for envelope in model.envelopes),
+            envelopes=tuple(decoded_envelopes),
             signature=bytes.fromhex(model.signature),
         )
-    except ValidationError as error:
-        raise CodecError("transaction fields are invalid") from error
-    except (TypeError, ValueError) as error:
-        raise CodecError("transaction fields are invalid") from error
+    except (ValidationError, ValidationFailure, TypeError, ValueError) as error:
+        raise translate_decode_error(
+            error, label="transaction fields are invalid", scope="transaction"
+        ) from error
 
     if encode_transaction(transaction) != data:
-        raise CodecError("transaction is not canonical")
+        raise CodecError(
+            "transaction is not canonical",
+            public_reason=(
+                "transaction is not canonical JSON "
+                "(must be sorted, compact, and use UTC 'Z' timestamps)"
+            ),
+        )
     return transaction
 
 
@@ -310,7 +357,7 @@ def _parse_artifact_ref(value: str) -> ArtifactRef:
     try:
         cid = CID.decode(value)
     except (KeyError, ValueError) as error:
-        raise ValueError("artifact reference must be a valid CID") from error
+        raise ValidationFailure("artifact reference must be a valid CID") from error
     if (
         cid.version != 1
         or cid.base.name != "base32"
@@ -318,7 +365,7 @@ def _parse_artifact_ref(value: str) -> ArtifactRef:
         or cid.hashfun.name != "sha2-256"
         or str(cid) != value
     ):
-        raise ValueError("artifact reference must be canonical CIDv1 raw sha2-256 base32")
+        raise ValidationFailure("artifact reference must be canonical CIDv1 raw sha2-256 base32")
     return ArtifactRef(value)
 
 
@@ -426,7 +473,10 @@ def _canonical_json(value: object) -> bytes:
             sort_keys=True,
         )
     except (TypeError, ValueError) as error:
-        raise CodecError("value cannot be represented as canonical JSON") from error
+        raise CodecError(
+            "value cannot be represented as canonical JSON",
+            public_reason="value cannot be represented as canonical JSON",
+        ) from error
     return encoded.encode("utf-8")
 
 
@@ -434,7 +484,9 @@ def _validate_lower_hex(value: str, field_name: str, byte_length: int) -> None:
     if len(value) != byte_length * 2 or any(
         character not in "0123456789abcdef" for character in value
     ):
-        raise ValueError(f"{field_name} must be lowercase hexadecimal for {byte_length} bytes")
+        raise ValidationFailure(
+            f"{field_name} must be lowercase hexadecimal for {byte_length} bytes"
+        )
 
 
 def _encode_datetime(value: datetime) -> str:

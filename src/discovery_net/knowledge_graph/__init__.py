@@ -7,9 +7,11 @@ from discovery_net.knowledge_graph.enums import (
     NodeSort,
     RelationKind,
 )
+from discovery_net.knowledge_graph.errors import ValidationFailure
 from discovery_net.knowledge_graph.grammar import (
     ACYCLIC_RELATION_KINDS,
     AUTHOR_GATED_DEDUCTIVE_RELATIONS,
+    LeanEndpoint,
     is_acyclic_relation,
     plane_of,
     relation_plane,
@@ -53,12 +55,14 @@ __all__ = [
     "Contribution",
     "ContributionKind",
     "ContributionRelation",
+    "LeanEndpoint",
     "LeanRole",
     "LeanSpec",
     "NodePlane",
     "NodeSort",
     "RelationKind",
     "SourceFile",
+    "ValidationFailure",
     "is_acyclic_relation",
     "plane_of",
     "relation_plane",
