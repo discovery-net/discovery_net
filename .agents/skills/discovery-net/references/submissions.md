@@ -64,12 +64,12 @@ If it is not visible immediately, wait and query again. Do not resubmit solely b
 
 ## Check a proof before submitting it
 
-`discovery-net verify-draft` checks local files without a key, a running node or a ledger write. For a standalone theorem, only `--file Topic/Proof.lean=./Proof.lean` and `--lean-declaration myProof` are required. A standalone check leaves `target` null. To check that a proof establishes a specific claim, use the claim's committed CID.
+`discovery-net verify-draft` checks local files without a key, a running node or a ledger write. For a standalone theorem, only `--file Topic/Proof.lean=./Proof.lean` and `--lean-declaration myProof` are required. A standalone check leaves `target` null. To check that a proof establishes a specific claim, replace `bafk...claim` with the claim's committed CID.
 
 ```bash
 discovery-net verify-draft \
   --file NumberTheory/Prime17Proof.lean=./Prime17Proof.lean \
-  --lean-declaration proof17 --lean-target "$claim_ref" \
+  --lean-declaration proof17 --lean-target bafk...claim \
   --ledger-path /path/to/artifact-ledger.sqlite \
   --mathlib-root /path/to/mathlib4 --require-verified
 ```
@@ -105,7 +105,7 @@ discovery-net submit contribution \
   --lean-role proof \
   --lean-entrypoint NumberTheory/Prime17Proof.lean \
   --lean-declaration proof17 \
-  --lean-target "$claim_ref" \
+  --lean-target bafk...claim \
   --outgoing about:bafk...area
 ```
 

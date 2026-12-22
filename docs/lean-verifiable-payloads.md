@@ -177,13 +177,13 @@ discovery-net verify-draft --file Demo/Proof.lean=./Proof.lean --lean-declaratio
 ```
 
 A `verified` result with `"target": null` checks only the named theorem. To verify
-that the theorem proves a specific formal claim, pass its committed CID as
-`--lean-target` and supply the local ledger that contains it.
+that the theorem proves a specific formal claim, replace `bafk...claim` with
+its committed CID and supply the local ledger that contains it.
 
 ```bash
 discovery-net verify-draft \
   --file Demo/Proof.lean=./Proof.lean --lean-declaration two_plus_two \
-  --ledger-path ./ledger.sqlite --lean-target "$claim_ref" --require-verified
+  --ledger-path ./ledger.sqlite --lean-target bafk...claim --require-verified
 ```
 
 - Drafts default to `--lean-role proof` and `--lean-toolchain leanprover/lean4:v4.36.0`. Repeat `--file` for additional sources. For multiple Lean files, supply `--lean-entrypoint Demo/Proof.lean` using the path **left** of `=`.
