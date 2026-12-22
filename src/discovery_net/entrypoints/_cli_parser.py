@@ -268,6 +268,21 @@ def _add_verify_runtime_arguments(verify: argparse.ArgumentParser) -> None:
         default=None,
         help="persistent disk cache directory for verified check bundles",
     )
+    checker_cache_group = verify.add_mutually_exclusive_group()
+    checker_cache_group.add_argument(
+        "--checker-cache-dir",
+        type=_non_empty_path,
+        default=None,
+        help=(
+            "persistent directory for compiled SHA-256-verified Lean checker binaries "
+            "(defaults to $XDG_CACHE_HOME/discovery-net/checker or ~/.cache/discovery-net/checker)"
+        ),
+    )
+    checker_cache_group.add_argument(
+        "--no-checker-cache",
+        action="store_true",
+        help="compile the Lean checker into an ephemeral temp directory on every invocation",
+    )
     verify.add_argument(
         "--cgroup-root",
         type=_non_empty_path,

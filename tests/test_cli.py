@@ -1376,7 +1376,16 @@ def test_slice_fanout_cap_and_cli_failfast_and_non_empty_path_flags(
         ("submit", "contribution", "--private-key", "", "--kind", "claim", "--title", "t"),
         *(
             ("verify", "--ledger-path", str(missing_ledger), flag, "", fan_ref)
-            for flag in ("--cgroup-root", "--cache-dir", "--mathlib-root")
+            for flag in ("--cgroup-root", "--cache-dir", "--checker-cache-dir", "--mathlib-root")
+        ),
+        (
+            "verify",
+            "--ledger-path",
+            str(missing_ledger),
+            "--checker-cache-dir",
+            str(tmp_path / "chk"),
+            "--no-checker-cache",
+            fan_ref,
         ),
     )
     for argv in bad_invocations:
@@ -1384,6 +1393,40 @@ def test_slice_fanout_cap_and_cli_failfast_and_non_empty_path_flags(
             main(argv)
         assert exc.value.code == 2
         capsys.readouterr()
+
+
+def test_verify_cli_checker_cache_flags_wired(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger_path, refs = _write_ledger(tmp_path)
+    ref = refs["problem"]
+    captured: list[VerificationCliOptions] = []
+
+    def _capture(
+        art_ref: ArtifactRef, _index: KnowledgeGraphIndex, opts: VerificationCliOptions
+    ) -> VerificationCliResult:
+        captured.append(opts)
+        return VerificationCliResult(artifact_ref=art_ref, status=AssessmentStatus.WELL_FORMED)
+
+    custom_cache = tmp_path / "custom_checker"
+    with patch("discovery_net.entrypoints.cli.verify_ledger_artifact", side_effect=_capture):
+        assert (
+            main(
+                (
+                    "verify",
+                    "--ledger-path",
+                    str(ledger_path),
+                    "--checker-cache-dir",
+                    str(custom_cache),
+                    ref,
+                )
+            )
+            == 0
+        )
+        assert main(("verify", "--ledger-path", str(ledger_path), "--no-checker-cache", ref)) == 0
+    capsys.readouterr()
+    assert captured[0].checker_cache_dir == custom_cache
+    assert captured[1].checker_cache_dir is None
 
 
 @dataclass(frozen=True, slots=True)

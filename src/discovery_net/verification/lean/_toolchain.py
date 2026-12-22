@@ -23,6 +23,14 @@ from typing import Final, Protocol
 
 from ..budget import Budget
 from ..models import Incomplete
+from ._checker_cache import (
+    CheckerBuildMode,
+    CheckerCacheKeyInput,
+    compute_checker_cache_key,
+    load_cached_checker,
+    prepare_checker_cache_root,
+    write_checker_manifest,
+)
 from ._config import LeanCheckerConfig
 from ._elan import build_discovery_env
 from ._exec import _DEFAULT_HOST_RUNNER
@@ -429,7 +437,7 @@ class _ToolchainManager:
             self._run_build_step(cmd, checker_dir, env, budget)
         return checker_runner, exe
 
-    def _build_checker_dir(
+    def _build_ephemeral_checker_dir(
         self, lean: _DiscoveredLean, budget: Budget
     ) -> tuple[Path, Path, Path | None]:
         checker_dir = make_private_tempdir("dn_v2_checker_", base_dir=self._workspace_base)
@@ -441,3 +449,67 @@ class _ToolchainManager:
         set_tree_readonly(checker_dir, preserve_executable=True)
         self._finalizer = weakref.finalize(self, cleanup_owned_dir, checker_dir)
         return checker_dir, checker_runner, exe
+
+    def _compile_and_commit_cached_checker(
+        self,
+        cache_root: Path,
+        entry_dir: Path,
+        cache_key: str,
+        lean: _DiscoveredLean,
+        budget: Budget,
+    ) -> tuple[Path, Path, Path | None]:
+        staging = make_private_tempdir("dn_v2_checker_tmp_", base_dir=cache_root)
+        try:
+            checker_runner, exe = self._compile_checker_in_dir(staging, lean, budget)
+        except BaseException:
+            cleanup_owned_dir(staging)
+            raise
+        mode: CheckerBuildMode = "native" if exe is not None else "interpreted"
+        manifest_ok = write_checker_manifest(staging, cache_key, mode=mode)
+        set_tree_readonly(staging, preserve_executable=True)
+        if not manifest_ok:
+            self._finalizer = weakref.finalize(self, cleanup_owned_dir, staging)
+            return staging, checker_runner, exe
+        # macOS APFS requires owner write permission on a directory to rename it.
+        os.chmod(staging, 0o700)
+        try:
+            os.rename(staging, entry_dir)
+        except OSError:
+            cleanup_owned_dir(staging)
+            winner = load_cached_checker(entry_dir, cache_key, is_noexec_mount=_is_noexec_mount)
+            if winner is not None:
+                return winner.checker_dir, winner.checker_runner, winner.checker_executable
+            return self._build_ephemeral_checker_dir(lean, budget)
+        with contextlib.suppress(OSError):
+            os.chmod(entry_dir, 0o555)
+        committed_exe = entry_dir / exe.name if exe is not None else None
+        return entry_dir, entry_dir / "RunChecker.lean", committed_exe
+
+    def _build_checker_dir(
+        self, lean: _DiscoveredLean, budget: Budget
+    ) -> tuple[Path, Path, Path | None]:
+        configured_cache = self._config.checker_cache_dir
+        if configured_cache is None:
+            return self._build_ephemeral_checker_dir(lean, budget)
+        cache_root = prepare_checker_cache_root(configured_cache)
+        if cache_root is None:
+            return self._build_ephemeral_checker_dir(lean, budget)
+        key_input = CheckerCacheKeyInput(
+            lean.version,
+            lean.sysroot,
+            lean.libdir,
+            lean.lean_exe,
+            self._checker_source,
+            _CHECKER_RUNNER_SOURCE,
+            _NATIVE_MAIN_SUFFIX,
+        )
+        dirname, cache_key = compute_checker_cache_key(key_input)
+        entry_dir = cache_root / dirname
+        cached = load_cached_checker(entry_dir, cache_key, is_noexec_mount=_is_noexec_mount)
+        if cached is not None:
+            return cached.checker_dir, cached.checker_runner, cached.checker_executable
+        if entry_dir.exists() or entry_dir.is_symlink():
+            return self._build_ephemeral_checker_dir(lean, budget)
+        return self._compile_and_commit_cached_checker(
+            cache_root, entry_dir, cache_key, lean, budget
+        )
