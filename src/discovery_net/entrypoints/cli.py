@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -182,7 +183,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return _verify(parsed)
         if parsed.command == "seed":
             return _seed(parsed)
-        return _graphql(parsed)
+        if parsed.command == "graphql":
+            return _graphql(parsed)
+
+        # Native peer operations require POSIX file locking.
+        from discovery_net.entrypoints._formation import run_formation
+
+        try:
+            return run_formation(parsed)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("CometBFT command timed out") from error
     except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError, SubmissionError) as error:
         _write_error(error)
         return 1

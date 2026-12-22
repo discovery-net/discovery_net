@@ -36,6 +36,29 @@ Discovery Net’s build of CometBFT v0.40.0 waits for the final address book wri
 
 ## Node tools
 
+### Prepare a chain offline
+
+Put the project build of `cometbft` on `PATH`, or pass `--cometbft-binary PATH` to `init-peer` and `create-chain`. Native peer commands require a POSIX host. Choose a fresh directory for each peer.
+
+```bash
+discovery-net init-peer --home alice --validator
+discovery-net create-chain --chain-id pilot --validator alice/validator.json
+```
+
+`init-peer` prints the node ID used to dial the peer. The validator descriptor is public. Keep the rest of the home private. For multiple validators, repeat `--validator PATH` with each independently generated descriptor. Give each validator home a distinct name.
+
+`create-chain` writes `genesis.json` and reports its SHA-256. Set `GENESIS_HASH` to that value. Distribute the file and communicate the expected chain ID and hash through a trusted channel.
+
+```bash
+discovery-net install-genesis --home alice --genesis genesis.json --chain-id pilot --sha256 "$GENESIS_HASH"
+discovery-net init-peer --home bob
+discovery-net install-genesis --home bob --genesis genesis.json --chain-id pilot --sha256 "$GENESIS_HASH"
+```
+
+Alice must be listed in genesis. Bob must be absent. Both keep their own ledger and installed genesis. Use a separate author key for submissions.
+
+### Low-level tools
+
 Use `discovery-network` to prepare a validator home, export its public descriptor, create a shared genesis from the descriptors, and install it on each validator. Keep private keys on their respective machines. The application and CometBFT run as separate processes.
 
 ```bash
