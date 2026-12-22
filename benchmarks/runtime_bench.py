@@ -18,13 +18,11 @@ from __future__ import annotations
 
 import argparse
 import gc
-import importlib
 import json
 import math
 import os
 import platform
 import statistics
-import subprocess
 import sys
 import time
 import tracemalloc
@@ -34,13 +32,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Final, Literal, Protocol, cast
+from typing import Final, Literal
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = _REPO_ROOT / "src"
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
+from benchmarks._reporting import BenchmarkCLI, git_metadata  # noqa: E402
 from discovery_net.verification.budget import Budget, Limits  # noqa: E402
 from discovery_net.verification.checking.backends import (  # noqa: E402
     Bundle,
@@ -181,56 +182,6 @@ class BenchmarkReport:
     warmup_trials: int
     measured_trials: int
     results: list[ScenarioResult]
-
-
-@dataclass(frozen=True, slots=True)
-class _LoadedRow:
-    scenario: str
-    median_ms: float
-    scaling_ratio: float
-    peak_alloc_bytes: int
-
-
-@dataclass(frozen=True, slots=True)
-class _LoadedReport:
-    label: str
-    rows: dict[str, _LoadedRow]
-
-
-class _MatplotlibModule(Protocol):
-    def use(self, _backend: str, /) -> None: ...
-
-
-class _PlotAxes(Protocol):
-    def bar(
-        self, _x: Sequence[float], _height: Sequence[float], /, **_kwargs: float | str
-    ) -> object: ...
-
-    def set_xticks(self, _ticks: Sequence[int], /) -> object: ...
-
-    def set_xticklabels(self, _labels: Sequence[str], /, **_kwargs: float | str) -> object: ...
-
-    def grid(self, _visible: bool, /, **_kwargs: float | str) -> object: ...
-
-    def legend(self, **_kwargs: bool | float) -> object: ...
-
-    def set_title(self, _title: str, /) -> object: ...
-
-    def set_ylabel(self, _ylabel: str, /) -> object: ...
-
-
-class _PlotFigure(Protocol):
-    def suptitle(self, _title: str, /, **_kwargs: str) -> object: ...
-
-    def tight_layout(self) -> None: ...
-
-    def savefig(self, _fname: Path, /) -> None: ...
-
-
-class _PyplotModule(Protocol):
-    def subplots(
-        self, _nrows: int, _ncols: int, /, **_kwargs: int | tuple[float, float]
-    ) -> tuple[_PlotFigure, tuple[_PlotAxes, _PlotAxes]]: ...
 
 
 class _PinGuard:
@@ -632,24 +583,6 @@ _BUILDERS: Final[dict[ScenarioName, _Builder]] = {
 }
 
 
-def _git_metadata() -> tuple[str, str, bool]:
-    try:
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL
-        ).strip()
-        branch = subprocess.check_output(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"], text=True, stderr=subprocess.DEVNULL
-        ).strip()
-        dirty = bool(
-            subprocess.check_output(
-                ["git", "status", "--porcelain"], text=True, stderr=subprocess.DEVNULL
-            ).strip()
-        )
-        return sha or "unknown", branch or "unknown", dirty
-    except (OSError, subprocess.CalledProcessError):
-        return "unknown", "unknown", False
-
-
 def _time_one_trial(builder: _Builder, size: int) -> float:
     trial = builder(size)
     gc_was_enabled = gc.isenabled()
@@ -853,7 +786,7 @@ def _build_settings(args: argparse.Namespace, sha: str, branch: str) -> RunSetti
 def run_benchmark(args: argparse.Namespace) -> int:
     """Executes selected runtime scenarios, prints results, and optionally saves JSON."""
     _verify_bench_doubles()
-    sha, branch, dirty = _git_metadata()
+    sha, branch, dirty = git_metadata()
     run_settings = _build_settings(args, sha, branch)
     report = BenchmarkReport(
         schema_version=1,
@@ -883,162 +816,16 @@ def run_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
-# lint-reason: decodes untrusted JSON scalar at CLI boundary
-def _decode_finite_float(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    num = float(value)
-    return num if math.isfinite(num) else None
-
-
-# lint-reason: decodes untrusted JSON report rows at CLI boundary
-def _decode_row(raw: object) -> _LoadedRow:
-    if not isinstance(raw, dict):
-        raise ValueError("invalid benchmark row in JSON report")
-    scenario = raw.get("scenario")
-    median = _decode_finite_float(raw.get("median_ms"))
-    ratio = _decode_finite_float(raw.get("scaling_ratio"))
-    peak = raw.get("peak_alloc_bytes")
-    if (
-        not isinstance(scenario, str)
-        or median is None
-        or ratio is None
-        or isinstance(peak, bool)
-        or not isinstance(peak, int)
-    ):
-        raise ValueError("malformed benchmark row fields in JSON report")
-    return _LoadedRow(scenario, median, ratio, peak)
-
-
-def _load_report(path: Path) -> _LoadedReport:
-    raw: object = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"invalid benchmark JSON in {path}")
-    label = raw.get("label")
-    results = raw.get("results")
-    if not isinstance(label, str) or not isinstance(results, list):
-        raise ValueError(f"malformed benchmark JSON in {path}")
-    rows = {row.scenario: row for row in (_decode_row(item) for item in results)}
-    return _LoadedReport(label=label, rows=rows)
-
-
-def _format_delta(base_ms: float, cand_ms: float) -> str:
-    if base_ms <= 0.0:
-        return "n/a"
-    return f"{((cand_ms - base_ms) / base_ms) * 100.0:+6.1f}%"
-
-
-def _print_compare_row(name: str, b_item: _LoadedRow | None, c_item: _LoadedRow | None) -> None:
-    if b_item is None or c_item is None:
-        b_col = f"{b_item.median_ms:>9.2f}" if b_item is not None else "  missing"
-        c_col = f"{c_item.median_ms:>9.2f}" if c_item is not None else "  missing"
-        print(f"{name:<30} | {b_col} | {c_col} | {'n/a':>8} | {'n/a':>6} | {'n/a':>9}")
-        return
-    peak_kib = c_item.peak_alloc_bytes / 1024.0
-    print(
-        f"{name:<30} | {b_item.median_ms:>9.2f} | {c_item.median_ms:>9.2f} | "
-        f"{_format_delta(b_item.median_ms, c_item.median_ms):>8} | "
-        f"{c_item.scaling_ratio:>5.2f}x | {peak_kib:>9.1f}"
-    )
-
-
-def compare_reports(args: argparse.Namespace) -> int:
-    """Compares two saved runtime benchmark JSON reports side by side."""
-    base = _load_report(Path(args.baseline))
-    cand = _load_report(Path(args.candidate))
-    ordered = [name for name in SCENARIO_NAMES if name in base.rows or name in cand.rows]
-    print(f"=== Compare: {base.label} -> {cand.label} ===\n")
-    print(
-        f"{'Scenario':<30} | {'Base ms':>9} | {'Cand ms':>9} | "
-        f"{'Delta':>8} | {'2N/N':>6} | {'Peak KiB':>9}"
-    )
-    print("-" * 86)
-    for name in ordered:
-        _print_compare_row(name, base.rows.get(name), cand.rows.get(name))
-    return 0
-
-
-def _load_matplotlib() -> _PyplotModule:
-    try:
-        mpl = cast(_MatplotlibModule, importlib.import_module("matplotlib"))
-        mpl.use("Agg")
-        return cast(_PyplotModule, importlib.import_module("matplotlib.pyplot"))
-    except ImportError as err:
-        print("matplotlib is required for plotting.", file=sys.stderr)
-        raise SystemExit(1) from err
-
-
-def _plot_bar_panel(
-    ax: _PlotAxes,
-    runs: Sequence[_LoadedReport],
-    scenarios: Sequence[str],
-    metric: Literal["median_ms", "scaling_ratio"],
-) -> None:
-    width = 0.8 / max(1, len(runs))
-    for idx, run in enumerate(runs):
-        xs = [pos + (idx - (len(runs) - 1) / 2.0) * width for pos in range(len(scenarios))]
-        ys = [
-            run.rows[name].median_ms if metric == "median_ms" else run.rows[name].scaling_ratio
-            for name in scenarios
-        ]
-        ax.bar(xs, ys, width=width, label=run.label)
-    ax.set_xticks(range(len(scenarios)))
-    ax.set_xticklabels(scenarios, rotation=30, ha="right")
-    ax.grid(True, axis="y", linestyle=":", alpha=0.6)
-    ax.legend(frameon=True, fontsize=8.5)
-
-
-def plot_reports(args: argparse.Namespace) -> int:
-    """Renders latency and 2N/N scaling comparison bars from saved JSON reports."""
-    plt = _load_matplotlib()
-    runs = [_load_report(Path(path)) for path in args.inputs]
-    common = [name for name in SCENARIO_NAMES if all(name in run.rows for run in runs)]
-    if not common:
-        raise ValueError("no common scenarios across input JSON reports")
-    fig, (ax_ms, ax_ratio) = plt.subplots(1, 2, figsize=(13.5, 5.2), dpi=160)
-    _plot_bar_panel(ax_ms, runs, common, "median_ms")
-    ax_ms.set_title("2N Median Latency (ms, lower is better)")
-    ax_ms.set_ylabel("ms")
-    _plot_bar_panel(ax_ratio, runs, common, "scaling_ratio")
-    ax_ratio.set_title("2N / N Scaling Ratio (lower is better)")
-    ax_ratio.set_ylabel("ratio")
-    fig.suptitle("verification.runtime Benchmark Comparison", fontweight="bold")
-    fig.tight_layout()
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path)
-    print(f"Saved plot to {out_path}")
-    return 0
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    run_p = subparsers.add_parser("run", help="run runtime benchmarks")
-    run_p.add_argument("--label", help="run label (default: <branch>@<sha>)")
-    run_p.add_argument("--out", help="optional path to save JSON report")
-    run_p.add_argument("--scale", type=float, default=1.0, help="size scale multiplier")
-    run_p.add_argument("--trials", type=int, default=7, help="measured trials per scenario")
-    run_p.add_argument("--warmup", type=int, default=2, help="warmup trials per scenario")
-    run_p.add_argument("--scenarios", nargs="+", choices=SCENARIO_NAMES, help="subset of scenarios")
-    run_p.add_argument("--assert-thresholds", action="store_true", help="fail on slow/leaky runs")
-    cmp_p = subparsers.add_parser("compare", help="compare two saved JSON reports")
-    cmp_p.add_argument("baseline", help="baseline JSON report")
-    cmp_p.add_argument("candidate", help="candidate JSON report")
-    plot_p = subparsers.add_parser("plot", help="render comparison bars (requires matplotlib)")
-    plot_p.add_argument("inputs", nargs="+", help="saved JSON report files")
-    plot_p.add_argument("--out", required=True, help="output image path")
-    return parser
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Parses CLI arguments and dispatches to the requested benchmark subcommand."""
-    args = _build_parser().parse_args(argv)
-    if args.command == "run":
-        return run_benchmark(args)
-    if args.command == "compare":
-        return compare_reports(args)
-    return plot_reports(args)
+_cli = BenchmarkCLI(
+    suite="runtime",
+    description=__doc__,
+    scenarios=SCENARIO_NAMES,
+    scenario_width=30,
+    run=run_benchmark,
+)
+compare_reports = _cli.compare_reports
+plot_reports = _cli.plot_reports
+main = _cli.main
 
 
 if __name__ == "__main__":
