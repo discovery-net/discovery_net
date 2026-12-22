@@ -950,6 +950,21 @@ def test_extract_imports_rejects_unsupported_syntax_and_regressions(raw: bytes) 
     assert exc_info.value.cause == "unsupported_import"
 
 
+def test_unclosed_comment_checks_deadline_after_exact_work_batch() -> None:
+    clock = _FakeClock()
+
+    class ExpiringBudget(Budget):
+        def charge(self, work: int) -> None:
+            super().charge(work)
+            if work == 32:
+                clock.advance(2.0)
+
+    budget = ExpiringBudget(Limits.default(seconds=1.0), _clock=clock)
+    with pytest.raises(BudgetExceeded) as exc_info:
+        extract_imports(Source("Main.lean", b"/-" * 32), budget=budget)
+    assert exc_info.value.cause == "deadline"
+
+
 def test_extract_imports_handles_10000_nested_block_comments() -> None:
     depth = 10_000
     raw = (b"/-" * depth) + (b"-/" * depth) + b"\nimport Init.Core\n"

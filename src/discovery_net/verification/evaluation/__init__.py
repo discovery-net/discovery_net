@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import assert_never
 
-from ..budget import Budget
+from ..budget import Budget, WorkTracker
 from ..models import (
     Axiom,
     Claim,
@@ -201,7 +201,7 @@ def _assess_statement(
     root: Ref,
     root_art: Claim | Axiom,
     snapshot: _compiler.ContextSnapshot,
-    work: _solver.WorkTracker,
+    work: WorkTracker,
 ) -> AssessmentResult:
     compiled = _compiler.compile_slice((root,), snapshot, work)
     analysis = _solver.solve(compiled.required, compiled.possible, budget=work.budget, work=work)
@@ -217,7 +217,7 @@ def _assess_statement(
 def _assess_in_snapshot(
     root: Ref,
     snapshot: _compiler.ContextSnapshot,
-    work: _solver.WorkTracker,
+    work: WorkTracker,
 ) -> AssessmentResult:
     root_art = snapshot.by_ref[root]
     root_status = snapshot.status[root]
@@ -256,7 +256,7 @@ def assess(
     """
     budget.charge(1)
     reserve_bytes = _compiler.snapshot_reserve_bytes(request)
-    work = _solver.WorkTracker(budget)
+    work = WorkTracker(budget)
     with budget.reserve(reserve_bytes):
         root, snapshot = _compiler.build_snapshot(request, observations, work)
         return _assess_in_snapshot(root, snapshot, work)

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Final, assert_never
 
+from ..budget import WorkTracker
 from ..models import (
     Artifact,
     Axiom,
@@ -27,7 +28,7 @@ from ..models import (
     Rejected,
     VerificationRequest,
 )
-from ._solver import Program, Rule, WorkTracker
+from ._solver import Program, Rule
 
 _SNAPSHOT_BYTES_PER_ARTIFACT: Final[int] = 256
 _SLICE_BYTES_PER_NODE: Final[int] = 192
