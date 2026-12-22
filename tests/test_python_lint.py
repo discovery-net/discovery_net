@@ -960,3 +960,275 @@ def test_dn019_is_advisory_and_does_not_block_lint(capfd: pytest.CaptureFixture[
     )
     assert lint([path]) == 0
     assert "warning DN019 counts returns a 3-tuple" in capfd.readouterr().out
+
+
+_LEGACY_WITH_DEBT = """\
+def high_complexity(flag: int) -> int:
+    if flag == 1:
+        return 1
+    if flag == 2:
+        return 2
+    if flag == 3:
+        return 3
+    if flag == 4:
+        return 4
+    if flag == 5:
+        return 5
+    if flag == 6:
+        return 6
+    if flag == 7:
+        return 7
+    if flag == 8:
+        return 8
+    if flag == 9:
+        return 9
+    if flag == 10:
+        return 10
+    return 0
+
+
+def legacy_policy_debt(value: int, state: dict[str, int]) -> int:
+    if not isinstance(value, int):
+        raise TypeError("value")
+    state["k"] = 1
+    return value
+
+
+def simple_helper(x: int) -> int:
+    return x + 1
+"""
+
+
+@pytest.mark.usefixtures("checkout")
+def test_diff_mode_enforces_full_checks_on_new_files(capfd: pytest.CaptureFixture[str]) -> None:
+    path = Path("src/new_module.py")
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "def bad(x: int) -> int:\n"
+        "    if not isinstance(x, int):\n"
+        '        raise TypeError("x")\n' + "    if x:\n        return x\n" * 10 + "    return 0\n"
+    )
+    assert lint(python_files("main"), base="main") == 1
+    output = capfd.readouterr().out
+    assert "D100" in output
+    assert "C901" in output
+    assert "DN011" in output
+
+
+@pytest.mark.usefixtures("checkout")
+def test_diff_mode_allows_clean_edit_in_legacy_file_with_untouched_debt(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    path = Path("src/legacy.py")
+    path.parent.mkdir(parents=True)
+    path.write_text(_LEGACY_WITH_DEBT)
+    _git("add", str(path))
+    _git("commit", "-m", "Add legacy file")
+
+    path.write_text(_LEGACY_WITH_DEBT.replace("return x + 1", "return x + 2"))
+    assert lint(python_files("main"), base="main") == 0
+    output = capfd.readouterr().out
+    assert "D100" not in output
+    assert "DN009" not in output
+    assert "DN011" not in output
+    assert "C901" not in output
+
+    # Whole-file audit (explicit path and --all) still reports every pre-existing violation.
+    assert lint([path]) == 1
+    whole_output = capfd.readouterr().out
+    assert "D100" in whole_output
+    assert "DN009" in whole_output
+    assert "DN011" in whole_output
+    assert "C901" in whole_output
+    assert lint(python_files(None)) == 1
+    all_output = capfd.readouterr().out
+    assert "DN011" in all_output
+    assert "C901" in all_output
+
+
+@pytest.mark.usefixtures("checkout")
+@pytest.mark.parametrize(
+    ("replacement", "expected_code"),
+    [
+        (
+            "def simple_helper(x: int) -> int:\n"
+            "    if not isinstance(x, int):\n"
+            '        raise TypeError("x")\n'
+            "    return x + 1",
+            "DN011",
+        ),
+        (
+            "def simple_helper(x: int) -> int:\n"
+            "    state: dict[str, int] = {}\n"
+            '    state["a"] = 1\n'
+            "    return x + 1",
+            "DN009",
+        ),
+        (
+            "def simple_helper(x: int) -> int:\n    import os\n\n    return x + 1",
+            "F401",
+        ),
+    ],
+)
+def test_diff_mode_blocks_newly_introduced_violations(
+    capfd: pytest.CaptureFixture[str],
+    replacement: str,
+    expected_code: str,
+) -> None:
+    path = Path("src/legacy.py")
+    path.parent.mkdir(parents=True)
+    path.write_text(_LEGACY_WITH_DEBT)
+    _git("add", str(path))
+    _git("commit", "-m", "Add legacy file")
+
+    path.write_text(
+        _LEGACY_WITH_DEBT.replace(
+            "def simple_helper(x: int) -> int:\n    return x + 1", replacement
+        )
+    )
+    assert lint(python_files("main"), base="main") == 1
+    assert expected_code in capfd.readouterr().out
+
+
+@pytest.mark.usefixtures("checkout")
+def test_diff_mode_ratchets_function_complexity_without_blocking_neutral_edits(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    path = Path("src/legacy.py")
+    path.parent.mkdir(parents=True)
+    path.write_text(_LEGACY_WITH_DEBT)
+    _git("add", str(path))
+    _git("commit", "-m", "Add legacy file")
+
+    # Neutral edit inside a pre-existing high-complexity function passes.
+    path.write_text(_LEGACY_WITH_DEBT.replace("return 10", "return 100"))
+    assert lint(python_files("main"), base="main") == 0
+    assert "C901" not in capfd.readouterr().out
+
+    # Increasing complexity inside the same function blocks.
+    worsened = _LEGACY_WITH_DEBT.replace(
+        "    return 0\n",
+        "    if flag == 11:\n        return 11\n    return 0\n",
+    )
+    path.write_text(worsened)
+    assert lint(python_files("main"), base="main") == 1
+    assert "C901" in capfd.readouterr().out
+
+
+@pytest.mark.usefixtures("checkout")
+def test_diff_mode_blocks_docstring_deletion(capfd: pytest.CaptureFixture[str]) -> None:
+    doc_path = Path("src/documented.py")
+    doc_path.parent.mkdir(parents=True)
+    doc_path.write_text('"""Module docstring."""\n\nVALUE = 1\n')
+    _git("add", str(doc_path))
+    _git("commit", "-m", "Add documented module")
+
+    doc_path.write_text("VALUE = 1\n")
+    assert lint([doc_path], base="main") == 1
+    assert "D100" in capfd.readouterr().out
+
+
+@pytest.mark.usefixtures("checkout")
+def test_diff_mode_enforces_dn017_ratchet(capfd: pytest.CaptureFixture[str]) -> None:
+    big_path = Path("src/oversized.py")
+    big_path.parent.mkdir(parents=True)
+    base_big = '"""Oversized legacy module."""\n\n' + "".join(f"X{i} = {i}\n" for i in range(505))
+    big_path.write_text(base_big)
+    growing = Path("src/growing.py")
+    base_small = '"""Small."""\n\n' + "".join(f"Y{i} = {i}\n" for i in range(490))
+    growing.write_text(base_small)
+    _git("add", str(big_path), str(growing))
+    _git("commit", "-m", "Add oversized and near-limit modules")
+
+    # Editing an already->500-line file without increasing its line count passes.
+    big_path.write_text(base_big.replace("X0 = 0", "X0 = 99"))
+    assert lint([big_path], base="main") == 0
+    assert "DN017" not in capfd.readouterr().out
+
+    # Growing an already->500-line file emits an advisory DN017 warning (consistent with --all).
+    big_path.write_text(base_big + "EXTRA = 1\n")
+    assert lint([big_path], base="main") == 0
+    assert "warning DN017" in capfd.readouterr().out
+
+    # Crossing >500 lines for the first time and creating a >500-line new file both warn.
+    growing.write_text(base_small + "".join(f"Z{i} = {i}\n" for i in range(15)))
+    assert lint([growing], base="main") == 0
+    assert "warning DN017" in capfd.readouterr().out
+
+    brand_new_big = Path("src/brand_new_big.py")
+    brand_new_big.write_text('"""Too big."""\n\n' + "".join(f"W{i} = {i}\n" for i in range(505)))
+    assert lint([brand_new_big], base="main") == 0
+    assert "warning DN017" in capfd.readouterr().out
+
+
+@pytest.mark.usefixtures("checkout")
+def test_diff_mode_suppresses_untouched_advisory_warnings(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    path = Path("src/advisory.py")
+    path.parent.mkdir(parents=True)
+    long_and_nested = (
+        '"""Advisory legacy."""\n\n\n'
+        "def untouched_long_and_nested(items: list[list[int]]) -> int:\n"
+        "    total = 0\n"
+        "    for group in items:\n"
+        "        for value in group:\n"
+        "            if value > 0:\n"
+        "                total += value\n" + "    total += 0\n" * 36 + "    return total\n\n\n"
+        "def touched(x: int) -> int:\n"
+        "    return x + 1\n"
+    )
+    path.write_text(long_and_nested)
+    _git("add", str(path))
+    _git("commit", "-m", "Add advisory legacy")
+
+    path.write_text(long_and_nested.replace("return x + 1", "return x + 2"))
+    assert lint(python_files("main"), base="main") == 0
+    output = capfd.readouterr().out
+    assert "warning PLR1702" not in output
+    assert "warning DN001" not in output
+    assert "warning Vulture" not in output
+
+
+@pytest.mark.usefixtures("checkout")
+def test_diff_mode_always_blocks_syntax_errors(capfd: pytest.CaptureFixture[str]) -> None:
+    path = Path("src/broken.py")
+    path.parent.mkdir(parents=True)
+    path.write_text('"""Ok."""\n\nVALUE = 1\n')
+    _git("add", str(path))
+    _git("commit", "-m", "Add valid module")
+
+    path.write_text('"""Ok."""\n\ndef broken(:\n')
+    assert lint(python_files("main"), base="main") == 1
+    output = capfd.readouterr().out
+    assert "invalid-syntax" in output or "cannot parse Python source" in output
+
+
+@pytest.mark.usefixtures("checkout")
+def test_diff_mode_catches_new_same_line_same_code_ruff_findings(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    arg_path = Path("src/same_line_arg.py")
+    arg_path.parent.mkdir(parents=True)
+    arg_base = (
+        '"""Unused argument collision."""\n\n\n'
+        "def f(already_unused: int, used_arg: int) -> int:\n"
+        "    return used_arg + 1\n"
+    )
+    arg_path.write_text(arg_base)
+
+    imp_path = Path("src/same_line_import.py")
+    imp_base = '"""Unused import collision."""\n\nimport os, sys\n\nVALUE = sys.version\n'
+    imp_path.write_text(imp_base)
+    _git("add", str(arg_path), str(imp_path))
+    _git("commit", "-m", "Add same-line pre-existing lint debt")
+
+    arg_path.write_text(arg_base.replace("return used_arg + 1", "return 0"))
+    assert lint([arg_path], base="main") == 1
+    arg_out = capfd.readouterr().out
+    assert "ARG001" in arg_out and "used_arg" in arg_out
+
+    imp_path.write_text(imp_base.replace("VALUE = sys.version", 'VALUE = "constant"'))
+    assert lint([imp_path], base="main") == 1
+    imp_out = capfd.readouterr().out
+    assert "F401" in imp_out and "`sys`" in imp_out

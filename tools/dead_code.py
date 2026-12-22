@@ -2,6 +2,7 @@
 
 import ast
 import tokenize
+from collections.abc import Mapping
 from pathlib import Path
 
 from vulture import Vulture  # type: ignore[import-untyped]
@@ -71,7 +72,11 @@ def _members(path: Path) -> dict[tuple[int, str], tuple[str, str]]:
     return members
 
 
-def check_unused(files: list[Path]) -> int:
+def check_unused(
+    files: list[Path],
+    *,
+    allowed_lines: Mapping[Path, frozenset[int]] | None = None,
+) -> int:
     """Scan selected files together. Only a failure of the analysis blocks lint."""
     selected = {path.resolve(): path for path in files}
     analyzer = Vulture(ignore_decorators=_REGISTERED)
@@ -83,6 +88,12 @@ def check_unused(files: list[Path]) -> int:
     for item in analyzer.get_unused_code(min_confidence=60):
         path = selected.get(item.filename)
         if path is None:
+            continue
+        if (
+            allowed_lines is not None
+            and path in allowed_lines
+            and item.first_lineno not in allowed_lines[path]
+        ):
             continue
         if item.typ == "variable" and path not in members:
             members[path] = _members(path)
