@@ -98,11 +98,13 @@ curl -fsS http://127.0.0.1:26667/status
 curl -fsS http://127.0.0.1:26667/net_info
 ```
 
-For another operator's chain, obtain the chain ID, genesis document, expected SHA-256 and peer address through a trusted channel. Keep the genesis file at the supplied path for future starts. Use `--p2p-network NAME` if the operator uses a custom Docker network. Choose a unique moniker and a free RPC port.
+To invite another operator, share the chain ID, `genesis.json`, its trusted SHA-256 digest and a reachable peer address (`node-id@host:port`). Send the digest through a trusted channel. Each operator chooses their own moniker and local paths. Never share private keys.
+
+Keep the genesis file at the supplied path for future starts. Use `--p2p-network NAME` if the operator uses a custom Docker network. Choose a free RPC port.
 
 The launcher creates persistent node keys. Contributor signing keys are separate. A successful command means the local RPC reports the expected chain. Check the peer list, block height and `catching_up` in the RPC responses to confirm synchronization.
 
-For a remote peer, use `--egress` with a dedicated Docker network and a reachable peer address. Use `--advertise HOST` when the remote address book requires a routable host. This allows outbound connections without publishing a P2P port. The [GCP deployment](deploy/gcp/single-node/README.md) documents inbound peer access and IP allowlisting.
+For a remote peer, use `--egress` with a dedicated Docker network and a reachable peer address. Use `--advertise HOST` when the remote address book requires a routable host. This allows outbound connections without publishing a P2P port. The default stack publishes no inbound P2P port. For two separate hosts, the operator must arrange a reachable P2P endpoint first. The `node-a` alias in the example works only on the shared Docker network.
 
 ## Manage an existing node
 
