@@ -9,10 +9,11 @@ from pydantic import ValidationError
 
 from discovery_net.seeding import discover_seed_catalog
 from discovery_net.setup.intent import (
+    STATEMENTS_CLI_CHOICES,
+    TAXONOMY_OPTIONS,
     SeedIntent,
     intent_from_cli,
     intent_to_cli_flags,
-    resolve_explicit_packs,
     resolve_seed_intent,
     split_license_badges,
 )
@@ -26,8 +27,9 @@ def test_intent_validation_and_cli_roundtrip() -> None:
     with pytest.raises(ValidationError, match="include_formal_conjectures=True"):
         SeedIntent(include_arxiv_statements=True)
 
-    for tax in ("none", "arxiv", "msc2020-l1", "msc2020-l2", "msc2020-l3"):
-        for stmt in ("none", "fc", "fc+sa", "fc+arxiv", "all"):
+    assert STATEMENTS_CLI_CHOICES == ("none", "fc", "fc+sa", "fc+arxiv", "all")
+    for tax in tuple(opt.cli_value for opt in TAXONOMY_OPTIONS):
+        for stmt in STATEMENTS_CLI_CHOICES:
             intent = intent_from_cli(taxonomy=tax, statements=stmt)
             assert intent_to_cli_flags(intent) == (tax, stmt)
 
@@ -60,6 +62,9 @@ def test_resolve_seed_intent_auto_links_matching_mappings_only() -> None:
     assert msc_fc.statement_count == 1844
     assert msc_fc.edge_count == 534 + 2366
 
+
+def test_resolve_seed_intent_cc_by_sa_and_full_all_warnings() -> None:
+    catalog = discover_seed_catalog(_PACKS_ROOT)
     msc_fc_sa = resolve_seed_intent(
         SeedIntent(
             taxonomy="msc2020_l2",
@@ -78,9 +83,6 @@ def test_resolve_seed_intent_auto_links_matching_mappings_only() -> None:
         "CC-BY-NC-SA-4.0",
     )
 
-
-def test_resolve_seed_intent_full_all_and_warnings() -> None:
-    catalog = discover_seed_catalog(_PACKS_ROOT)
     full = resolve_seed_intent(
         SeedIntent(
             taxonomy="msc2020_l3",
@@ -97,11 +99,7 @@ def test_resolve_seed_intent_full_all_and_warnings() -> None:
     }
     assert any("6,100 topics" in w for w in full.warnings)
     assert any("per-paper terms" in w for w in full.warnings)
-
-    explicit = resolve_explicit_packs(("formal-conjectures-arxiv",), catalog)
-    assert explicit.pack_ids == ("formal-conjectures-arxiv",)
-    assert explicit.statement_count == 2
-    assert explicit.missing_or_broken == ()
+    assert not hasattr(full, "node_count")
 
 
 def test_resolve_seed_intent_reports_missing_or_broken_separately(tmp_path: Path) -> None:

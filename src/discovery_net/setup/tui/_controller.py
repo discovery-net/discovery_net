@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
+
+from pydantic import ValidationError
 
 from discovery_net.seeding import SeedCatalog, discover_seed_catalog
 from discovery_net.setup.intent import (
@@ -11,20 +14,24 @@ from discovery_net.setup.intent import (
     ResolvedSeedPlan,
     SeedIntent,
     TaxonomyChoice,
-    resolve_explicit_packs,
     resolve_seed_intent,
 )
-from discovery_net.setup.preflight import EnvironmentReport, find_available_port
-from discovery_net.setup.seeding_targets import load_ed25519_private_key
+from discovery_net.setup.preflight import (
+    EnvironmentReport,
+    docker_unavailability_reasons,
+    find_available_port,
+)
+from discovery_net.setup.runner import dir_is_non_empty
 from discovery_net.setup.spec import (
     ChainSetupSpec,
     DockerLocalnetBackend,
     InspectorSpec,
     KeyPolicy,
     SeedingSpec,
-    validate_chain_id_text,
-    validate_moniker_text,
 )
+from discovery_net.wire.keys import load_ed25519_private_key
+
+KEY_POLICIES: Final[tuple[KeyPolicy, ...]] = (KeyPolicy.EPHEMERAL, KeyPolicy.EXISTING)
 
 
 @dataclass(slots=True)
@@ -44,13 +51,18 @@ class TuiState:
     catalog: SeedCatalog
     cwd: Path
     spec: ChainSetupSpec
-    intent: SeedIntent
     plan: ResolvedSeedPlan
     custom_mode: bool
     reuse_existing: bool
     license_confirm: LicenseConfirmState
     active_step: str
     compose_file: Path | None
+    recheck_error: str | None = None
+
+    @property
+    def intent(self) -> SeedIntent:
+        """Return the single source-of-truth seeding intent from ``spec.seeding``."""
+        return self.spec.seeding.intent
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -62,7 +74,6 @@ class RuntimeFormValues:
     raw_dir: str
     rpc_text: str
     insp_text: str
-    insp_enabled: bool
     key_policy: KeyPolicy
     raw_key: str
 
@@ -70,41 +81,34 @@ class RuntimeFormValues:
 def build_initial_state(
     env: EnvironmentReport,
     *,
-    catalog: SeedCatalog | None,
     cwd: Path | None,
     initial_spec: ChainSetupSpec | None,
     compose_file: Path | None,
 ) -> TuiState:
-    """Initialize ``TuiState`` from environment probe and optional seed/config overrides."""
+    """Initialize ``TuiState`` from environment probe and optional config overrides."""
     base_cwd = (cwd or Path.cwd()).resolve()
-    resolved_catalog = catalog if catalog is not None else _load_catalog(env)
+    packs_dir = (
+        initial_spec.seeding.packs_dir
+        if initial_spec is not None and initial_spec.seeding.packs_dir is not None
+        else env.packs_dir
+    )
+    resolved_catalog = _load_catalog(packs_dir)
     spec = initial_spec if initial_spec is not None else _default_spec(env, base_cwd)
-    if spec.seeding.intent is None and spec.seeding.pack_ids:
-        intent = SeedIntent()
-        plan = resolve_explicit_packs(spec.seeding.pack_ids, resolved_catalog)
-        preserved_packs = plan.pack_ids or spec.seeding.pack_ids
-        seeding_update: dict[str, object] = {
-            "packs_dir": resolved_catalog.packs_root if preserved_packs else env.packs_dir,
-            "intent": None,
-            "pack_ids": preserved_packs,
-        }
-    else:
-        intent = spec.seeding.intent if spec.seeding.intent is not None else SeedIntent()
-        plan = resolve_seed_intent(intent, resolved_catalog)
-        seeding_update = {
-            "packs_dir": resolved_catalog.packs_root if plan.pack_ids else env.packs_dir,
-            "intent": intent,
-            "pack_ids": plan.pack_ids,
-        }
+    intent = spec.seeding.intent
+    plan = resolve_seed_intent(intent, resolved_catalog)
+    resolved_packs_dir = resolved_catalog.packs_root if plan.pack_ids else packs_dir
     resolved_spec = spec.model_copy(
-        update={"seeding": spec.seeding.model_copy(update=seeding_update)}
+        update={
+            "seeding": spec.seeding.model_copy(
+                update={"packs_dir": resolved_packs_dir, "intent": intent}
+            )
+        }
     )
     return TuiState(
         env=env,
         catalog=resolved_catalog,
         cwd=base_cwd,
         spec=resolved_spec,
-        intent=intent,
         plan=plan,
         custom_mode=False,
         reuse_existing=False,
@@ -122,7 +126,7 @@ def apply_intent_change(
     include_cc_by_sa: bool | None = None,
     include_arxiv_statements: bool | None = None,
 ) -> bool:
-    """Update ``state.intent``, recompute ``state.plan``, and return if license checkbox reset."""
+    """Update ``state.spec.seeding.intent``, recompute ``state.plan``, and return if reset."""
     cur = state.intent
     new_intent = SeedIntent(
         taxonomy=cur.taxonomy if taxonomy is None else taxonomy,
@@ -139,7 +143,7 @@ def apply_intent_change(
         ),
     )
     new_plan = resolve_seed_intent(new_intent, state.catalog)
-    state.intent, state.plan = new_intent, new_plan
+    state.plan = new_plan
     new_packs = frozenset(p.pack_id for p in new_plan.non_cc0_packs)
     still_confirmed = frozenset(new_plan.non_cc0_licenses).issubset(
         state.license_confirm.licenses
@@ -148,78 +152,51 @@ def apply_intent_change(
     if reset_confirm:
         state.license_confirm.confirmed = False
     packs_dir = state.catalog.packs_root if new_plan.pack_ids else state.env.packs_dir
-    seeding = state.spec.seeding.model_copy(
-        update={"packs_dir": packs_dir, "intent": new_intent, "pack_ids": new_plan.pack_ids}
-    )
+    seeding = state.spec.seeding.model_copy(update={"packs_dir": packs_dir, "intent": new_intent})
     state.spec = state.spec.model_copy(update={"seeding": seeding})
     return reset_confirm
 
 
 def apply_runtime_form(state: TuiState, form: RuntimeFormValues) -> str | None:
     """Validate and apply Step 4 Runtime fields, returning an error string if invalid."""
-    error = validate_runtime_form(form)
-    if error is not None:
-        return error
-    key_path = (
-        Path(form.raw_key).expanduser().resolve() if form.key_policy is KeyPolicy.EXISTING else None
-    )
-    state.spec = ChainSetupSpec(
-        chain_id=form.chain_id,
-        moniker=form.moniker,
-        data_dir=Path(form.raw_dir).expanduser().resolve(),
-        backend=DockerLocalnetBackend(
-            image=state.spec.backend.image,
-            p2p_network=state.spec.backend.p2p_network,
-            rpc_port=int(form.rpc_text),
-            egress=state.spec.backend.egress,
-        ),
-        seeding=SeedingSpec(
-            packs_dir=state.spec.seeding.packs_dir,
-            intent=state.spec.seeding.intent,
-            pack_ids=state.spec.seeding.pack_ids,
-            key_policy=form.key_policy,
-            private_key_path=key_path,
-        ),
-        inspector=InspectorSpec(
-            enabled=form.insp_enabled,
-            listen_host=state.spec.inspector.listen_host,
-            listen_port=int(form.insp_text),
-        ),
-    )
-    return None
-
-
-def validate_runtime_form(form: RuntimeFormValues) -> str | None:
-    """Validate chain ID, moniker, data dir, ports, and upfront EXISTING PEM key hygiene."""
-    for err in (validate_chain_id_text(form.chain_id), validate_moniker_text(form.moniker)):
-        if err is not None:
-            return err
     if not form.raw_dir or "\x00" in form.raw_dir:
         return "Data directory must be non-blank."
-    if not form.rpc_text.isdigit() or not (1 <= int(form.rpc_text) <= 65535):
+    if not _is_valid_port(form.rpc_text):
         return "RPC port must be an integer between 1 and 65535."
-    if not form.insp_text.isdigit() or not (1 <= int(form.insp_text) <= 65535):
+    if not _is_valid_port(form.insp_text):
         return "Inspector port must be an integer between 1 and 65535."
+    key_path: Path | None = None
     if form.key_policy is KeyPolicy.EXISTING:
-        return _validate_existing_pem(form.raw_key)
+        pem_err = _validate_existing_pem(form.raw_key)
+        if pem_err is not None:
+            return pem_err
+        key_path = Path(form.raw_key).expanduser().resolve()
+    try:
+        state.spec = ChainSetupSpec(
+            chain_id=form.chain_id,
+            moniker=form.moniker,
+            data_dir=Path(form.raw_dir).expanduser().resolve(),
+            backend=DockerLocalnetBackend(rpc_port=int(form.rpc_text)),
+            seeding=SeedingSpec(
+                packs_dir=state.spec.seeding.packs_dir,
+                intent=state.intent,
+                key_policy=form.key_policy,
+                private_key_path=key_path,
+            ),
+            inspector=InspectorSpec(
+                listen_host=state.spec.inspector.listen_host,
+                listen_port=int(form.insp_text),
+            ),
+        )
+    except ValidationError as error:
+        first = error.errors()[0]
+        return str(first.get("msg", error)).removeprefix("Value error, ")
     return None
 
 
 def is_docker_ready(env: EnvironmentReport, compose_file: Path | None) -> bool:
     """Return ``True`` when Docker daemon, Compose v2, and ``compose.yaml`` are ready."""
-    return env.docker.available and env.docker_compose.available and compose_file is not None
-
-
-def dir_is_non_empty(path: Path) -> bool:
-    """Return ``True`` when ``path`` exists on disk and contains at least one entry."""
-    if not path.exists():
-        return False
-    if not path.is_dir():
-        return True
-    try:
-        return next(path.iterdir(), None) is not None
-    except OSError:
-        return True
+    return not docker_unavailability_reasons(env, compose_file=compose_file)
 
 
 def can_save_dry_run(state: TuiState) -> bool:
@@ -274,10 +251,14 @@ def taxonomy_description(choice: TaxonomyChoice) -> str:
     return next(opt.description for opt in TAXONOMY_OPTIONS if opt.choice == choice)
 
 
-def _load_catalog(env: EnvironmentReport) -> SeedCatalog:
-    if env.packs_dir is None:
+def _is_valid_port(raw: str) -> bool:
+    return raw.isdigit() and 1 <= int(raw) <= 65535
+
+
+def _load_catalog(packs_dir: Path | None) -> SeedCatalog:
+    if packs_dir is None:
         return SeedCatalog(packs_root=Path("seed/packs"), packs=())
-    return discover_seed_catalog(env.packs_dir)
+    return discover_seed_catalog(packs_dir)
 
 
 def _default_spec(env: EnvironmentReport, cwd: Path) -> ChainSetupSpec:

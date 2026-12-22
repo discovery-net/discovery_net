@@ -11,37 +11,26 @@ from textual.widgets import Button, Checkbox, Input, RadioButton, RadioSet, Stat
 
 from discovery_net.seeding import SeedPackSummary
 from discovery_net.setup.intent import (
-    LICENSE_INFO,
     TAXONOMY_OPTIONS,
     ResolvedSeedPlan,
     SeedIntent,
-    split_license_badges,
     taxonomy_label,
 )
 from discovery_net.setup.preflight import EnvironmentReport, docker_unavailability_reasons
 from discovery_net.setup.spec import ChainSetupSpec, KeyPolicy, format_replay_command
 
 
-def compose_mode_step(*, docker_ready: bool, custom_mode: bool = False) -> ComposeResult:
+def compose_mode_step(*, custom_mode: bool = False) -> ComposeResult:
     """Build Step 1: Setup Mode card (QuickStart vs Custom)."""
-    nav_buttons: list[Button | Static] = []
-    if not docker_ready:
-        nav_buttons.append(Button("Try Demo Inspector", id="btn-demo"))
-    nav_buttons.extend(
-        (
-            Static("", classes="nav-spacer"),
-            Button("Quit", id="btn-quit-mode"),
-            Button("Next →", id="btn-next-mode", classes="primary-btn"),
-        )
-    )
     with Vertical(id="mode", classes="step-card"):
-        yield from _compose_mode_scroll(docker_ready=docker_ready, custom_mode=custom_mode)
+        yield from _compose_mode_scroll(custom_mode=custom_mode)
         with Horizontal(classes="nav-bar"):
-            yield from nav_buttons
+            yield Static("", classes="nav-spacer")
+            yield Button("Quit", id="btn-quit-mode")
+            yield Button("Next →", id="btn-next-mode", classes="primary-btn")
 
 
-def _compose_mode_scroll(*, docker_ready: bool, custom_mode: bool) -> ComposeResult:
-    del docker_ready
+def _compose_mode_scroll(*, custom_mode: bool) -> ComposeResult:
     with VerticalScroll(classes="step-scroll"):
         yield Static("STEP 1 · SETUP MODE", id="kicker-mode", classes="step-kicker")
         yield Static("Choose how you want to configure your chain", classes="step-title")
@@ -58,7 +47,7 @@ def _compose_mode_scroll(*, docker_ready: bool, custom_mode: bool) -> ComposeRes
                 id="rb-mode-quickstart",
             )
             yield RadioButton(
-                "Custom setup  (chain name, folder, ports, key policy & inspector)",
+                "Custom setup  (chain name, folder, ports & key policy)",
                 value=custom_mode,
                 id="rb-mode-custom",
             )
@@ -172,20 +161,12 @@ def _compose_runtime_fields(initial: ChainSetupSpec) -> ComposeResult:
         with Vertical(classes="half-col"):
             yield Static("Web Inspector port", classes="field-label")
             yield Input(value=str(initial.inspector.listen_port), id="in-inspector-port")
-    with Horizontal(classes="switch-row"):
-        yield Switch(value=initial.inspector.enabled, id="sw-inspector")
-        yield Static("[bold]Enable local Web Inspector[/]", classes="switch-label")
     yield Static("Seeding signing key policy", classes="field-label")
     with RadioSet(id="key-policy-radio"):
         yield RadioButton(
             "Ephemeral key (recommended — generated in memory, discarded)",
             value=(initial.seeding.key_policy is KeyPolicy.EPHEMERAL),
             id="rb-key-ephemeral",
-        )
-        yield RadioButton(
-            "Generate & save key (<data_dir>/keys/seeder.pem, chmod 600)",
-            value=(initial.seeding.key_policy is KeyPolicy.GENERATE),
-            id="rb-key-generate",
         )
         yield RadioButton(
             "Existing Ed25519 PEM key file (validated upfront: O_NOFOLLOW, chmod 600)",
@@ -262,33 +243,17 @@ def render_docker_blocker_text(
     step_one: bool = False,
 ) -> str:
     """Format actionable Docker/Compose/compose.yaml diagnostics for Step 1 or Review."""
-    reasons = docker_unavailability_reasons(env, compose_file)
+    reasons = docker_unavailability_reasons(env, compose_file=compose_file)
     if not reasons:
         return ""
     lines = [*(f"▲ {escape(reason)}" for reason in reasons)]
     hint = (
         "You can still click Save Config at the end to save chain-setup.json, "
-        "or try the demo Inspector."
+        "or run `discovery-inspector --demo` to explore a sample graph."
         if step_one
         else "You can also click Save Config to save chain-setup.json and launch later."
     )
     lines.append(f"[#a2b1c8]{hint}[/]")
-    return "\n".join(lines)
-
-
-def render_license_review_summary(plan: ResolvedSeedPlan) -> str:
-    """Render plain-English bullet summaries for every non-CC0 SPDX license in ``plan``."""
-    if not plan.has_non_cc0_licenses:
-        return "[#50d7b7]✓ No non-CC0 licenses are required for your current selection.[/]"
-    lines: list[str] = []
-    for spdx in split_license_badges(plan.non_cc0_licenses):
-        info = LICENSE_INFO.get(spdx)
-        if info is not None:
-            lines.append(
-                f"[bold {info.color}]◆ {escape(spdx)}[/]  [#f0f4fe]{escape(info.summary)}[/]"
-            )
-        else:
-            lines.append(f"[bold #ffc16d]◆ {escape(spdx)}[/]")
     return "\n".join(lines)
 
 
@@ -299,13 +264,21 @@ def render_verbatim_notices(plan: ResolvedSeedPlan) -> str:
     blocks: list[str] = []
     for pack in plan.non_cc0_packs:
         license_loc = _short_license_path(pack)
-        notice = pack.read_notice() or "(no NOTICE file present)"
+        notice = _read_pack_notice(pack)
         blocks.append(
             f"[bold #90b6ff]■ {escape(pack.license)}[/]  [#a2b1c8]({escape(license_loc)})[/]\n"
             f"[#f0f4fe]{escape(notice)}[/]"
         )
     divider = f"\n\n[#26354a]{'─' * 48}[/]\n\n"
     return divider.join(blocks)
+
+
+def _read_pack_notice(pack: SeedPackSummary) -> str:
+    try:
+        raw_notice = pack.read_notice()
+    except OSError as error:
+        return f"(unable to read NOTICE file: {error})"
+    return raw_notice or "(no NOTICE file present)"
 
 
 def _short_license_path(pack: SeedPackSummary) -> str:
@@ -319,51 +292,37 @@ def _short_license_path(pack: SeedPackSummary) -> str:
 
 
 def render_review_summary(
-    spec: ChainSetupSpec,
-    intent: SeedIntent,
-    plan: ResolvedSeedPlan,
-    *,
-    reuse_existing: bool,
+    spec: ChainSetupSpec, intent: SeedIntent, plan: ResolvedSeedPlan, *, reuse_existing: bool
 ) -> str:
     """Render the final Review & Launch summary card with non-clobbering replay command."""
-    cfg_path = spec.data_dir.resolve() / "chain-setup.json"
+    data_dir = spec.data_dir.resolve()
+    cfg_path = data_dir / "chain-setup.json"
     replay = format_replay_command(
         spec,
         config_path=cfg_path,
         required_licenses=plan.non_cc0_licenses,
         reuse_existing=reuse_existing,
     )
-    insp_text = (
-        f"http://{spec.inspector.listen_host}:{spec.inspector.listen_port}"
-        if spec.inspector.enabled
-        else "disabled"
-    )
+    insp_text = f"http://{spec.inspector.listen_host}:{spec.inspector.listen_port}"
     reuse_tag = "  [#ffc16d](reuse existing)[/]" if reuse_existing else ""
     key_text = (
         f"existing ({spec.seeding.private_key_path})"
         if spec.seeding.key_policy is KeyPolicy.EXISTING
         else spec.seeding.key_policy.value
     )
-    org_text = (
-        taxonomy_label(intent.taxonomy)
-        if spec.seeding.intent is not None
-        else f"Explicit packs ({len(plan.pack_ids)})"
-    )
-    data_dir_str = escape(str(spec.data_dir.resolve()))
-    cfg_str = escape(str(cfg_path))
     return "\n".join(
         (
             f"[#a2b1c8]Chain ID:[/]      [bold #f0f4fe]{escape(spec.chain_id)}[/]  "
             f"[#a2b1c8]Moniker:[/] [#f0f4fe]{escape(spec.moniker)}[/]",
-            f"[#a2b1c8]Data folder:[/]   [#f0f4fe]{data_dir_str}[/]{reuse_tag}",
+            f"[#a2b1c8]Data folder:[/]   [#f0f4fe]{escape(str(data_dir))}[/]{reuse_tag}",
             f"[#a2b1c8]CometBFT RPC:[/]  [#90b6ff]http://127.0.0.1:{spec.backend.rpc_port}[/]   "
             f"[#a2b1c8]Inspector:[/] [#50d7b7]{escape(insp_text)}[/]",
-            f"[#a2b1c8]Organization:[/]  [#f0f4fe]{escape(org_text)}[/]",
+            f"[#a2b1c8]Organization:[/]  [#f0f4fe]{escape(taxonomy_label(intent.taxonomy))}[/]",
             f"[#a2b1c8]Graph totals:[/]  [#90b6ff]{plan.area_count:,} areas[/] · "
             f"[#50d7b7]{plan.statement_count:,} statements[/] · "
             f"[#6fd3e6]{plan.edge_count:,} edges[/]",
             f"[#a2b1c8]Signing key:[/]   [#f0f4fe]{escape(key_text)}[/]",
-            f"[#a2b1c8]Config output:[/] [#f0f4fe]{cfg_str}[/] "
+            f"[#a2b1c8]Config output:[/] [#f0f4fe]{escape(str(cfg_path))}[/] "
             "[#a2b1c8](written on launch/save)[/]",
             "",
             "[#a2b1c8]Non-clobbering replay command:[/]",

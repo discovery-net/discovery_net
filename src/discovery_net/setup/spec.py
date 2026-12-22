@@ -1,7 +1,7 @@
-"""Versioned configuration schema, JSON/TOML I/O, and replay formatting for ``discovery-net init``.
+"""Versioned configuration schema, JSON I/O, and replay formatting for ``discovery-net init``.
 
-All models are frozen with ``extra="forbid"``. ``SeedingSpec`` intentionally
-omits ``accepted_licenses`` and private key material so saved configuration
+All models are frozen with ``extra="forbid"``. ``SeedingSpec`` is intent-only
+and omits ``accepted_licenses`` and private key material so saved configuration
 files can never silently accept non-CC0 licenses or leak credentials.
 """
 
@@ -11,9 +11,9 @@ import hashlib
 import json
 import re
 import shlex
-import tomllib
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Final, Literal, Self
 
@@ -26,46 +26,24 @@ from pydantic import (
     model_validator,
 )
 
+from discovery_net.seeding import PUBLIC_DOMAIN_LICENSE
 from discovery_net.setup.intent import SeedIntent, intent_to_cli_flags
 
 MAX_CHAIN_ID_CHARACTERS: Final[int] = 50
 MAX_MONIKER_CHARACTERS: Final[int] = 63
-_PUBLIC_DOMAIN_LICENSE: Final[str] = "CC0-1.0"
 _SAFE_IDENTIFIER_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DOCKER_SLUG_STRIP_RE: Final = re.compile(r"[^a-z0-9-]+")
 _NO_WHITESPACE_RE: Final = re.compile(r"^\S+$")
 
 
-def _validate_chain_id(value: str) -> str:
-    if len(value) > MAX_CHAIN_ID_CHARACTERS:
-        raise ValueError(f"chain_id must not exceed {MAX_CHAIN_ID_CHARACTERS} characters")
+def _validate_identifier(value: str, *, field_name: str, max_chars: int) -> str:
+    if len(value) > max_chars:
+        raise ValueError(f"{field_name} must not exceed {max_chars} characters")
     if _SAFE_IDENTIFIER_RE.fullmatch(value) is None:
         raise ValueError(
-            "chain_id must start with a letter/digit and contain only "
+            f"{field_name} must start with a letter/digit and contain only "
             "letters, digits, '.', '_', '-'"
         )
-    return value
-
-
-def _validate_moniker(value: str) -> str:
-    if len(value) > MAX_MONIKER_CHARACTERS:
-        raise ValueError(f"moniker must not exceed {MAX_MONIKER_CHARACTERS} characters")
-    if _SAFE_IDENTIFIER_RE.fullmatch(value) is None:
-        raise ValueError(
-            "moniker must start with a letter/digit and contain only letters, digits, '.', '_', '-'"
-        )
-    return value
-
-
-def _validate_p2p_network(value: str | None) -> str | None:
-    if value is None:
-        return None
-    if (
-        not value
-        or len(value) > MAX_MONIKER_CHARACTERS
-        or _SAFE_IDENTIFIER_RE.fullmatch(value) is None
-    ):
-        raise ValueError("p2p_network must be a safe Docker network name (<= 63 chars)")
     return value
 
 
@@ -80,34 +58,37 @@ def _validate_optional_path(value: Path | None) -> Path | None:
     return None if value is None else _validate_path_value(value)
 
 
-def _validate_pack_id(value: str) -> str:
-    if (
-        not value
-        or Path(value).name != value
-        or value in {".", ".."}
-        or "/" in value
-        or "\\" in value
-    ):
-        raise ValueError(f"invalid seed pack_id: {value!r}")
-    return value
-
-
 type NonBlankStr = Annotated[str, StringConstraints(pattern=r"\S")]
 type NoSpaceStr = Annotated[str, StringConstraints(pattern=_NO_WHITESPACE_RE.pattern)]
-type ChainIdStr = Annotated[NonBlankStr, AfterValidator(_validate_chain_id)]
-type MonikerStr = Annotated[NonBlankStr, AfterValidator(_validate_moniker)]
-type PackIdStr = Annotated[NonBlankStr, AfterValidator(_validate_pack_id)]
+type ChainIdStr = Annotated[
+    NonBlankStr,
+    AfterValidator(
+        partial(
+            _validate_identifier,
+            field_name="chain_id",
+            max_chars=MAX_CHAIN_ID_CHARACTERS,
+        )
+    ),
+]
+type MonikerStr = Annotated[
+    NonBlankStr,
+    AfterValidator(
+        partial(
+            _validate_identifier,
+            field_name="moniker",
+            max_chars=MAX_MONIKER_CHARACTERS,
+        )
+    ),
+]
 type StrictPort = Annotated[int, Field(strict=True, ge=1, le=65535)]
 type SafePath = Annotated[Path, AfterValidator(_validate_path_value)]
 type OptionalSafePath = Annotated[Path | None, AfterValidator(_validate_optional_path)]
-type OptionalNetworkStr = Annotated[str | None, AfterValidator(_validate_p2p_network)]
 
 
 class KeyPolicy(StrEnum):
     """How ``discovery-net init`` obtains the Ed25519 key used to sign seed transactions."""
 
     EPHEMERAL = "ephemeral"
-    GENERATE = "generate"
     EXISTING = "existing"
 
 
@@ -119,25 +100,19 @@ class DockerLocalnetBackend(_SetupModel):
     """Docker Compose single-validator localnet backend settings."""
 
     kind: Literal["docker-localnet"] = "docker-localnet"
-    image: NoSpaceStr = "discovery-net-node:local"
-    p2p_network: OptionalNetworkStr = None
     rpc_port: StrictPort = 26657
-    egress: bool = False
 
 
 class SeedingSpec(_SetupModel):
-    """Opt-in seed intent / pack selection and key policy (never persists license acceptances)."""
+    """Opt-in seed intent and key policy (never persists license acceptances)."""
 
     packs_dir: OptionalSafePath = None
-    intent: SeedIntent | None = None
-    pack_ids: tuple[PackIdStr, ...] = ()
+    intent: SeedIntent = Field(default_factory=SeedIntent)
     key_policy: KeyPolicy = KeyPolicy.EPHEMERAL
     private_key_path: OptionalSafePath = None
 
     @model_validator(mode="after")
     def _validate_coherence(self) -> Self:
-        if len(set(self.pack_ids)) != len(self.pack_ids):
-            raise ValueError("pack_ids must not contain duplicates")
         if self.key_policy is KeyPolicy.EXISTING and self.private_key_path is None:
             raise ValueError("private_key_path is required when key_policy is 'existing'")
         if self.key_policy is not KeyPolicy.EXISTING and self.private_key_path is not None:
@@ -148,10 +123,8 @@ class SeedingSpec(_SetupModel):
 class InspectorSpec(_SetupModel):
     """Read-only local Web Inspector binding preferences."""
 
-    enabled: bool = True
     listen_host: NoSpaceStr = "127.0.0.1"
     listen_port: StrictPort = 8765
-    open_browser: bool = False
 
 
 class ChainSetupSpec(_SetupModel):
@@ -164,24 +137,6 @@ class ChainSetupSpec(_SetupModel):
     backend: DockerLocalnetBackend = Field(default_factory=DockerLocalnetBackend)
     seeding: SeedingSpec = Field(default_factory=SeedingSpec)
     inspector: InspectorSpec = Field(default_factory=InspectorSpec)
-
-
-def validate_chain_id_text(value: str) -> str | None:
-    """Return a validation error message for ``chain_id``, or ``None`` when valid."""
-    try:
-        _validate_chain_id(value.strip())
-    except ValueError as error:
-        return str(error)
-    return None
-
-
-def validate_moniker_text(value: str) -> str | None:
-    """Return a validation error message for ``moniker``, or ``None`` when valid."""
-    try:
-        _validate_moniker(value.strip())
-    except ValueError as error:
-        return str(error)
-    return None
 
 
 def safe_docker_slug(value: str) -> str:
@@ -224,19 +179,15 @@ def write_setup_spec(spec: ChainSetupSpec, path: Path) -> Path:
 
 
 def load_setup_spec(path: Path) -> ChainSetupSpec:
-    """Load and validate a ``ChainSetupSpec`` from JSON (or TOML via stdlib ``tomllib``)."""
-    raw_text = path.read_text(encoding="utf-8")
-    if path.suffix.lower() == ".toml":
-        decoded: object = tomllib.loads(raw_text)
-    else:
-        decoded = json.loads(raw_text)
+    """Load and validate a ``ChainSetupSpec`` from a UTF-8 JSON file."""
+    decoded: object = json.loads(path.read_text(encoding="utf-8"))
     return _validate_raw_spec(decoded)
 
 
 # lint-reason: untrusted config file deserialization boundary
 def _validate_raw_spec(decoded: object) -> ChainSetupSpec:
     if not isinstance(decoded, Mapping):
-        raise ValueError("chain setup config must be a JSON object or TOML table")
+        raise ValueError("chain setup config must be a JSON object")
     version = decoded.get("schema_version", 1)
     if isinstance(version, bool) or version != 1:
         raise ValueError(f"unsupported chain setup schema_version: {version!r} (supported: 1)")
@@ -261,22 +212,28 @@ def format_replay_command(
         argv.append("--reuse-existing")
     else:
         argv.extend(
-            ("--data-dir", f"{spec.data_dir.resolve()}-copy", "--chain-id", f"{spec.chain_id}-2")
+            (
+                "--data-dir",
+                f"{spec.data_dir.resolve()}-copy",
+                "--chain-id",
+                _replay_chain_id(spec.chain_id),
+            )
         )
-    if spec.seeding.intent is not None:
-        tax_cli, stmt_cli = intent_to_cli_flags(spec.seeding.intent)
-        if tax_cli != "none":
-            argv.extend(("--taxonomy", tax_cli))
-        if stmt_cli != "none":
-            argv.extend(("--statements", stmt_cli))
-    elif spec.seeding.pack_ids:
-        for pid in spec.seeding.pack_ids:
-            argv.extend(("--pack", pid))
+    tax_cli, stmt_cli = intent_to_cli_flags(spec.seeding.intent)
+    if tax_cli != "none":
+        argv.extend(("--taxonomy", tax_cli))
+    if stmt_cli != "none":
+        argv.extend(("--statements", stmt_cli))
     for lic in dict.fromkeys(required_licenses):
-        if lic and lic != _PUBLIC_DOMAIN_LICENSE:
+        if lic and lic != PUBLIC_DOMAIN_LICENSE:
             argv.extend(("--accept-license", lic))
     argv.append("--yes")
     return shlex.join(argv)
+
+
+def _replay_chain_id(chain_id: str) -> str:
+    prefix = chain_id[: MAX_CHAIN_ID_CHARACTERS - 2].rstrip("._-") or "chain"
+    return f"{prefix}-2"
 
 
 def format_seed_resume_command(
@@ -297,7 +254,7 @@ def format_seed_resume_command(
         str(ledger_path),
     ]
     for lic in dict.fromkeys(required_licenses):
-        if lic and lic != _PUBLIC_DOMAIN_LICENSE:
+        if lic and lic != PUBLIC_DOMAIN_LICENSE:
             argv.extend(("--accept-license", lic))
     argv.append("--ephemeral-key")
     return shlex.join(argv)

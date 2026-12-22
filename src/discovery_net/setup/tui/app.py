@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, assert_never
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -22,12 +22,12 @@ from textual.widgets import (
     Switch,
 )
 
-from discovery_net.seeding import SeedCatalog
 from discovery_net.setup.intent import TAXONOMY_OPTIONS
 from discovery_net.setup.interfaces import (
     ChainProvisioner,
     ProvisionEvent,
     ProvisioningInterruptedError,
+    SetupError,
 )
 from discovery_net.setup.preflight import EnvironmentReport, probe_environment
 from discovery_net.setup.runner import (
@@ -36,45 +36,65 @@ from discovery_net.setup.runner import (
     SeedTargetFactory,
     provision_chain,
 )
-from discovery_net.setup.spec import ChainSetupSpec, KeyPolicy
+from discovery_net.setup.spec import ChainSetupSpec
 from discovery_net.setup.tui._controller import (
+    KEY_POLICIES,
     TuiState,
     apply_intent_change,
     build_initial_state,
     can_launch,
     can_save_dry_run,
-    is_docker_ready,
     next_step,
     previous_step,
     step_sequence,
 )
-from discovery_net.setup.tui._views import (
+from discovery_net.setup.tui.execution import ExecutionPane
+from discovery_net.setup.tui.widgets import (
+    PreviewSidebar,
+    TopHeaderBar,
     compose_left_pane,
     handle_fc_switch,
     sync_after_intent,
     sync_all_views,
     sync_runtime_inputs,
 )
-from discovery_net.setup.tui.execution import ExecutionPane
-from discovery_net.setup.tui.widgets import PreviewSidebar, TopHeaderBar
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class TuiOutcome:
-    """Result returned by ``ChainSetupApp.run()`` once the terminal exits alt-screen."""
+@dataclass(frozen=True, slots=True)
+class CancelledOutcome:
+    """User cancelled the wizard before execution started (zero files written)."""
 
-    cancelled: bool = False
-    demo_inspector: bool = False
+
+@dataclass(frozen=True, slots=True)
+class CompletedOutcome:
+    """Live chain launch or Save Config completed cleanly."""
+
+    outcome: ProvisionOutcome
     open_inspector: bool = False
-    outcome: ProvisionOutcome | None = None
-    interrupted_error: ProvisioningInterruptedError | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FailedOutcome:
+    """Provisioning or Save Config failed before partial-state recovery applied."""
+
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class InterruptedOutcome:
+    """Provisioning or seeding failed or was interrupted after creating partial state."""
+
+    error: ProvisioningInterruptedError
+
+
+type _ExecutionOutcome = CompletedOutcome | FailedOutcome | InterruptedOutcome
+type TuiOutcome = CompletedOutcome | FailedOutcome | InterruptedOutcome | CancelledOutcome
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TuiLaunchConfig:
     """Optional overrides and test seams passed to ``ChainSetupApp``."""
 
-    catalog: SeedCatalog | None = None
     cwd: Path | None = None
     initial_spec: ChainSetupSpec | None = None
     compose_file: Path | None = None
@@ -106,7 +126,6 @@ class ChainSetupApp(App[TuiOutcome]):
         cfg = config if config is not None else TuiLaunchConfig()
         self._state = build_initial_state(
             env,
-            catalog=cfg.catalog,
             cwd=cfg.cwd,
             initial_spec=cfg.initial_spec,
             compose_file=cfg.compose_file,
@@ -115,17 +134,15 @@ class ChainSetupApp(App[TuiOutcome]):
         self._seed_target_factory = cfg.seed_target_factory
         self._env_prober = cfg.env_prober
         self._explicit_compose_file = cfg.compose_file
-        self._final_outcome: ProvisionOutcome | None = None
-        self._interrupted_error: ProvisioningInterruptedError | None = None
+        self._execution_outcome: _ExecutionOutcome | None = None
         self._provisioning = False
         self._rechecking = False
 
     def compose(self) -> ComposeResult:
-        docker_ready = is_docker_ready(self._state.env, self._state.compose_file)
         yield TopHeaderBar(id="top-bar")
         with ContentSwitcher(initial="split-body", id="main-switcher"):
             with Horizontal(id="split-body"):
-                yield from compose_left_pane(self._state, docker_ready=docker_ready)
+                yield from compose_left_pane(self._state)
                 yield PreviewSidebar(id="right-pane")
             yield ExecutionPane(id="execution-pane")
         with Horizontal(id="bottom-bar"):
@@ -139,12 +156,12 @@ class ChainSetupApp(App[TuiOutcome]):
 
     def action_toggle_details(self) -> None:
         """Toggle the right-pane Technical details collapsible."""
-        if not self._provisioning:
+        if not self._provisioning and self._execution_outcome is None:
             self.query_one("#right-pane", PreviewSidebar).toggle_technical_details()
 
     def action_recheck_env(self) -> None:
         """Re-probe Docker, Compose, and local ports without losing wizard state."""
-        if self._provisioning or self._rechecking:
+        if self._provisioning or self._execution_outcome is not None or self._rechecking:
             return
         self._rechecking = True
         btn = self.query_one("#btn-recheck", Button)
@@ -153,31 +170,33 @@ class ChainSetupApp(App[TuiOutcome]):
         self._run_recheck_worker()
 
     def action_go_back(self) -> None:
-        """Step backwards (or cancel on Step 1); intentionally ignored while provisioning."""
+        """Step backwards (or cancel on Step 1); exits with outcome on ``execution-pane``."""
         if self._provisioning:
+            return
+        if self._execution_outcome is not None:
+            self.exit(self._execution_outcome)
             return
         prev = previous_step(self._state)
         if prev is None:
-            self.exit(TuiOutcome(cancelled=True))
+            self.exit(CancelledOutcome())
             return
         self._state.active_step = prev
         self.query_one("#step-switcher", ContentSwitcher).current = prev
         sync_all_views(self, self._state)
 
     def action_quit_wizard(self) -> None:
-        """Cancel cleanly with zero writes; intentionally ignored while provisioning."""
+        """Cancel cleanly with zero writes, or exit with execution outcome once finished."""
         if self._provisioning:
             return
-        self.exit(
-            TuiOutcome(
-                cancelled=self._final_outcome is None and self._interrupted_error is None,
-                outcome=self._final_outcome,
-                interrupted_error=self._interrupted_error,
-            )
-        )
+        if self._execution_outcome is not None:
+            self.exit(self._execution_outcome)
+            return
+        self.exit(CancelledOutcome())
 
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         """Update mode, taxonomy intent, or key policy live when any RadioSet changes."""
+        if self._provisioning or self._execution_outcome is not None:
+            return
         rid = event.radio_set.id
         if rid == "mode-radio":
             self._state.custom_mode = event.index == 1
@@ -186,11 +205,12 @@ class ChainSetupApp(App[TuiOutcome]):
             reset = apply_intent_change(self._state, taxonomy=TAXONOMY_OPTIONS[event.index].choice)
             sync_after_intent(self, self._state, reset_confirm=reset)
         elif rid == "key-policy-radio":
-            policies = (KeyPolicy.EPHEMERAL, KeyPolicy.GENERATE, KeyPolicy.EXISTING)
-            sync_runtime_inputs(self, self._state, key_policy=policies[event.index])
+            sync_runtime_inputs(self, self._state, key_policy=KEY_POLICIES[event.index])
 
     def on_switch_changed(self, event: Switch.Changed) -> None:
-        """Update statement sub-toggles or Inspector enabled flag live."""
+        """Update statement sub-toggles live."""
+        if self._provisioning or self._execution_outcome is not None:
+            return
         sid = event.switch.id
         if sid == "sw-fc":
             handle_fc_switch(self, self._state, enabled=event.value)
@@ -200,11 +220,11 @@ class ChainSetupApp(App[TuiOutcome]):
         elif sid == "sw-arxiv" and self._state.intent.include_formal_conjectures:
             reset = apply_intent_change(self._state, include_arxiv_statements=event.value)
             sync_after_intent(self, self._state, reset_confirm=reset)
-        elif sid == "sw-inspector":
-            sync_runtime_inputs(self, self._state)
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         """Track explicit license confirmation or existing-directory reuse checkbox."""
+        if self._provisioning or self._execution_outcome is not None:
+            return
         cid = event.checkbox.id
         if cid == "chk-accept-licenses":
             confirm = self._state.license_confirm
@@ -225,50 +245,49 @@ class ChainSetupApp(App[TuiOutcome]):
     def on_input_changed(self, event: Input.Changed) -> None:
         """Refresh live technical preview and validation on every runtime input keystroke."""
         del event
-        if self._state.active_step == "runtime":
+        if (
+            not self._provisioning
+            and self._execution_outcome is None
+            and self._state.active_step == "runtime"
+        ):
             sync_runtime_inputs(self, self._state)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Dispatch navigation, re-check, launch, save-config, demo, and completion buttons."""
+        """Dispatch completion actions and wizard navigation/launch buttons."""
         bid = event.button.id or ""
-        if bid in {"btn-cancel", "btn-quit-mode"}:
-            self.exit(TuiOutcome(cancelled=True))
-        elif bid == "btn-demo":
-            self.exit(TuiOutcome(demo_inspector=True))
-        elif bid == "btn-open-inspector":
-            self.exit(TuiOutcome(open_inspector=True, outcome=self._final_outcome))
-        elif bid == "btn-done":
+        if bid == "btn-open-inspector" and isinstance(self._execution_outcome, CompletedOutcome):
             self.exit(
-                TuiOutcome(
-                    cancelled=False,
-                    outcome=self._final_outcome,
-                    interrupted_error=self._interrupted_error,
-                )
+                CompletedOutcome(outcome=self._execution_outcome.outcome, open_inspector=True)
             )
-        elif bid == "btn-recheck":
-            self.action_recheck_env()
-        elif bid.startswith("btn-back-") or bid == "btn-edit":
-            self.action_go_back()
-        elif bid.startswith("btn-next-"):
-            _advance_step(self, self._state)
-        elif bid in {"btn-launch", "btn-dry-run"}:
-            self._start_execution(dry_run=(bid == "btn-dry-run"))
+            return
+        if bid == "btn-done" and self._execution_outcome is not None:
+            self.exit(self._execution_outcome)
+            return
+        if self._provisioning or self._execution_outcome is not None:
+            return
+        _dispatch_wizard_button(self, bid)
 
     @work(thread=True)
     def _run_recheck_worker(self) -> None:
         state = self._state
         prober = self._env_prober
-        new_env = (
-            prober()
-            if prober is not None
-            else probe_environment(
-                start_dir=state.cwd,
-                packs_dir=state.spec.seeding.packs_dir or state.env.packs_dir,
-                compose_file=self._explicit_compose_file,
-                rpc_port=state.spec.backend.rpc_port,
-                inspector_port=state.spec.inspector.listen_port,
+        try:
+            new_env = (
+                prober()
+                if prober is not None
+                else probe_environment(
+                    start_dir=state.cwd,
+                    packs_dir=state.spec.seeding.packs_dir or state.env.packs_dir,
+                    compose_file=self._explicit_compose_file,
+                    rpc_port=state.spec.backend.rpc_port,
+                    inspector_port=state.spec.inspector.listen_port,
+                )
             )
-        )
+        # lint-reason: worker boundary prevents #btn-recheck from freezing on probe failure
+        except Exception as error:
+            msg = str(error) or error.__class__.__name__
+            self.call_from_thread(_apply_recheck_error, self, msg)
+            return
         self.call_from_thread(_apply_rechecked_env, self, new_env)
 
     def _start_execution(self, *, dry_run: bool) -> None:
@@ -277,6 +296,7 @@ class ChainSetupApp(App[TuiOutcome]):
         if not dry_run and not can_launch(self._state):
             return
         self._provisioning = True
+        self._execution_outcome = None
         pane = self.query_one("#execution-pane", ExecutionPane)
         pane.reset_for_run(dry_run=dry_run, est_txs=self._state.plan.estimated_tx_count)
         self.query_one("#main-switcher", ContentSwitcher).current = "execution-pane"
@@ -307,14 +327,15 @@ class ChainSetupApp(App[TuiOutcome]):
                 seed_target_factory=self._seed_target_factory,
             )
         except ProvisioningInterruptedError as error:
-            self._interrupted_error = error
-            self.call_from_thread(_finish_execution, self, None, str(error), error)
-            return
-        except (FileExistsError, FileNotFoundError, OSError, RuntimeError, ValueError) as error:
-            self.call_from_thread(_finish_execution, self, None, str(error), None)
-            return
-        self._final_outcome = outcome
-        self.call_from_thread(_finish_execution, self, outcome, "", None)
+            result: _ExecutionOutcome = InterruptedOutcome(error=error)
+        except (SetupError, OSError, ValueError) as error:
+            result = FailedOutcome(message=str(error))
+        # lint-reason: worker boundary prevents hung UI on unexpected provisioning errors
+        except Exception as error:
+            result = FailedOutcome(message=str(error) or error.__class__.__name__)
+        else:
+            result = CompletedOutcome(outcome=outcome)
+        self.call_from_thread(_finish_execution, self, result)
 
 
 def run_tui_wizard(
@@ -325,7 +346,24 @@ def run_tui_wizard(
     """Launch the full-screen Textual wizard and return its ``TuiOutcome``."""
     app = ChainSetupApp(env, config=config)
     result = app.run()
-    return result if result is not None else TuiOutcome(cancelled=True)
+    if result is not None:
+        return result
+    if app._execution_outcome is not None:
+        return app._execution_outcome
+    return CancelledOutcome()
+
+
+def _dispatch_wizard_button(app: ChainSetupApp, bid: str) -> None:
+    if bid in {"btn-cancel", "btn-quit-mode"}:
+        app.exit(CancelledOutcome())
+    elif bid == "btn-recheck":
+        app.action_recheck_env()
+    elif bid.startswith("btn-back-") or bid == "btn-edit":
+        app.action_go_back()
+    elif bid.startswith("btn-next-"):
+        _advance_step(app, app._state)
+    elif bid in {"btn-launch", "btn-dry-run"}:
+        app._start_execution(dry_run=(bid == "btn-dry-run"))
 
 
 def _advance_step(app: ChainSetupApp, state: TuiState) -> None:
@@ -340,6 +378,7 @@ def _advance_step(app: ChainSetupApp, state: TuiState) -> None:
 
 def _apply_rechecked_env(app: ChainSetupApp, new_env: EnvironmentReport) -> None:
     app._rechecking = False
+    app._state.recheck_error = None
     app._state.env = new_env
     app._state.compose_file = app._explicit_compose_file or new_env.compose_file
     btn = app.query_one("#btn-recheck", Button)
@@ -348,23 +387,33 @@ def _apply_rechecked_env(app: ChainSetupApp, new_env: EnvironmentReport) -> None
     sync_all_views(app, app._state)
 
 
-def _finish_execution(
-    app: ChainSetupApp,
-    outcome: ProvisionOutcome | None,
-    error_msg: str,
-    interrupted: ProvisioningInterruptedError | None,
-) -> None:
+def _apply_recheck_error(app: ChainSetupApp, error_msg: str) -> None:
+    app._rechecking = False
+    app._state.recheck_error = error_msg
+    btn = app.query_one("#btn-recheck", Button)
+    btn.disabled = False
+    btn.label = "↻ Re-check (r)"
+    sync_all_views(app, app._state)
+
+
+def _finish_execution(app: ChainSetupApp, result: _ExecutionOutcome) -> None:
     app._provisioning = False
+    app._execution_outcome = result
     pane = app.query_one("#execution-pane", ExecutionPane)
-    if outcome is not None:
-        app.query_one("#top-bar", TopHeaderBar).update_status(
-            active_step="done",
-            steps=step_sequence(app._state),
-            custom_mode=app._state.custom_mode,
-        )
-        pane.show_success(outcome)
-    else:
-        pane.show_failure(error_msg, interrupted)
+    match result:
+        case CompletedOutcome(outcome=outcome):
+            app.query_one("#top-bar", TopHeaderBar).update_status(
+                active_step="done",
+                steps=step_sequence(app._state),
+                custom_mode=app._state.custom_mode,
+            )
+            pane.show_success(outcome)
+        case InterruptedOutcome(error=error):
+            pane.show_failure(str(error), error)
+        case FailedOutcome(message=message):
+            pane.show_failure(message)
+        case unreachable:
+            assert_never(unreachable)
 
 
 def _deliver_event(app: ChainSetupApp, event: ProvisionEvent) -> None:

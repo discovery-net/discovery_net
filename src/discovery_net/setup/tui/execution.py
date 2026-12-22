@@ -10,19 +10,15 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, LoadingIndicator, ProgressBar, Static
 
-from discovery_net.setup.docker_localnet import compose_down_command
+from discovery_net.seeding import PUBLIC_DOMAIN_LICENSE
 from discovery_net.setup.interfaces import (
-    PartialProvisionState,
+    ProvisionedChain,
     ProvisionEvent,
     ProvisioningInterruptedError,
     ProvisionPhase,
 )
 from discovery_net.setup.runner import ProvisionOutcome
-from discovery_net.setup.spec import (
-    KeyPolicy,
-    format_replay_command,
-    format_seed_resume_command,
-)
+from discovery_net.setup.spec import format_replay_command, format_seed_resume_command
 
 _TIMELINE_PHASES: Final[tuple[tuple[ProvisionPhase, str], ...]] = (
     (ProvisionPhase.PREFLIGHT, "Verify environment & license gate"),
@@ -108,12 +104,14 @@ class ExecutionPane(Vertical):
         bar.update(total=1, progress=1)
         self.query_one("#exec-chunk-label", Static).update("complete")
         ready_body = (
-            _render_dry_run_ready(outcome) if outcome.dry_run else _render_live_ready(outcome)
+            _render_live_ready(outcome, outcome.chain)
+            if not outcome.dry_run and outcome.chain is not None
+            else _render_dry_run_ready(outcome)
         )
         self.query_one("#ready-body", Static).update(ready_body)
         self.query_one("#ready-card").display = True
         self.query_one("#btn-open-inspector").display = (
-            not outcome.dry_run and outcome.chain is not None and outcome.spec.inspector.enabled
+            not outcome.dry_run and outcome.chain is not None
         )
         self.query_one("#exec-actions").display = True
 
@@ -157,11 +155,8 @@ def _compose_running_card() -> ComposeResult:
         yield Static("", id="exec-log")
 
 
-def _render_live_ready(outcome: ProvisionOutcome) -> str:
-    assert outcome.chain is not None
-    chain = outcome.chain
+def _render_live_ready(outcome: ProvisionOutcome, chain: ProvisionedChain) -> str:
     insp = outcome.spec.inspector
-    down_cmd = shlex.join(compose_down_command(chain.env_file, chain.compose_file))
     ledger = shlex.quote(str(chain.ledger_path))
     gql_cmd = (
         f"discovery-net graphql --ledger-path {ledger} '{{ contributions(last: 10) {{ title }} }}'"
@@ -173,19 +168,18 @@ def _render_live_ready(outcome: ProvisionOutcome) -> str:
         f"[#a2b1c8]RPC:[/] [#90b6ff]{escape(chain.rpc_url)}[/]",
         f"[#a2b1c8]Config:[/]   [#f0f4fe]{escape(str(outcome.config_path or 'n/a'))}[/]",
     ]
-    if outcome.spec.seeding.key_policy is KeyPolicy.GENERATE and outcome.seeded_packs:
-        key_path = chain.data_dir / "keys" / "seeder.pem"
-        lines.append(f"[#a2b1c8]Key:[/]      [#f0f4fe]{escape(str(key_path))} (chmod 600)[/]")
     if outcome.seeded_packs:
         lines.append(
             f"[#a2b1c8]Seeded:[/]   [#50d7b7]+{outcome.nodes_to_submit:,} nodes, "
             f"+{outcome.edges_to_submit:,} edges ({outcome.transactions_committed} txs)[/]"
         )
     query_cmd = f"discovery-net query --ledger-path {escape(ledger)} contributions"
+    lines.append("[bold #f0f4fe]Next steps:[/]")
+    if chain.stop_command:
+        down_cmd = shlex.join(chain.stop_command)
+        lines.append(f"  [#a2b1c8]Stop:[/]    [#90b6ff]{escape(down_cmd)}[/]")
     lines.extend(
         (
-            "[bold #f0f4fe]Next steps:[/]",
-            f"  [#a2b1c8]Stop:[/]    [#90b6ff]{escape(down_cmd)}[/]",
             f"  [#a2b1c8]Query:[/]   [#90b6ff]{query_cmd}[/]",
             f"  [#a2b1c8]GraphQL:[/] [#90b6ff]{escape(gql_cmd)}[/]",
         )
@@ -198,7 +192,7 @@ def _render_live_ready(outcome: ProvisionOutcome) -> str:
 
 def _render_dry_run_ready(outcome: ProvisionOutcome) -> str:
     cfg = str(outcome.config_path) if outcome.config_path is not None else "not written"
-    non_cc0 = [lic for lic in outcome.seed_licenses if lic != "CC0-1.0"]
+    non_cc0 = [lic for lic in outcome.seed_licenses if lic != PUBLIC_DOMAIN_LICENSE]
     replay = (
         format_replay_command(
             outcome.spec, config_path=outcome.config_path, required_licenses=non_cc0
@@ -228,11 +222,16 @@ def _render_failure_card(message: str, error: ProvisioningInterruptedError | Non
         return "\n".join(lines)
     state = error.state
     lines.append(f"\n[#a2b1c8]Data dir:[/] {escape(str(state.data_dir))}")
-    if state.env_file is not None and state.compose_file is not None:
-        down = shlex.join(compose_down_command(state.env_file, state.compose_file))
+    if state.stop_command:
+        down = shlex.join(state.stop_command)
         lines.append(f"[#a2b1c8]Stop stack:[/] [#90b6ff]{escape(down)}[/]")
-    if state.config_path is not None:
-        resume = _format_tui_resume_init(state)
+    if state.config_path is not None and state.spec is not None:
+        resume = format_replay_command(
+            state.spec,
+            config_path=state.config_path,
+            required_licenses=state.accepted_licenses,
+            reuse_existing=True,
+        )
         lines.append(f"[#a2b1c8]Resume:[/]     [#90b6ff]{escape(resume)}[/]")
     if state.chain is not None:
         seed_cmd = format_seed_resume_command(
@@ -243,20 +242,3 @@ def _render_failure_card(message: str, error: ProvisioningInterruptedError | Non
         )
         lines.append(f"[#a2b1c8]Seed:[/]       [#90b6ff]{escape(seed_cmd)}[/]")
     return "\n".join(lines)
-
-
-def _format_tui_resume_init(state: PartialProvisionState) -> str:
-    assert state.config_path is not None
-    if state.spec is not None:
-        return format_replay_command(
-            state.spec,
-            config_path=state.config_path,
-            required_licenses=state.accepted_licenses,
-            reuse_existing=True,
-        )
-    argv = ["discovery-net", "init", "--config", str(state.config_path), "--reuse-existing"]
-    for lic in dict.fromkeys(state.accepted_licenses):
-        if lic and lic != "CC0-1.0":
-            argv.extend(("--accept-license", lic))
-    argv.append("--yes")
-    return shlex.join(argv)

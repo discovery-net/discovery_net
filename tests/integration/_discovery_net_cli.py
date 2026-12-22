@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -88,6 +89,8 @@ class DiscoveryNetCLI:
                 NoEncryption(),
             )
         )
+        if os.name == "posix":
+            os.chmod(private_key_path, 0o600)
         return cls(rpc_url=rpc_url, private_key_path=private_key_path)
 
     def submit(

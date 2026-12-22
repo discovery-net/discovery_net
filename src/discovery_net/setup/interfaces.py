@@ -1,7 +1,8 @@
 """Dependency-inversion seam and shared result types for ``discovery_net.setup``.
 
-Defines ``ChainProvisioner`` for chain runtime provisioning (Docker localnet,
-test fakes) plus structured progress and partial-failure state types.
+Defines ``SetupError``, ``ChainProvisioner`` for chain runtime provisioning
+(Docker localnet, test fakes), plus structured progress and partial-failure
+state types.
 """
 
 from __future__ import annotations
@@ -10,10 +11,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
-from discovery_net.setup.preflight import EnvironmentReport
-from discovery_net.setup.spec import ChainSetupSpec
+if TYPE_CHECKING:
+    from discovery_net.setup.preflight import EnvironmentReport
+    from discovery_net.setup.spec import ChainSetupSpec
+
+
+class SetupError(RuntimeError):
+    """Raised for actionable chain setup, preflight, or runtime provisioning failures."""
 
 
 class ProvisionPhase(StrEnum):
@@ -42,17 +48,12 @@ class ProvisionedChain:
     """Running chain coordinates returned by a ``ChainProvisioner``."""
 
     chain_id: str
-    moniker: str
     data_dir: Path
     rpc_url: str
     ledger_path: Path
-    genesis_path: Path
-    genesis_sha256: str
     env_file: Path
     compose_file: Path
-    compose_project_name: str
-    p2p_network: str
-    bootstrap_peer: str | None = None
+    stop_command: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -68,15 +69,14 @@ class PartialProvisionState:
     config_path: Path | None = None
     env_file: Path | None = None
     compose_file: Path | None = None
-    p2p_network: str | None = None
     containers_started: bool = False
-    created_network: bool = False
     chain: ProvisionedChain | None = None
     pack_ids: tuple[str, ...] = ()
     accepted_licenses: tuple[str, ...] = ()
+    stop_command: tuple[str, ...] | None = None
 
 
-class ProvisioningInterruptedError(RuntimeError):
+class ProvisioningInterruptedError(SetupError):
     """Raised when live provisioning or seeding fails or is interrupted after side effects."""
 
     def __init__(

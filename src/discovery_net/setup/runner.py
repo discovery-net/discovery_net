@@ -2,26 +2,28 @@
 
 Enforces no-clobber, license acceptance, and upfront ``EXISTING`` PEM key
 validation before writing any files or invoking Docker. Uses ``ChainProvisioner``
-so the full orchestration flow is unit-testable with ``FakeProvisioner``.
+so the full orchestration flow is unit-testable with fake provisioners.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from discovery_net.seeding import (
+    PUBLIC_DOMAIN_LICENSE,
     SeedPack,
     SeedTarget,
     apply_seed_packs,
+    check_seed_licenses,
     discover_seed_catalog,
     load_seed_packs,
 )
 from discovery_net.setup.docker_localnet import DockerLocalnetProvisioner
-from discovery_net.setup.intent import SeedIntent, resolve_seed_intent
+from discovery_net.setup.intent import resolve_seed_intent
 from discovery_net.setup.interfaces import (
     ChainProvisioner,
     PartialProvisionState,
@@ -29,6 +31,7 @@ from discovery_net.setup.interfaces import (
     ProvisionEvent,
     ProvisioningInterruptedError,
     ProvisionPhase,
+    SetupError,
 )
 from discovery_net.setup.preflight import (
     EnvironmentReport,
@@ -39,13 +42,10 @@ from discovery_net.setup.seeding_targets import (
     CometBFTSeedTarget,
     SeedDelta,
     SeedTargetOptions,
-    check_seed_licenses,
     count_seed_delta,
-    ensure_generated_private_key,
-    load_ed25519_private_key,
 )
 from discovery_net.setup.spec import ChainSetupSpec, KeyPolicy, write_setup_spec
-from discovery_net.submission import SubmissionError
+from discovery_net.wire.keys import load_ed25519_private_key
 
 type ChunkCallback = Callable[[int, int, str], None]
 type SeedTargetFactory = Callable[
@@ -63,7 +63,6 @@ class ProvisionOptions:
     dry_run: bool = False
     write_config: bool | None = None
     compose_file: Path | None = None
-    on_progress: Callable[[str], None] | None = None
     on_event: Callable[[ProvisionEvent], None] | None = None
 
 
@@ -90,20 +89,23 @@ class _SeedApplyRequest:
     spec: ChainSetupSpec
     chain: ProvisionedChain
     packs: tuple[SeedPack, ...]
+    est_chunks: int
     existing_key: Ed25519PrivateKey | None
     config_path: Path | None
     opts: ProvisionOptions
     seed_target_factory: SeedTargetFactory | None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _OutcomeInputs:
-    spec: ChainSetupSpec
-    packs: tuple[SeedPack, ...]
-    delta: SeedDelta
-    chain: ProvisionedChain | None = None
-    config_path: Path | None = None
-    tx_count: int = 0
+def dir_is_non_empty(path: Path) -> bool:
+    """Return ``True`` when ``path`` exists on disk and contains at least one entry."""
+    if not path.exists():
+        return False
+    if not path.is_dir():
+        return True
+    try:
+        return next(path.iterdir(), None) is not None
+    except OSError:
+        return True
 
 
 def provision_chain(
@@ -117,22 +119,19 @@ def provision_chain(
     """Validate, optionally dry-run, provision, and seed a chain from ``spec``."""
     opts = options if options is not None else ProvisionOptions()
     resolved_spec = spec.model_copy(update={"data_dir": spec.data_dir.resolve()})
-    packs = _load_requested_packs(resolved_spec, env)
+    packs, est_chunks = _load_requested_packs(resolved_spec, env)
     if opts.dry_run:
         return _execute_dry_run(resolved_spec, packs, opts=opts)
-
     existing_key = _validate_live_preconditions(resolved_spec, packs, opts)
-    _emit_event(opts, ProvisionPhase.PREFLIGHT, "Checking Docker localnet prerequisites...")
     active_provisioner = _prepare_provisioner(resolved_spec, opts, provisioner, env)
     config_path = _maybe_write_config(resolved_spec, opts)
-    if config_path is not None:
-        _emit_event(opts, ProvisionPhase.CONFIG, f"Saved {config_path}")
     chain = _run_provisioner(active_provisioner, resolved_spec, packs, config_path, opts)
     delta, tx_count = _apply_seeds(
         _SeedApplyRequest(
             spec=resolved_spec,
             chain=chain,
             packs=packs,
+            est_chunks=est_chunks,
             existing_key=existing_key,
             config_path=config_path,
             opts=opts,
@@ -140,21 +139,29 @@ def provision_chain(
         )
     )
     _emit_event(opts, ProvisionPhase.READY, f"Chain {chain.chain_id!r} is ready at {chain.rpc_url}")
-    return _build_outcome(
-        _OutcomeInputs(
-            spec=resolved_spec,
-            packs=packs,
-            delta=delta,
-            chain=chain,
-            config_path=config_path,
-            tx_count=tx_count,
-        )
+    return ProvisionOutcome(
+        spec=resolved_spec,
+        config_path=config_path,
+        dry_run=False,
+        chain=chain,
+        seeded_packs=tuple(pack.manifest.pack_id for pack in packs),
+        seed_licenses=tuple(dict.fromkeys(pack.manifest.license for pack in packs)),
+        nodes_to_submit=delta.nodes_to_submit,
+        edges_to_submit=delta.edges_to_submit,
+        skipped_nodes=delta.skipped_nodes,
+        skipped_edges=delta.skipped_edges,
+        transactions_committed=tx_count,
+        has_lean_packs=any(node.lean is not None for pack in packs for node in pack.nodes),
     )
 
 
 def _maybe_write_config(spec: ChainSetupSpec, opts: ProvisionOptions) -> Path | None:
     should_write = True if opts.write_config is None else opts.write_config
-    return write_setup_spec(spec, spec.data_dir / "chain-setup.json") if should_write else None
+    if not should_write:
+        return None
+    config_path = write_setup_spec(spec, spec.data_dir / "chain-setup.json")
+    _emit_event(opts, ProvisionPhase.CONFIG, f"Saved {config_path}")
+    return config_path
 
 
 def _prepare_provisioner(
@@ -163,6 +170,7 @@ def _prepare_provisioner(
     provisioner: ChainProvisioner | None,
     env: EnvironmentReport | None,
 ) -> ChainProvisioner:
+    _emit_event(opts, ProvisionPhase.PREFLIGHT, "Checking Docker localnet prerequisites...")
     report = (
         env
         if env is not None
@@ -180,30 +188,18 @@ def _prepare_provisioner(
     )
     issues = active.check_ready(spec, report)
     if issues:
-        raise RuntimeError("environment is not ready:\n- " + "\n- ".join(issues))
+        raise SetupError("environment is not ready:\n- " + "\n- ".join(issues))
     return active
 
 
 def _load_requested_packs(
     spec: ChainSetupSpec,
     env: EnvironmentReport | None,
-) -> tuple[SeedPack, ...]:
-    pack_ids = spec.seeding.pack_ids
-    packs_dir = _resolve_packs_dir(spec, env)
-    if not pack_ids and spec.seeding.intent is not None:
-        pack_ids = _resolve_intent_pack_ids(spec.seeding.intent, packs_dir)
-    if not pack_ids:
-        return ()
-    if packs_dir is None:
-        raise FileNotFoundError(
-            "seed packs directory not found; pass --packs-dir or run from a repository checkout"
-        )
-    return load_seed_packs(packs_dir, pack_ids)
-
-
-def _resolve_intent_pack_ids(intent: SeedIntent, packs_dir: Path | None) -> tuple[str, ...]:
+) -> tuple[tuple[SeedPack, ...], int]:
+    intent = spec.seeding.intent
     if intent.taxonomy == "none" and not intent.include_formal_conjectures:
-        return ()
+        return (), 0
+    packs_dir = _resolve_packs_dir(spec, env)
     if packs_dir is None:
         raise FileNotFoundError(
             "seed packs directory not found; pass --packs-dir or run from a repository checkout"
@@ -213,7 +209,9 @@ def _resolve_intent_pack_ids(intent: SeedIntent, packs_dir: Path | None) -> tupl
         raise FileNotFoundError(
             "requested seed pack(s) are unavailable:\n- " + "\n- ".join(plan.missing_or_broken)
         )
-    return plan.pack_ids
+    if not plan.pack_ids:
+        return (), 0
+    return load_seed_packs(packs_dir, plan.pack_ids), max(1, plan.estimated_tx_count)
 
 
 def _resolve_packs_dir(spec: ChainSetupSpec, env: EnvironmentReport | None) -> Path | None:
@@ -232,7 +230,7 @@ def _execute_dry_run(
 ) -> ProvisionOutcome:
     if opts.write_config:
         cfg_target = spec.data_dir / "chain-setup.json"
-        if (_dir_is_non_empty(spec.data_dir) or cfg_target.exists()) and not opts.reuse_existing:
+        if (dir_is_non_empty(spec.data_dir) or cfg_target.exists()) and not opts.reuse_existing:
             raise FileExistsError(
                 f"data directory {spec.data_dir} already exists and is not empty; "
                 "choose a different --data-dir or pass --reuse-existing"
@@ -246,8 +244,19 @@ def _execute_dry_run(
     config_path = (
         write_setup_spec(spec, spec.data_dir / "chain-setup.json") if opts.write_config else None
     )
-    return _build_outcome(
-        _OutcomeInputs(spec=spec, packs=packs, delta=delta, config_path=config_path)
+    return ProvisionOutcome(
+        spec=spec,
+        config_path=config_path,
+        dry_run=True,
+        chain=None,
+        seeded_packs=tuple(pack.manifest.pack_id for pack in packs),
+        seed_licenses=tuple(dict.fromkeys(pack.manifest.license for pack in packs)),
+        nodes_to_submit=delta.nodes_to_submit,
+        edges_to_submit=delta.edges_to_submit,
+        skipped_nodes=delta.skipped_nodes,
+        skipped_edges=delta.skipped_edges,
+        transactions_committed=0,
+        has_lean_packs=any(node.lean is not None for pack in packs for node in pack.nodes),
     )
 
 
@@ -256,7 +265,7 @@ def _validate_live_preconditions(
     packs: tuple[SeedPack, ...],
     opts: ProvisionOptions,
 ) -> Ed25519PrivateKey | None:
-    if _dir_is_non_empty(spec.data_dir) and not opts.reuse_existing:
+    if dir_is_non_empty(spec.data_dir) and not opts.reuse_existing:
         raise FileExistsError(
             f"data directory {spec.data_dir} already exists and is not empty; "
             "choose a different --data-dir or pass --reuse-existing"
@@ -270,17 +279,13 @@ def _validate_live_preconditions(
     return None
 
 
-def _dir_is_non_empty(path: Path) -> bool:
-    if not path.exists():
-        return False
-    if not path.is_dir():
-        return True
-    return next(path.iterdir(), None) is not None
-
-
 def _required_non_cc0(packs: tuple[SeedPack, ...]) -> tuple[str, ...]:
     return tuple(
-        dict.fromkeys(pack.manifest.license for pack in packs if pack.manifest.license != "CC0-1.0")
+        dict.fromkeys(
+            pack.manifest.license
+            for pack in packs
+            if pack.manifest.license != PUBLIC_DOMAIN_LICENSE
+        )
     )
 
 
@@ -292,28 +297,18 @@ def _run_provisioner(
     opts: ProvisionOptions,
 ) -> ProvisionedChain:
     def _forward_progress(message: str) -> None:
-        phase = (
-            ProvisionPhase.RPC_WAIT
-            if "RPC" in message or "warmup" in message
-            else ProvisionPhase.DOCKER
-        )
-        _emit_event(opts, phase, message)
+        is_rpc = "RPC" in message or "warmup" in message
+        _emit_event(opts, ProvisionPhase.RPC_WAIT if is_rpc else ProvisionPhase.DOCKER, message)
 
     pack_ids = tuple(pack.manifest.pack_id for pack in packs)
     non_cc0 = _required_non_cc0(packs)
     try:
         return provisioner.provision(spec, on_progress=_forward_progress)
     except ProvisioningInterruptedError as error:
-        state = PartialProvisionState(
-            data_dir=error.state.data_dir,
+        state = replace(
+            error.state,
             spec=spec,
             config_path=config_path,
-            env_file=error.state.env_file,
-            compose_file=error.state.compose_file,
-            p2p_network=error.state.p2p_network,
-            containers_started=error.state.containers_started,
-            created_network=error.state.created_network,
-            chain=error.state.chain,
             pack_ids=pack_ids,
             accepted_licenses=non_cc0,
         )
@@ -321,16 +316,15 @@ def _run_provisioner(
             str(error), state=state, interrupted=error.interrupted
         ) from error
     except KeyboardInterrupt as error:
+        state = PartialProvisionState(
+            data_dir=spec.data_dir,
+            spec=spec,
+            config_path=config_path,
+            pack_ids=pack_ids,
+            accepted_licenses=non_cc0,
+        )
         raise ProvisioningInterruptedError(
-            "Provisioning interrupted by user.",
-            state=PartialProvisionState(
-                data_dir=spec.data_dir,
-                spec=spec,
-                config_path=config_path,
-                pack_ids=pack_ids,
-                accepted_licenses=non_cc0,
-            ),
-            interrupted=True,
+            "Provisioning interrupted by user.", state=state, interrupted=True
         ) from error
 
 
@@ -343,11 +337,11 @@ def _apply_seeds(request: _SeedApplyRequest) -> tuple[SeedDelta, int]:
         config_path=request.config_path,
         env_file=request.chain.env_file,
         compose_file=request.chain.compose_file,
-        p2p_network=request.chain.p2p_network,
         containers_started=True,
         chain=request.chain,
         pack_ids=tuple(pack.manifest.pack_id for pack in request.packs),
         accepted_licenses=_required_non_cc0(request.packs),
+        stop_command=request.chain.stop_command,
     )
     try:
         return _execute_seeding(request)
@@ -357,7 +351,7 @@ def _apply_seeds(request: _SeedApplyRequest) -> tuple[SeedDelta, int]:
             state=partial,
             interrupted=True,
         ) from error
-    except (OSError, RuntimeError, SubmissionError, ValueError) as error:
+    except (OSError, SetupError, ValueError) as error:
         raise ProvisioningInterruptedError(
             f"Seeding failed after chain started: {error}",
             state=partial,
@@ -366,15 +360,8 @@ def _apply_seeds(request: _SeedApplyRequest) -> tuple[SeedDelta, int]:
 
 
 def _execute_seeding(request: _SeedApplyRequest) -> tuple[SeedDelta, int]:
-    signing_key = _resolve_seeding_key(
-        request.spec,
-        request.existing_key,
-        reuse_existing=request.opts.reuse_existing,
-    )
-    total_nodes = sum(len(pack.nodes) for pack in request.packs)
-    total_edges = sum(len(pack.edges) for pack in request.packs)
-    est_chunks = max(1, (total_nodes + 255) // 256 + (total_edges + 255) // 256)
-    chunk_cb = _make_chunk_progress_callback(request.opts, est_chunks)
+    signing_key = _resolve_seeding_key(request.spec, request.existing_key)
+    chunk_cb = _make_chunk_progress_callback(request.opts, request.est_chunks)
     target = _build_seed_target(request.chain, signing_key, chunk_cb, request.seed_target_factory)
     delta = (
         target.preview_delta(request.packs)
@@ -385,28 +372,30 @@ def _execute_seeding(request: _SeedApplyRequest) -> tuple[SeedDelta, int]:
         f"Seeding {len(request.packs)} pack(s) "
         f"({delta.nodes_to_submit:,} nodes, {delta.edges_to_submit:,} edges)..."
     )
-    _emit_event(request.opts, ProvisionPhase.SEEDING, summary, completed=0, total=est_chunks)
-    commits = apply_seed_packs(request.packs, target)
+    _emit_event(
+        request.opts,
+        ProvisionPhase.SEEDING,
+        summary,
+        completed=0,
+        total=request.est_chunks,
+    )
+    try:
+        commits = apply_seed_packs(request.packs, target)
+    except RuntimeError as error:
+        raise SetupError(str(error)) from error
     return delta, len(commits)
 
 
 def _resolve_seeding_key(
     spec: ChainSetupSpec,
     existing_key: Ed25519PrivateKey | None,
-    *,
-    reuse_existing: bool,
 ) -> Ed25519PrivateKey:
     match spec.seeding.key_policy:
         case KeyPolicy.EPHEMERAL:
             return Ed25519PrivateKey.generate()
-        case KeyPolicy.GENERATE:
-            _, generated = ensure_generated_private_key(
-                spec.data_dir, reuse_existing=reuse_existing
-            )
-            return generated
         case KeyPolicy.EXISTING:
             if existing_key is None:
-                raise RuntimeError("existing private key was not pre-validated")
+                raise SetupError("existing private key was not pre-validated")
             return existing_key
 
 
@@ -414,7 +403,7 @@ def _make_chunk_progress_callback(
     opts: ProvisionOptions,
     est_chunks: int,
 ) -> ChunkCallback | None:
-    if opts.on_progress is None and opts.on_event is None:
+    if opts.on_event is None:
         return None
     committed_nodes = 0
     committed_edges = 0
@@ -458,23 +447,6 @@ def _build_seed_target(
     )
 
 
-def _build_outcome(inputs: _OutcomeInputs) -> ProvisionOutcome:
-    return ProvisionOutcome(
-        spec=inputs.spec,
-        config_path=inputs.config_path,
-        dry_run=inputs.chain is None,
-        chain=inputs.chain,
-        seeded_packs=tuple(pack.manifest.pack_id for pack in inputs.packs),
-        seed_licenses=tuple(dict.fromkeys(pack.manifest.license for pack in inputs.packs)),
-        nodes_to_submit=inputs.delta.nodes_to_submit,
-        edges_to_submit=inputs.delta.edges_to_submit,
-        skipped_nodes=inputs.delta.skipped_nodes,
-        skipped_edges=inputs.delta.skipped_edges,
-        transactions_committed=inputs.tx_count,
-        has_lean_packs=any(node.lean is not None for pack in inputs.packs for node in pack.nodes),
-    )
-
-
 def _emit_event(
     opts: ProvisionOptions,
     phase: ProvisionPhase,
@@ -487,5 +459,3 @@ def _emit_event(
         opts.on_event(
             ProvisionEvent(phase=phase, message=message, completed=completed, total=total)
         )
-    if opts.on_progress is not None:
-        opts.on_progress(message)

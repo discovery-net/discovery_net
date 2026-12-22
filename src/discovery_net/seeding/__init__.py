@@ -16,10 +16,13 @@ from discovery_net.seeding.catalog import (
 )
 from discovery_net.seeding.interfaces import SeedTarget
 from discovery_net.seeding.loader import (
+    PUBLIC_DOMAIN_LICENSE,
     apply_seed_packs,
+    check_seed_licenses,
     license_allowed,
     load_seed_pack,
     load_seed_packs,
+    parse_spdx_terms,
     select_seed_packs,
 )
 from discovery_net.seeding.models import (
@@ -42,6 +45,7 @@ from discovery_net.seeding.models import (
 )
 
 __all__ = [
+    "PUBLIC_DOMAIN_LICENSE",
     "ExistingArtifacts",
     "LogicalId",
     "Ref",
@@ -63,9 +67,11 @@ __all__ = [
     "SubmitRejected",
     "SubmitResult",
     "apply_seed_packs",
+    "check_seed_licenses",
     "discover_seed_catalog",
     "license_allowed",
     "load_seed_pack",
     "load_seed_packs",
+    "parse_spdx_terms",
     "select_seed_packs",
 ]

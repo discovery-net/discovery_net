@@ -15,11 +15,17 @@ from typing import Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from discovery_net.seeding import SeedCatalog, SeedPackSummary
+from discovery_net.seeding import (
+    PUBLIC_DOMAIN_LICENSE,
+    SeedCatalog,
+    SeedPackSummary,
+    parse_spdx_terms,
+)
 
 type TaxonomyChoice = Literal["none", "arxiv", "msc2020_l1", "msc2020_l2", "msc2020_l3"]
 
-_PUBLIC_DOMAIN_LICENSE: Final[str] = "CC0-1.0"
+STATEMENTS_CLI_CHOICES: Final[tuple[str, ...]] = ("none", "fc", "fc+sa", "fc+arxiv", "all")
+
 _LARGE_PACK_ID: Final[str] = "msc2020-l3"
 _FC_BASE_PACK: Final[str] = "formal-conjectures"
 _FC_SA_PACK: Final[str] = "formal-conjectures-cc-by-sa"
@@ -83,38 +89,6 @@ _TAXONOMY_CLI_MAP: Final[dict[str, TaxonomyChoice]] = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class LicenseInfo:
-    """Plain-English summary and Inspector-palette accent color for one SPDX term."""
-
-    color: str
-    summary: str
-
-
-LICENSE_INFO: Final[dict[str, LicenseInfo]] = {
-    "CC0-1.0": LicenseInfo(
-        color="#50d7b7",
-        summary="Public domain dedication — no attribution or reuse restrictions.",
-    ),
-    "Apache-2.0": LicenseInfo(
-        color="#90b6ff",
-        summary="Permissive open-source software license for Lean 4 formalizations.",
-    ),
-    "CC-BY-4.0": LicenseInfo(
-        color="#6fd3e6",
-        summary="Attribution required for mathematical prose and docstrings.",
-    ),
-    "CC-BY-SA-4.0": LicenseInfo(
-        color="#ffc16d",
-        summary="Attribution + ShareAlike (Wikipedia, MathOverflow & OEIS statements).",
-    ),
-    "CC-BY-NC-SA-4.0": LicenseInfo(
-        color="#f0b86e",
-        summary="NonCommercial + ShareAlike (MSC2020 taxonomy and area mappings).",
-    ),
-}
-
-
 class SeedIntent(BaseModel):
     """High-level user intent describing what mathematical knowledge to seed."""
 
@@ -143,7 +117,6 @@ class ResolvedSeedPlan:
 
     pack_ids: tuple[str, ...]
     auto_linked_map_ids: tuple[str, ...]
-    node_count: int
     edge_count: int
     area_count: int
     statement_count: int
@@ -163,7 +136,7 @@ class ResolvedSeedPlan:
     def non_cc0_licenses(self) -> tuple[str, ...]:
         """Return unique non-CC0 SPDX expressions required across the resolved closure."""
         return tuple(
-            dict.fromkeys(lic for lic in self.required_licenses if lic != _PUBLIC_DOMAIN_LICENSE)
+            dict.fromkeys(lic for lic in self.required_licenses if lic != PUBLIC_DOMAIN_LICENSE)
         )
 
 
@@ -182,18 +155,6 @@ def resolve_seed_intent(intent: SeedIntent, catalog: SeedCatalog) -> ResolvedSee
     auto_maps = _discover_auto_linked_maps(node_ids, catalog)
     full_closure = catalog.resolve_closure((*available_roots, *auto_maps))
     return _plan_from_closure(full_closure, auto_maps=auto_maps, missing_or_broken=tuple(missing))
-
-
-def resolve_explicit_packs(pack_ids: Sequence[str], catalog: SeedCatalog) -> ResolvedSeedPlan:
-    """Resolve explicit power-user ``pack_ids`` into a ``ResolvedSeedPlan``."""
-    if not pack_ids:
-        return _empty_plan()
-    available, missing = _filter_available_roots(pack_ids, catalog)
-    if not available:
-        return _empty_plan(missing_or_broken=tuple(missing))
-    closure = catalog.resolve_closure(available)
-    auto_maps = tuple(pack.pack_id for pack in closure if pack.group == "mappings")
-    return _plan_from_closure(closure, auto_maps=auto_maps, missing_or_broken=tuple(missing))
 
 
 def intent_from_cli(
@@ -247,13 +208,16 @@ def intent_to_cli_flags(intent: SeedIntent) -> tuple[str, str]:
 
 def split_license_badges(expressions: Sequence[str]) -> tuple[str, ...]:
     """Expand flat ``AND`` SPDX expressions into deduplicated individual badge IDs."""
-    terms = (
-        part.strip()
-        for expr in expressions
-        for part in " ".join(expr.split()).split(" AND ")
-        if part.strip()
-    )
+    terms = (term for expr in expressions for term in _expand_badge_expression(expr))
     return tuple(dict.fromkeys(terms))
+
+
+def _expand_badge_expression(expr: str) -> tuple[str, ...]:
+    try:
+        return parse_spdx_terms(expr)
+    except ValueError:
+        stripped = expr.strip()
+        return (stripped,) if stripped else ()
 
 
 def taxonomy_label(choice: TaxonomyChoice) -> str:
@@ -279,17 +243,17 @@ def _filter_available_roots(
     pack_ids: Sequence[str], catalog: SeedCatalog
 ) -> tuple[list[str], list[str]]:
     available: list[str] = []
-    warnings: list[str] = []
+    missing: list[str] = []
     for pid in pack_ids:
         summary = catalog.by_id(pid)
         if summary is None:
-            warnings.append(f"Seed pack {pid!r} was not found in {catalog.packs_root}.")
+            missing.append(f"Seed pack {pid!r} was not found in {catalog.packs_root}.")
             continue
         if summary.disabled_reason is not None:
-            warnings.append(f"Seed pack {pid!r} is unavailable: {summary.disabled_reason}")
+            missing.append(f"Seed pack {pid!r} is unavailable: {summary.disabled_reason}")
             continue
         available.append(pid)
-    return available, warnings
+    return available, missing
 
 
 def _discover_auto_linked_maps(node_ids: set[str], catalog: SeedCatalog) -> tuple[str, ...]:
@@ -319,7 +283,7 @@ def _plan_from_closure(
             "arXiv-derived statements link to individual arXiv papers with per-paper terms."
         )
     required_licenses = tuple(dict.fromkeys(pack.license for pack in closure if pack.license))
-    non_cc0_packs = tuple(pack for pack in closure if pack.license != _PUBLIC_DOMAIN_LICENSE)
+    non_cc0_packs = tuple(pack for pack in closure if pack.license != PUBLIC_DOMAIN_LICENSE)
     area_count = sum(pack.node_count for pack in closure if pack.group == "taxonomy")
     stmt_count = sum(
         pack.node_count for pack in closure if pack.group in {"statements", "definitions"}
@@ -327,7 +291,6 @@ def _plan_from_closure(
     return ResolvedSeedPlan(
         pack_ids=tuple(pack.pack_id for pack in closure),
         auto_linked_map_ids=auto_maps,
-        node_count=sum(pack.node_count for pack in closure),
         edge_count=sum(pack.edge_count for pack in closure),
         area_count=area_count,
         statement_count=stmt_count,
@@ -344,7 +307,6 @@ def _empty_plan(*, missing_or_broken: tuple[str, ...] = ()) -> ResolvedSeedPlan:
     return ResolvedSeedPlan(
         pack_ids=(),
         auto_linked_map_ids=(),
-        node_count=0,
         edge_count=0,
         area_count=0,
         statement_count=0,

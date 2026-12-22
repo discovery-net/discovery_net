@@ -1,17 +1,17 @@
-"""Concrete ``SeedTarget`` adapter, unified license gating, and Ed25519 key hygiene.
+"""Concrete ``SeedTarget`` adapter and ledger delta scanning for CometBFT nodes.
 
 Shared by ``discovery-net seed`` and ``discovery-net init``. Keeps
 ``SQLiteArtifactLedgerReader`` lazily imported inside ``_scan_ledger`` so
-importing ``discovery_net.setup`` never pulls in ``node``, ``grpc``, or
-``google.protobuf``.
+importing ``discovery_net.setup.seeding_targets`` never pulls in ``node``,
+``grpc``, or ``google.protobuf``.
+
+TODO(#101): Move ``CometBFTSeedTarget``, ``SeedTargetOptions``, ``SeedDelta``,
+and ``count_seed_delta`` into ``discovery_net.submission`` once a neutral
+``storage/`` SQLite reader removes the ``inspector`` dependency.
 """
 
 from __future__ import annotations
 
-import errno
-import os
-import shlex
-import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -21,12 +21,6 @@ from hashlib import sha256
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    load_pem_private_key,
-)
 
 from discovery_net.knowledge_graph import (
     ArtifactRef,
@@ -50,7 +44,6 @@ from discovery_net.seeding import (
     SubmitCommitted,
     SubmitRejected,
     SubmitResult,
-    license_allowed,
 )
 from discovery_net.submission import CometBFTRPCClient, CommittedTx, SubmissionError
 from discovery_net.wire import (
@@ -64,8 +57,6 @@ from discovery_net.wire import (
     sign_transaction,
 )
 
-_PUBLIC_DOMAIN_LICENSE = "CC0-1.0"
-_MAX_PRIVATE_KEY_BYTES = 64 * 1024
 _UTC_NOW: Callable[[], datetime] = partial(datetime.now, UTC)
 
 
@@ -121,94 +112,6 @@ class _LedgerScan:
     node_refs_by_key: Mapping[tuple[SeedNodeKind, str, str], Ref]
     edges: frozenset[tuple[Ref, Ref, SeedEdgeKind]]
     chain_ids: frozenset[str]
-
-
-def check_seed_licenses(packs: Sequence[SeedPack], accepted: frozenset[str]) -> None:
-    """Raise ``ValueError`` if any non-CC0 pack license lacks explicit acceptance."""
-    effective = accepted | frozenset({_PUBLIC_DOMAIN_LICENSE})
-    missing: dict[str, list[str]] = {}
-    for pack in packs:
-        license_id = pack.manifest.license
-        if not license_allowed(license_id, effective):
-            missing.setdefault(license_id, []).append(pack.manifest.pack_id)
-    if missing:
-        details = "; ".join(
-            f"{license_id} ({', '.join(pack_ids)})"
-            for license_id, pack_ids in sorted(missing.items())
-        )
-        flags = " ".join(
-            f"--accept-license {shlex.quote(license_id)}" for license_id in sorted(missing)
-        )
-        raise ValueError(
-            f"seed pack content is written permanently to the ledger; "
-            f"accept non-CC0 license(s) to continue: {details}. Pass: {flags}"
-        )
-
-
-def load_ed25519_private_key(path: Path) -> Ed25519PrivateKey:
-    """Load and validate an unencrypted Ed25519 PEM key with symlink and permission checks."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise ValueError(f"private key path must not be a symlink: {path}") from error
-        raise
-    with os.fdopen(fd, "rb") as stream:
-        st = os.fstat(stream.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"private key path must be a regular file: {path}")
-        if os.name == "posix" and (st.st_mode & 0o077) != 0:
-            mode = oct(st.st_mode & 0o777)
-            raise ValueError(
-                f"private key file {path} has overly permissive permissions ({mode}); "
-                f"restrict it with: chmod 600 {shlex.quote(str(path))}"
-            )
-        if st.st_size > _MAX_PRIVATE_KEY_BYTES:
-            raise ValueError(f"private key file exceeds {_MAX_PRIVATE_KEY_BYTES} bytes: {path}")
-        encoded = stream.read(_MAX_PRIVATE_KEY_BYTES + 1)
-    return _decode_ed25519_pem(encoded)
-
-
-def ensure_generated_private_key(
-    data_dir: Path,
-    *,
-    reuse_existing: bool,
-) -> tuple[Path, Ed25519PrivateKey]:
-    """Create ``<data_dir>/keys/seeder.pem`` (0o700/0o600) or reuse it under ``reuse_existing``."""
-    keys_dir = data_dir / "keys"
-    key_path = keys_dir / "seeder.pem"
-    if key_path.exists() or key_path.is_symlink():
-        if not reuse_existing:
-            raise FileExistsError(
-                f"seeder key already exists at {key_path}; pass --reuse-existing to reuse it"
-            )
-        return key_path, load_ed25519_private_key(key_path)
-
-    keys_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(keys_dir, 0o700)
-    key = Ed25519PrivateKey.generate()
-    encoded = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(key_path, open_flags, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        if os.name == "posix":
-            os.fchmod(stream.fileno(), 0o600)
-        stream.write(encoded)
-    return key_path, key
-
-
-def _decode_ed25519_pem(encoded: bytes) -> Ed25519PrivateKey:
-    try:
-        private_key = load_pem_private_key(encoded, password=None)
-    except (TypeError, ValueError) as error:
-        raise ValueError(
-            "private key file must contain an unencrypted Ed25519 PEM private key"
-        ) from error
-    if not isinstance(private_key, Ed25519PrivateKey):
-        raise ValueError("private key file must contain an Ed25519 private key")
-    return private_key
 
 
 def _delta_from_scan(packs: Sequence[SeedPack], scan: _LedgerScan) -> SeedDelta:
@@ -273,7 +176,7 @@ def _scan_ledger(
     if ledger_path is None or not ledger_path.is_file():
         return _LedgerScan(node_refs_by_key={}, edges=frozenset(), chain_ids=frozenset())
 
-    # Lazy import keeps discovery_net.setup decoupled from node/grpc/protobuf (#111).
+    # Lazy import keeps discovery_net.setup decoupled from node/grpc/protobuf (#101, #111).
     from discovery_net.inspector.sqlite_ledger_reader import SQLiteArtifactLedgerReader
 
     update = SQLiteArtifactLedgerReader(path=ledger_path).updates_after(0)

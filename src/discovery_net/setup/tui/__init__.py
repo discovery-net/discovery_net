@@ -5,10 +5,23 @@ interactive terminal session so importing ``discovery_net.setup`` keeps
 ``textual`` out of ``sys.modules``.
 """
 
-from discovery_net.setup.tui.app import ChainSetupApp, TuiLaunchConfig, TuiOutcome, run_tui_wizard
+from discovery_net.setup.tui.app import (
+    CancelledOutcome,
+    ChainSetupApp,
+    CompletedOutcome,
+    FailedOutcome,
+    InterruptedOutcome,
+    TuiLaunchConfig,
+    TuiOutcome,
+    run_tui_wizard,
+)
 
 __all__ = [
+    "CancelledOutcome",
     "ChainSetupApp",
+    "CompletedOutcome",
+    "FailedOutcome",
+    "InterruptedOutcome",
     "TuiLaunchConfig",
     "TuiOutcome",
     "run_tui_wizard",

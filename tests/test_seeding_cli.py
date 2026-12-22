@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
 import threading
 from collections.abc import Iterator
@@ -178,9 +179,11 @@ def _mock_rpc_server(state: _FakeCometBFTState) -> Iterator[str]:
         server.server_close()
 
 
-def _write_pem_key(path: Path) -> Ed25519PrivateKey:
+def _write_pem_key(path: Path, *, mode: int = 0o600) -> Ed25519PrivateKey:
     key = Ed25519PrivateKey.generate()
     path.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    if os.name == "posix":
+        os.chmod(path, mode)
     return key
 
 
@@ -292,6 +295,24 @@ def test_cli_seed_license_gate_dry_run_and_pem_key(
         applied = json.loads(capsys.readouterr().out)
         assert applied["nodes_to_submit"] == 63
         assert applied["transactions_committed"] == 1
+
+        if os.name == "posix":
+            loose_key = tmp_path / "loose.pem"
+            _write_pem_key(loose_key, mode=0o644)
+            bad_code = main(
+                [
+                    "seed",
+                    "arxiv-math",
+                    "--packs-dir",
+                    str(_PACKS_ROOT),
+                    "--rpc-url",
+                    rpc_url,
+                    "--private-key",
+                    str(loose_key),
+                ]
+            )
+            assert bad_code == 1
+            assert "chmod 600" in capsys.readouterr().err
 
 
 def test_cli_seed_rejects_missing_key_and_missing_pack_arg(

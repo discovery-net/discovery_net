@@ -1,4 +1,4 @@
-# Application messages shared by artifact submitters and nodes.
+"""Application messages shared by artifact submitters and nodes."""
 
 from discovery_net.knowledge_graph.models import Artifact
 from discovery_net.wire.codec import (
@@ -15,6 +15,7 @@ from discovery_net.wire.codec import (
     parse_artifact_ref,
 )
 from discovery_net.wire.envelope import PayloadType, SignedEnvelope, SignedTransaction
+from discovery_net.wire.keys import load_ed25519_private_key
 from discovery_net.wire.signing import (
     sign_artifact,
     sign_transaction,
@@ -45,6 +46,7 @@ __all__ = [
     "encode_signing_payload",
     "encode_transaction",
     "encode_transaction_signing_payload",
+    "load_ed25519_private_key",
     "parse_artifact_ref",
     "sign_artifact",
     "sign_transaction",
