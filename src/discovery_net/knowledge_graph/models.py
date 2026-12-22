@@ -9,6 +9,7 @@ from itertools import pairwise
 from typing import Final
 
 from discovery_net.knowledge_graph.enums import ContributionKind, LeanRole, RelationKind
+from discovery_net.knowledge_graph.errors import ValidationFailure
 from discovery_net.knowledge_graph.grammar import validate_contribution_lean_coherence
 from discovery_net.knowledge_graph.identifiers import ArtifactRef
 
@@ -36,12 +37,12 @@ def _require_non_blank(value: str, field_name: str) -> None:
     if not isinstance(value, str):
         raise TypeError(f"{field_name} must be a string")
     if not value.strip():
-        raise ValueError(f"{field_name} must not be blank")
+        raise ValidationFailure(f"{field_name} must not be blank")
 
 
 def _require_aware(value: datetime, field_name: str) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(f"{field_name} must be timezone-aware")
+        raise ValidationFailure(f"{field_name} must be timezone-aware")
 
 
 def validate_source_file_path(path: str) -> None:
@@ -49,21 +50,23 @@ def validate_source_file_path(path: str) -> None:
     if not isinstance(path, str):
         raise TypeError("path must be a string")
     if not path:
-        raise ValueError("path must not be empty")
+        raise ValidationFailure("path must not be empty")
     if path.startswith("/") or path.endswith("/"):
-        raise ValueError("path must be a relative POSIX path without leading or trailing slash")
+        raise ValidationFailure(
+            "path must be a relative POSIX path without leading or trailing slash"
+        )
     if "\\" in path:
-        raise ValueError("path must use POSIX forward slashes")
+        raise ValidationFailure("path must use POSIX forward slashes")
     if any(ord(character) < 32 or ord(character) == 127 for character in path):
-        raise ValueError("path must not contain control characters")
+        raise ValidationFailure("path must not contain control characters")
     if len(path.encode("utf-8")) > MAX_SOURCE_FILE_PATH_BYTES:
-        raise ValueError(f"path must not exceed {MAX_SOURCE_FILE_PATH_BYTES} UTF-8 bytes")
+        raise ValidationFailure(f"path must not exceed {MAX_SOURCE_FILE_PATH_BYTES} UTF-8 bytes")
     segments = path.split("/")
     for segment in segments:
         if not segment or segment in {".", ".."}:
-            raise ValueError("path must not contain empty, '.', or '..' segments")
+            raise ValidationFailure("path must not contain empty, '.', or '..' segments")
         if len(segment.encode("utf-8")) > MAX_SOURCE_FILE_SEGMENT_BYTES:
-            raise ValueError(
+            raise ValidationFailure(
                 f"path segment must not exceed {MAX_SOURCE_FILE_SEGMENT_BYTES} UTF-8 bytes"
             )
 
@@ -72,19 +75,33 @@ def validate_lean_module_path(path: str) -> None:
     """Validate that a `.lean` path maps to a safe, non-reserved Lean module name."""
     validate_source_file_path(path)
     if not path.endswith(".lean"):
-        raise ValueError("Lean module path must end with '.lean'")
+        raise ValidationFailure("Lean module path must end with '.lean'")
     filename = path.rsplit("/", maxsplit=1)[-1]
     if len(filename.encode("utf-8")) > MAX_LEAN_FILENAME_BYTES:
-        raise ValueError(f"Lean filename must not exceed {MAX_LEAN_FILENAME_BYTES} UTF-8 bytes")
+        raise ValidationFailure(
+            f"Lean filename must not exceed {MAX_LEAN_FILENAME_BYTES} UTF-8 bytes"
+        )
     stem = path[: -len(".lean")]
     segments = stem.split("/")
     if any(
         segment in _DISALLOWED_LEAN_SEGMENTS or _LEAN_MODULE_SEGMENT_RE.fullmatch(segment) is None
         for segment in segments
     ):
-        raise ValueError(f"Lean module path contains an invalid module segment: {path}")
+        raise ValidationFailure(
+            f"Lean module path contains an invalid module segment: {path}",
+            public_reason=(
+                "Lean module path contains an invalid module segment "
+                "(segments must match [A-Za-z_][A-Za-z0-9_]* and must not be '_' or '_root_')"
+            ),
+        )
     if segments[0].casefold() in _RESERVED_LEAN_ROOTS_FOLDED:
-        raise ValueError(f"Lean module path uses a reserved top-level module: {segments[0]}")
+        reserved = ", ".join(sorted(RESERVED_LEAN_ROOT_MODULES))
+        raise ValidationFailure(
+            f"Lean module path uses a reserved top-level module: {segments[0]}",
+            public_reason=(
+                f"Lean module path uses a reserved top-level module ({reserved}; case-insensitive)"
+            ),
+        )
 
 
 def _validate_lean_toolchain(value: str) -> None:
@@ -95,7 +112,7 @@ def _validate_lean_toolchain(value: str) -> None:
         or value.startswith("/")
         or value.endswith("/")
     ):
-        raise ValueError("toolchain must be a valid ASCII Lean toolchain pin")
+        raise ValidationFailure("toolchain must be a valid ASCII Lean toolchain pin")
 
 
 def _validate_lean_declaration(value: str) -> None:
@@ -105,19 +122,19 @@ def _validate_lean_declaration(value: str) -> None:
         segment in _DISALLOWED_LEAN_SEGMENTS or _LEAN_DECL_SEGMENT_RE.fullmatch(segment) is None
         for segment in segments
     ):
-        raise ValueError("declaration must be a valid dot-separated Lean identifier")
+        raise ValidationFailure("declaration must be a valid dot-separated Lean identifier")
 
 
 def _validate_sorted_unique_refs(refs: tuple[ArtifactRef, ...], field_name: str) -> None:
     if not isinstance(refs, tuple):
         raise TypeError(f"{field_name} must be a tuple")
     for ref in refs:
-        _require_non_blank(ref, field_name)
+        _require_non_blank(ref, f"{field_name} entries")
     for previous, current in pairwise(refs):
         if previous == current:
-            raise ValueError(f"{field_name} must not contain duplicate references")
+            raise ValidationFailure(f"{field_name} must not contain duplicate references")
         if previous > current:
-            raise ValueError(f"{field_name} must be strictly sorted")
+            raise ValidationFailure(f"{field_name} must be strictly sorted")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -158,39 +175,43 @@ class LeanSpec:
         _validate_sorted_unique_refs(self.dependencies, "dependencies")
         _validate_sorted_unique_refs(self.assumptions, "assumptions")
         if len(self.dependencies) > MAX_LEAN_DEPENDENCIES:
-            raise ValueError(f"dependencies must not exceed {MAX_LEAN_DEPENDENCIES} references")
+            raise ValidationFailure(
+                f"dependencies must not exceed {MAX_LEAN_DEPENDENCIES} references"
+            )
         if len(self.assumptions) > MAX_LEAN_ASSUMPTIONS:
-            raise ValueError(f"assumptions must not exceed {MAX_LEAN_ASSUMPTIONS} references")
+            raise ValidationFailure(
+                f"assumptions must not exceed {MAX_LEAN_ASSUMPTIONS} references"
+            )
 
         if self.role is LeanRole.CONTEXT:
             if self.declaration is not None:
-                raise ValueError("context LeanSpec must not set declaration")
+                raise ValidationFailure("context LeanSpec must not set declaration")
             if self.target is not None:
-                raise ValueError("context LeanSpec must not set target")
+                raise ValidationFailure("context LeanSpec must not set target")
             if self.assumptions:
-                raise ValueError("context LeanSpec must not set assumptions")
+                raise ValidationFailure("context LeanSpec must not set assumptions")
         elif self.role is LeanRole.STATEMENT:
             if self.declaration is None:
-                raise ValueError("statement LeanSpec requires declaration")
+                raise ValidationFailure("statement LeanSpec requires declaration")
             if self.target is not None:
-                raise ValueError("statement LeanSpec must not set target")
+                raise ValidationFailure("statement LeanSpec must not set target")
             if self.assumptions:
-                raise ValueError("statement LeanSpec must not set assumptions")
+                raise ValidationFailure("statement LeanSpec must not set assumptions")
         elif self.role is LeanRole.PROOF:
             if self.declaration is None:
-                raise ValueError("proof LeanSpec requires declaration")
+                raise ValidationFailure("proof LeanSpec requires declaration")
         elif self.role is LeanRole.REFUTATION:
             if self.declaration is None:
-                raise ValueError("refutation LeanSpec requires declaration")
+                raise ValidationFailure("refutation LeanSpec requires declaration")
             if self.target is None:
-                raise ValueError("refutation LeanSpec requires target")
+                raise ValidationFailure("refutation LeanSpec requires target")
 
         dep_set = set(self.dependencies)
         assumption_set = set(self.assumptions)
         if dep_set & assumption_set:
-            raise ValueError("dependencies and assumptions must be disjoint")
+            raise ValidationFailure("dependencies and assumptions must be disjoint")
         if self.target is not None and (self.target in dep_set or self.target in assumption_set):
-            raise ValueError("target must not appear in dependencies or assumptions")
+            raise ValidationFailure("target must not appear in dependencies or assumptions")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -213,30 +234,33 @@ class Contribution:
         if not isinstance(self.files, tuple):
             raise TypeError("files must be a tuple")
         if len(self.files) > MAX_CONTRIBUTION_FILES:
-            raise ValueError(f"files must not exceed {MAX_CONTRIBUTION_FILES} files")
+            raise ValidationFailure(f"files must not exceed {MAX_CONTRIBUTION_FILES} files")
         total_bytes = 0
         for source_file in self.files:
             if not isinstance(source_file, SourceFile):
                 raise TypeError("files must contain SourceFile values")
             total_bytes += len(source_file.content.encode("utf-8"))
         if total_bytes > MAX_CONTRIBUTION_FILES_TOTAL_BYTES:
-            raise ValueError(
+            raise ValidationFailure(
                 f"files total content must not exceed "
                 f"{MAX_CONTRIBUTION_FILES_TOTAL_BYTES} UTF-8 bytes"
             )
         for previous, current in pairwise(self.files):
             if previous.path == current.path:
-                raise ValueError("files must not contain duplicate paths")
+                raise ValidationFailure("files must not contain duplicate paths")
             if previous.path > current.path:
-                raise ValueError("files must be strictly sorted by path")
+                raise ValidationFailure("files must be strictly sorted by path")
         file_paths = {source_file.path for source_file in self.files}
         for source_file in self.files:
             segments = source_file.path.split("/")
             for depth in range(1, len(segments)):
                 prefix = "/".join(segments[:depth])
                 if prefix in file_paths:
-                    raise ValueError(
-                        f"file path '{source_file.path}' collides with directory prefix '{prefix}'"
+                    raise ValidationFailure(
+                        f"file path '{source_file.path}' collides with directory prefix '{prefix}'",
+                        public_reason=(
+                            "file path collides with another file acting as a directory prefix"
+                        ),
                     )
 
         if self.lean is not None:
@@ -244,14 +268,14 @@ class Contribution:
                 raise TypeError("lean must be a LeanSpec or None")
             validate_contribution_lean_coherence(self.kind, self.lean)
             if self.lean.entrypoint not in file_paths:
-                raise ValueError("lean entrypoint must match a file path in files")
+                raise ValidationFailure("lean entrypoint must match a file path in files")
             folded_lean_paths: set[str] = set()
             for source_file in self.files:
                 if source_file.path.endswith(".lean"):
                     validate_lean_module_path(source_file.path)
                     folded = source_file.path.casefold()
                     if folded in folded_lean_paths:
-                        raise ValueError("Lean file paths must be unique case-insensitively")
+                        raise ValidationFailure("Lean file paths must be unique case-insensitively")
                     folded_lean_paths.add(folded)
 
 
@@ -269,7 +293,7 @@ class ContributionRelation:
         _require_non_blank(self.to_contribution, "to_contribution")
         _require_aware(self.created_at, "created_at")
         if self.from_contribution == self.to_contribution:
-            raise ValueError("a relation must connect two distinct contributions")
+            raise ValidationFailure("a relation must connect two distinct contributions")
 
 
 type Artifact = Contribution | ContributionRelation

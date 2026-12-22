@@ -18,6 +18,7 @@ from discovery_net.knowledge_graph import (
     NodeSort,
     RelationKind,
     SourceFile,
+    ValidationFailure,
     is_acyclic_relation,
     plane_of,
     relation_plane,
@@ -297,3 +298,66 @@ def test_validate_lean_reference_endpoints_enforces_parity_and_conservativity() 
     # Mismatched toolchains are rejected
     with pytest.raises(ValueError, match="toolchain"):
         validate_lean_reference_endpoints(lean_claim, dependencies=(other_tc_def,))
+
+
+def test_validate_lean_reference_endpoints_names_ref_role_and_toolchain_for_pairs() -> None:
+    lean_claim = _lean_contrib(ContributionKind.CLAIM, LeanRole.STATEMENT)
+    lean_axiom = _lean_contrib(ContributionKind.AXIOM, LeanRole.STATEMENT)
+    lean_proof = _lean_contrib(ContributionKind.PROOF, LeanRole.PROOF)
+    prose_claim = _prose(ContributionKind.CLAIM)
+    other_tc_def = _lean_contrib(
+        ContributionKind.DEFINITION,
+        LeanRole.CONTEXT,
+        toolchain=_OTHER_TOOLCHAIN,
+    )
+
+    with pytest.raises(ValidationFailure) as dep_role_err:
+        validate_lean_reference_endpoints(lean_proof, dependencies=((_DUMMY_REF, lean_claim),))
+    assert str(_DUMMY_REF) in dep_role_err.value.public_reason
+    assert "(context, proof)" in dep_role_err.value.public_reason
+    assert "got 'statement'" in dep_role_err.value.public_reason
+
+    with pytest.raises(ValidationFailure) as dep_tc_err:
+        validate_lean_reference_endpoints(lean_proof, dependencies=((_DUMMY_REF, other_tc_def),))
+    assert str(_DUMMY_REF) in dep_tc_err.value.public_reason
+    assert _OTHER_TOOLCHAIN in dep_tc_err.value.public_reason
+    assert f"does not match contribution toolchain '{_TOOLCHAIN}'" in dep_tc_err.value.public_reason
+
+    with pytest.raises(ValidationFailure) as assumption_err:
+        validate_lean_reference_endpoints(lean_proof, assumptions=((_DUMMY_REF, prose_claim),))
+    assert str(_DUMMY_REF) in assumption_err.value.public_reason
+    assert "unformalized 'claim'" in assumption_err.value.public_reason
+
+    with pytest.raises(ValidationFailure) as target_err:
+        validate_lean_reference_endpoints(lean_proof, target=(_DUMMY_REF, lean_axiom))
+    assert str(_DUMMY_REF) in target_err.value.public_reason
+    assert "must be a claim, not an axiom" in target_err.value.public_reason
+
+
+def test_validate_relation_endpoints_lists_allowed_kinds() -> None:
+    with pytest.raises(ValidationFailure) as err:
+        validate_relation_endpoints(
+            RelationKind.PROVES,
+            _prose(ContributionKind.PROOF),
+            _prose(ContributionKind.AXIOM),
+        )
+    assert "does not allow target kind 'axiom'" in err.value.public_reason
+    assert "(allowed: claim)" in err.value.public_reason
+
+
+def test_validate_lean_reference_endpoints_caps_long_toolchain_strings() -> None:
+    long_attacker_tc = "leanprover/lean4:v4." + ("9" * 280)
+    attacker_proof = _lean_contrib(
+        ContributionKind.PROOF, LeanRole.PROOF, toolchain=long_attacker_tc
+    )
+    normal_def = _lean_contrib(ContributionKind.DEFINITION, LeanRole.CONTEXT, toolchain=_TOOLCHAIN)
+
+    with pytest.raises(ValidationFailure) as err:
+        validate_lean_reference_endpoints(attacker_proof, dependencies=((_DUMMY_REF, normal_def),))
+
+    reason = err.value.public_reason
+    assert str(_DUMMY_REF) in reason
+    assert _TOOLCHAIN in reason
+    assert "does not match contribution toolchain '" in reason
+    assert "..." in reason
+    assert len(reason) <= 256
