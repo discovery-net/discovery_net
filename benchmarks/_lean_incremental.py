@@ -139,9 +139,11 @@ def _worker() -> None:
     print(json.dumps({"compiled": compiled, "replayed": replayed, "warm_up_ms": warm_ups[0]}))
 
 
-def _measure(store: str, stage: str, args: tuple[str, ...]) -> IncrementalSample:
+def _measure(root: Path, store: str, stage: str, args: tuple[str, ...]) -> IncrementalSample:
     command = (sys.executable, "-m", "benchmarks._lean_incremental", *args)
     env = os.environ | {"PYTHONPATH": str(_ROOT / "src")}
+    # Both proof stores start with independent, empty native checker caches.
+    env["XDG_CACHE_HOME"] = str(root / store)
     start = perf_counter()
     child = subprocess.run(command, cwd=_ROOT, env=env, capture_output=True, text=True, check=False)
     wall_ms = (perf_counter() - start) * 1000
@@ -189,8 +191,8 @@ def run_incremental(lean_binary: str) -> list[IncrementalSample]:
             "--require-verified",
         )
         for stage in _draft_stages(source):
-            samples.append(_measure("memory", stage, args))
-            samples.append(_measure("disk", stage, (*args, f"--cache-dir={root / 'cache'}")))
+            samples.append(_measure(root, "memory", stage, args))
+            samples.append(_measure(root, "disk", stage, (*args, f"--cache-dir={root / 'cache'}")))
     return samples
 
 

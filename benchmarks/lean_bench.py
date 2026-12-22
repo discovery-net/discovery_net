@@ -78,6 +78,7 @@ from discovery_net.verification.lean._runner import (  # noqa: E402
 )
 from discovery_net.verification.lean._toolchain import (  # noqa: E402
     _DiscoveredLean,
+    _NativeChecker,
     _ToolchainInfo,
 )
 from discovery_net.verification.lean._workspace import (  # noqa: E402
@@ -479,7 +480,7 @@ def _bench_toolchain(base_dir: Path) -> _ToolchainInfo:
     exe = cdir / "checker"
     exe.write_bytes(b"")
     lean = _DiscoveredLean("4.36.0", base_dir, base_dir, "/mock/lean")
-    return _ToolchainInfo(lean, cdir, cdir / "Run.lean", exe)
+    return _ToolchainInfo(lean, _NativeChecker(exe))
 
 
 def _build_mock_runner_output_bomb_abort(n_calls: int) -> _PreparedTrial:

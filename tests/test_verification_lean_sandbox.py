@@ -67,7 +67,11 @@ from discovery_net.verification.lean._sandbox import (
     select_default_runner,
     validate_mounts,
 )
-from discovery_net.verification.lean._toolchain import _DiscoveredLean, _ToolchainInfo
+from discovery_net.verification.lean._toolchain import (
+    _DiscoveredLean,
+    _NativeChecker,
+    _ToolchainInfo,
+)
 from discovery_net.verification.models import (
     Claim,
     Definition,
@@ -138,7 +142,7 @@ def _mock_toolchain(tmp_path: Path) -> _ToolchainInfo:
     exe = cdir / "checker"
     exe.write_bytes(b"")
     return _ToolchainInfo(
-        _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/mock/lean"), cdir, cdir / "Run.lean", exe
+        _DiscoveredLean("4.36.0", tmp_path, tmp_path, "/mock/lean"), _NativeChecker(exe)
     )
 
 

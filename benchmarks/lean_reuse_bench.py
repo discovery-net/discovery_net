@@ -4,7 +4,8 @@
 All measurements use the OS sandbox. Run the whole suite with a pinned Mathlib
 checkout, or pass ``--case startup`` or ``--case incremental`` without Mathlib.
 The JSON report contains every observation, including the first use of each
-resource. Use the same host and sandbox limits when comparing revisions.
+resource. Startup processes share an initially empty native build cache.
+Use the same host and sandbox limits when comparing revisions.
 
 Typical usage example:
     python -m benchmarks.lean_reuse_bench run --mathlib-root ./mathlib4 \\
@@ -23,6 +24,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 
 _ROOT = Path(__file__).resolve().parents[1]
 for directory in (_ROOT, _ROOT / "src"):
@@ -90,11 +92,20 @@ def _check_incremental(rows: list[IncrementalSample]) -> None:
         raise ValueError("Incomplete incremental run")
 
 
+def _check_startup(rows: list[StartupPair]) -> None:
+    """Requires a cold native build and at least one fresh process using it."""
+    if len(rows) < 2 or rows[0].first.native is not True:
+        raise ValueError("Checker reuse requires a native build and at least two processes")
+    for index, pair in enumerate(rows):
+        expected = 1 if index == 0 else 0
+        if pair.first.builds != expected or pair.repeat.builds:
+            raise ValueError(f"Expected {expected} startup builds and zero on repeat: {pair}")
+
+
 def _check_thresholds(report: Report) -> None:
     """Checks work counts without imposing hardware-dependent timing limits."""
-    for pair in report.startup:
-        if pair.first.builds != 1 or pair.repeat.builds:
-            raise ValueError(f"Expected one build on first use and zero on repeat: {pair}")
+    if report.startup:
+        _check_startup(report.startup)
     for row in report.imports:
         if row.launches > 2:
             raise ValueError(f"More than one compile and one kernel command: {row}")
@@ -110,11 +121,11 @@ def _print_summary(report: Report) -> None:
         first = [pair.first for pair in report.startup]
         print(
             f"Checker builds: {sum(call.builds for call in first)} across {len(first)} processes. "
-            f"Native: {sum(call.native is True for call in first)}. "
-            f"Median first warm-up {median(call.ms for call in first):.1f} ms "
-            f"(build {median(call.build_ms for call in first):.1f} ms), "
-            f"repeat {median(pair.repeat.ms for pair in report.startup):.1f} ms."
+            f"Cold {first[0].ms:.1f} ms (native build: {first[0].native}). "
+            f"Same-process median {median(pair.repeat.ms for pair in report.startup):.2f} ms."
         )
+        if len(first) > 1:
+            print(f"Later processes: median {median(call.ms for call in first[1:]):.1f} ms.")
     if report.imports:
         print(f"Mathlib {report.mathlib_commit}")
         for imported, name in ((False, "Control"), (True, report.mathlib_module)):
@@ -143,7 +154,8 @@ def _measure(binary: str, case: str, trials: int, proofs: int, root: Path | None
     startup, imports, incremental = [], [], []
     if case in ("all", "startup"):
         print(f"Starting {trials} fresh checker processes...", flush=True)
-        startup = [StartupPair(*run_startup(binary)) for _ in range(trials)]
+        with TemporaryDirectory() as directory:
+            startup = [StartupPair(*run_startup(binary, Path(directory))) for _ in range(trials)]
     if root is not None:
         print(f"Checking {proofs} proof pairs with and without {MODULE}...", flush=True)
         imports = run_imports(binary, root, proofs)
@@ -182,7 +194,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--mathlib-root", type=Path, default=os.getenv("DISCOVERY_NET_TEST_MATHLIB")
     )
     parser.add_argument("--out", type=Path, required=True, help="JSON output file")
-    parser.add_argument("--assert-thresholds", action="store_true", help="check work counts")
+    parser.add_argument(
+        "--assert-thresholds",
+        action="store_true",
+        help="check work counts (startup requires a native build and at least two trials)",
+    )
     args = parser.parse_args(argv)
     if args.trials < 1 or args.proofs < 2:
         parser.error("--trials must be positive and --proofs must be at least two")

@@ -5,8 +5,24 @@ from dataclasses import replace
 import pytest
 
 from benchmarks._lean_incremental import DEPENDENCY, PROOF, IncrementalSample
-from benchmarks._lean_probes import MODULE, _proof
-from benchmarks.lean_reuse_bench import _check_incremental
+from benchmarks._lean_probes import MODULE, Startup, _proof
+from benchmarks.lean_reuse_bench import StartupPair, _check_incremental, _check_startup
+
+
+def test_startup_requires_evidence_of_native_reuse() -> None:
+    no_build = Startup(1.0, 0, 0.0, None)
+    cold = StartupPair(Startup(10.0, 1, 9.0, True), no_build)
+    cached = StartupPair(no_build, no_build)
+    fallback = StartupPair(replace(cold.first, native=False), no_build)
+    _check_startup([cold, cached])
+    for rows in (
+        [cold],
+        [fallback, fallback],
+        [cold, cold],
+        [cold, replace(cached, repeat=cold.first)],
+    ):
+        with pytest.raises(ValueError):
+            _check_startup(rows)
 
 
 def test_import_control_changes_only_one_line() -> None:

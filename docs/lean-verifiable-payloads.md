@@ -207,6 +207,22 @@ discovery-net verify --ledger-path ./ledger.sqlite --cache-dir ./verify-cache --
 discovery-net verify --ledger-path ./ledger.sqlite --cgroup-root /sys/fs/cgroup/user.slice/dn-sandbox --require-verified <artifact_ref>
 ```
 
+### Reuse the checker across commands
+
+By default, `verify` and `verify-draft` save one native checker build under
+`$XDG_CACHE_HOME/discovery-net/checker` (default `~/.cache/discovery-net/checker`).
+Keep this path on trusted local storage. Like the Lean toolchain, its contents
+can run as your user. Each command checks the build against the checker source
+and local toolchain, then probes a copy in a fresh workspace. A missing or
+damaged entry triggers a rebuild. The interpreted fallback stays temporary.
+
+You can delete the checker cache at any time. Pass `--no-checker-cache` to skip
+reading or writing it. The separate `--cache-dir` option controls reuse of
+verified proof bundles. Python callers opt in to native build reuse with
+`LeanCheckerConfig(checker_cache_dir=...)`.
+
+### Linux sandbox setup
+
 On Linux, both verification commands run `bwrap` with fail-closed cgroup v2 memory and PID limits and require a writable delegated cgroup v2 directory with `+memory` and `+pids` enabled in `cgroup.subtree_control` via `--cgroup-root` or `DISCOVERY_NET_CGROUP_ROOT` (ignored on macOS). To satisfy the cgroup v2 no-internal-processes rule on systemd hosts, place the CLI process in a sibling `runner` leaf and pass the sibling `jobs` directory as `--cgroup-root`:
 
 ```bash

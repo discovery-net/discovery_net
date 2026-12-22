@@ -284,6 +284,12 @@ def _add_verify_runtime_arguments(verify: argparse.ArgumentParser) -> None:
         type=_non_empty_path,
         help="trusted local checkout of the pinned Mathlib release with compiled Lake cache",
     )
+    verify.add_argument(
+        "--no-checker-cache",
+        dest="use_checker_cache",
+        action="store_false",
+        help="build the Lean checker for this invocation without reading or writing its cache",
+    )
     _add_verify_policy_arguments(verify)
 
 

@@ -11,6 +11,7 @@ All notable changes to Discovery Net are documented in this file.
 
 ### Added
 
+- `verify` and `verify-draft` reuse the native Lean checker across commands. Pass `--no-checker-cache` to build it from scratch. Proof reuse across commands still requires `--cache-dir`.
 - `discovery-net verify-draft` checks a local Lean proof before submission. It runs the same sandboxed verifier as `verify` and can check the proof against a committed claim without signing, broadcasting, or changing the ledger.
 - **Interactive chain setup wizard (`discovery-net init`):** Added a split-pane Textual TUI setup wizard (optional `tui` extra: `pip install 'discovery-net[tui]'`) and scripted intent CLI (`--yes`, `--taxonomy`, `--statements`, `--dry-run`, `--write-config`, `--config <path.json>`, `--accept-license`, `--reuse-existing`, `--json`) to configure, provision, and seed isolated local Docker Compose chains without exposing internal seed pack IDs.
 - **Fast seed pack catalog & shared key/license primitives:** Added zero-corpus-parse pack discovery (`discovery_net.seeding.catalog.discover_seed_catalog`), intent-based seeding with automatic mapping-pack linking (`discovery_net.setup.intent`), shared public SPDX/license helpers in `discovery_net.seeding` (`PUBLIC_DOMAIN_LICENSE`, `parse_spdx_terms`, `license_allowed`, `check_seed_licenses`), and hardened Ed25519 PEM loading in `discovery_net.wire.keys.load_ed25519_private_key` (enforcing `O_NOFOLLOW`, regular-file, POSIX `0o077`, and 64 KiB size checks).

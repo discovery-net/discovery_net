@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +61,19 @@ _TRANSIENT_HEADROOM_BYTES: Final[int] = 64 * 1024 * 1024
 _MIN_CACHE_BUNDLE_MULTIPLIER: Final[int] = 4
 
 
+def _checker_cache_dir() -> Path | None:
+    """Returns the per-user checker location without creating any directories."""
+    base = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    try:
+        if not base.is_absolute():
+            base = Path.home() / ".cache"
+        # POSIX environment variables may contain bytes the checker config cannot encode.
+        str(base).encode("utf-8")
+    except (RuntimeError, KeyError, UnicodeEncodeError):
+        return None
+    return base / "discovery-net" / "checker" if base.is_absolute() else None
+
+
 @dataclass(frozen=True, slots=True)
 class VerificationCliOptions:
     """Validated operational options for one CLI verification run."""
@@ -72,6 +86,7 @@ class VerificationCliOptions:
     mode: Mode = "reuse"
     cache_max_bytes: int = _DEFAULT_CACHE_MAX_BYTES
     cgroup_root: Path | None = None
+    use_checker_cache: bool = True
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -305,6 +320,7 @@ def verify_ledger_artifact(
         allow_unsandboxed=False,
         timeout_seconds=options.timeout_seconds,
         mathlib_root=options.mathlib_root,
+        checker_cache_dir=_checker_cache_dir() if options.use_checker_cache else None,
         sandbox=SandboxConfig(cgroup_root=options.cgroup_root),
     )
     transient = max(_MIN_TRANSIENT_BYTES, 2 * cfg.max_bundle_bytes + _TRANSIENT_HEADROOM_BYTES)

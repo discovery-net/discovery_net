@@ -35,6 +35,7 @@ from discovery_net.verification.lean._closure import (
     _ClosurePolicy,
 )
 from discovery_net.verification.lean._exec import execute_bounded_process
+from discovery_net.verification.lean._kernel import _checker_args
 from discovery_net.verification.lean._mathlib import (
     MATHLIB_SPECS,
     MathlibInstallation,
@@ -68,6 +69,8 @@ from discovery_net.verification.lean._runner import (
 )
 from discovery_net.verification.lean._toolchain import (
     _DiscoveredLean,
+    _InterpretedChecker,
+    _NativeChecker,
     _ToolchainError,
     _ToolchainInfo,
     _ToolchainManager,
@@ -194,9 +197,7 @@ def _mock_toolchain(tmp_path: Path, mathlib: MathlibInstallation | None = None) 
     exe.write_bytes(b"")
     return _ToolchainInfo(
         _DiscoveredLean("4.36.0", tmp_path / "sys", tmp_path / "lib", "/mock/lean"),
-        cdir,
-        cdir / "Run.lean",
-        exe,
+        _NativeChecker(exe),
         mathlib=mathlib,
     )
 
@@ -601,9 +602,9 @@ def test_pinned_library_toolchain_timeout_and_budget_not_negatively_cached(
 
     def _fake_build(
         _self: _ToolchainManager, _lean: _DiscoveredLean, _budget: Budget
-    ) -> tuple[Path, Path, Path | None]:
+    ) -> _InterpretedChecker:
         build_calls.append(1)
-        return tmp_path, tmp_path / "Run.lean", None
+        return _InterpretedChecker(tmp_path / "Run.lean")
 
     monkeypatch.setattr(_ToolchainManager, "_build_checker_dir", _fake_build)
     monkeypatch.setattr(mgr, "_runner", _SpyHostRunner(fail_timeout=True))
@@ -628,9 +629,9 @@ def test_pinned_library_toolchain_permanent_failure_negatively_cached_before_bui
 
     def _fake_build(
         _self: _ToolchainManager, _lean: _DiscoveredLean, _b: Budget
-    ) -> tuple[Path, Path, Path | None]:
+    ) -> _InterpretedChecker:
         build_calls.append(1)
-        return tmp_path, tmp_path / "Run.lean", None
+        return _InterpretedChecker(tmp_path / "Run.lean")
 
     monkeypatch.setattr(_ToolchainManager, "_build_checker_dir", _fake_build)
     spy = _SpyHostRunner()
@@ -1094,13 +1095,8 @@ def _invoke_checker_json(
     resp_path = work_dir / f"resp_{idx}.json"
     req_path = work_dir / f"req_{idx}.json"
     req_path.write_text(json.dumps({**payload, "response_path": str(resp_path)}), encoding="utf-8")
-    args = (
-        (str(tc.checker_executable), str(req_path))
-        if tc.checker_executable is not None
-        else (tc.lean.lean_exe, "--threads=1", "--run", str(tc.checker_runner), str(req_path))
-    )
     spec = _HostCommandSpec(
-        args=args,
+        args=_checker_args(tc, req_path),
         cwd=tc.checker_dir,
         env={
             "LEAN_PATH": f"{tc.lean.libdir}{os.pathsep}{tc.checker_dir}",

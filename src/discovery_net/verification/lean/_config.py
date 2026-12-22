@@ -98,6 +98,9 @@ class LeanCheckerConfig:
         mathlib_version: Lean version whose pinned Mathlib spec enters
             ``policy_fingerprint`` when ``mathlib_root`` is set (defaults to
             ``DEFAULT_MATHLIB_VERSION``).
+        checker_cache_dir: Optional private directory for the native checker
+            build. Use a trusted local path. The default keeps builds ephemeral.
+            This setting does not affect the verification policy or proof store.
     """
 
     lean_binary: str = "lean"
@@ -111,6 +114,7 @@ class LeanCheckerConfig:
     sandbox: SandboxConfig = _DEFAULT_SANDBOX
     mathlib_root: Path | None = None
     mathlib_version: str = DEFAULT_MATHLIB_VERSION
+    checker_cache_dir: Path | None = None
 
     def _validate_mathlib_fields(self) -> None:
         norm = normalize_toolchain_version(self.mathlib_version)
@@ -138,6 +142,8 @@ class LeanCheckerConfig:
     def __post_init__(self) -> None:
         if not is_clean_text(self.lean_binary):
             raise ValueError("lean_binary must be a non-blank valid UTF-8 path without NUL bytes")
+        if self.checker_cache_dir is not None and not is_clean_text(str(self.checker_cache_dir)):
+            raise ValueError("checker_cache_dir must be a non-blank UTF-8 path without NUL bytes")
         self._validate_mathlib_fields()
         if (
             isinstance(self.timeout_seconds, bool)
