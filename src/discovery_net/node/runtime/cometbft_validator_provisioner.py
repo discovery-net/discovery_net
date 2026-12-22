@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import final
 
-from discovery_net.node.runtime._cometbft_config import _CometBFTConfig
 from discovery_net.node.runtime._cometbft_home import _CometBFTHome
 from discovery_net.node.runtime._cometbft_process import _CometBFTProcess
 from discovery_net.node.runtime._validator_identity_files import _VerifiedValidatorIdentity
@@ -32,11 +31,7 @@ class CometBFTValidatorProvisioner:
         if home.exists():
             raise FileExistsError(f"CometBFT home already exists: {home}")
         self._process.require_compatible_command_surface()
-        return _CometBFTHome(
-            path=home,
-            config=_CometBFTConfig(),
-            process=self._process,
-        ).provision_validator()
+        return _CometBFTHome(path=home).provision(process=self._process)
 
     def genesis_validator(
         self,
@@ -59,8 +54,13 @@ class CometBFTValidatorProvisioner:
         identity: ValidatorIdentity,
         genesis_path: Path,
         genesis_trust_anchor: GenesisTrustAnchor,
+        as_validator: bool = True,
     ) -> None:
-        """Bind a pristine validator home to one exact shared network genesis."""
+        """Bind a pristine home to the trusted genesis for its intended role.
+
+        The default requires membership. Set ``as_validator=False`` to require
+        a joining peer whose signing key is absent from the validator set.
+        """
         if not isinstance(identity, ValidatorIdentity):
             raise TypeError("identity must be a ValidatorIdentity")
         if not isinstance(genesis_path, Path):
@@ -72,10 +72,6 @@ class CometBFTValidatorProvisioner:
             path=genesis_path,
             trust_anchor=genesis_trust_anchor,
         )
-        _CometBFTHome(
-            path=identity.directory,
-            config=_CometBFTConfig(),
-            process=self._process,
-        ).install_validator_genesis(
-            genesis=genesis,
+        _CometBFTHome(path=identity.directory).install_genesis(
+            genesis=genesis, as_validator=as_validator
         )

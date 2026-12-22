@@ -122,6 +122,7 @@ def _install_genesis(arguments: argparse.Namespace) -> None:
         identity=ValidatorIdentity(directory=arguments.home),
         genesis_path=arguments.genesis,
         genesis_trust_anchor=trust_anchor,
+        as_validator=not arguments.non_validator,
     )
     _emit(
         _InstalledGenesisOutput(
@@ -160,7 +161,7 @@ def _argument_parser() -> argparse.ArgumentParser:
 
     initialize = commands.add_parser(
         "initialize-validator",
-        help="create one unstarted validator home",
+        help="create an unbound home with fresh node and validator keys",
     )
     initialize.add_argument("--home", required=True, type=Path)
     initialize.add_argument("--cometbft-binary", default=Path("cometbft"), type=Path)
@@ -186,7 +187,10 @@ def _argument_parser() -> argparse.ArgumentParser:
 
     install = commands.add_parser(
         "install-genesis",
-        help="bind one unstarted validator home to the exact shared genesis",
+        help="bind one unstarted home to the exact shared genesis",
+    )
+    install.add_argument(
+        "--non-validator", action="store_true", help="require a key outside the validator set"
     )
     install.add_argument("--home", required=True, type=Path)
     install.add_argument("--genesis", required=True, type=Path)

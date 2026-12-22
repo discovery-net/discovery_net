@@ -3,7 +3,6 @@
 from pathlib import Path
 from typing import NoReturn, final
 
-from discovery_net.node.runtime._cometbft_config import _CometBFTConfig
 from discovery_net.node.runtime._cometbft_home import _CometBFTHome
 from discovery_net.node.runtime._cometbft_process import _CometBFTProcess
 from discovery_net.node.runtime.genesis import _VerifiedGenesis
@@ -32,11 +31,7 @@ class CometBFTNodeLauncher:
         )
         process = _CometBFTProcess(binary=self._binary)
         process.require_compatible_command_surface()
-        _CometBFTHome(
-            path=settings.home,
-            config=_CometBFTConfig(),
-            process=process,
-        ).prepare(genesis=genesis, settings=settings)
+        _CometBFTHome(path=settings.home).prepare(genesis=genesis, settings=settings)
         process.exec(
             home=settings.home,
             genesis_sha256=settings.genesis_trust_anchor.expected_sha256,

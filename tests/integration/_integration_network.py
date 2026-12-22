@@ -17,15 +17,8 @@ from discovery_net.node import ArtifactLedgerSnapshot, LocalArtifactLedger
 from discovery_net.node.runtime import (
     CometBFTGenesisWriter,
     CometBFTValidatorProvisioner,
-    Endpoint,
     GenesisTrustAnchor,
-    NodeLaunchSettings,
-    PeerAdmissionPolicy,
 )
-from discovery_net.node.runtime._cometbft_config import _CometBFTConfig
-from discovery_net.node.runtime._cometbft_home import _CometBFTHome
-from discovery_net.node.runtime._cometbft_process import _CometBFTProcess
-from discovery_net.node.runtime.genesis import _VerifiedGenesis
 from tests.integration._integration_node import IntegrationNode
 
 _CONVERGENCE_TIMEOUT_SECONDS = 20
@@ -130,7 +123,6 @@ class IntegrationNetwork:
                 chain_id=chain_id,
                 first_index=validators,
                 count=non_validators,
-                ports=ports,
             )
         nodes = tuple(
             _node(
@@ -347,44 +339,21 @@ def _prepare_joining_homes(
     chain_id: str,
     first_index: int,
     count: int,
-    ports: tuple[int, ...],
 ) -> None:
     genesis_content = genesis_path.read_bytes()
     trust_anchor = GenesisTrustAnchor(
         expected_chain_id=chain_id,
         expected_sha256=hashlib.sha256(genesis_content).hexdigest(),
     )
-    verified = _VerifiedGenesis.from_path(
-        path=genesis_path,
-        trust_anchor=trust_anchor,
-    )
-    process = _CometBFTProcess(binary=binary)
-    process.require_compatible_command_surface()
-
+    provisioner = CometBFTValidatorProvisioner(binary=binary)
     for index in range(first_index, first_index + count):
-        application_port, rpc_port, p2p_port = ports[index * 3 : index * 3 + 3]
-        settings = NodeLaunchSettings(
-            home=homes_root / f"node{index}",
-            moniker=f"node{index}",
+        identity = provisioner.initialize_home(home=homes_root / f"node{index}")
+        provisioner.install_genesis(
+            identity=identity,
             genesis_path=genesis_path,
             genesis_trust_anchor=trust_anchor,
-            abci_endpoint=Endpoint(host="127.0.0.1", port=application_port),
-            rpc_listen_endpoint=Endpoint(host="127.0.0.1", port=rpc_port),
-            p2p_listen_endpoint=Endpoint(host="127.0.0.1", port=p2p_port),
-            p2p_advertised_endpoint=Endpoint(host="127.0.0.1", port=p2p_port),
-            peer_exchange=False,
-            peer_admission=PeerAdmissionPolicy(
-                address_book_strict=False,
-                allow_duplicate_ip=True,
-            ),
-            create_empty_blocks=False,
-            log_level="error",
+            as_validator=False,
         )
-        _CometBFTHome(
-            path=settings.home,
-            config=_CometBFTConfig(),
-            process=process,
-        ).prepare(genesis=verified, settings=settings)
 
 
 def _peer_memberships(

@@ -1,5 +1,6 @@
 # Exposes the public configuration and launcher for one local CometBFT process.
 
+from discovery_net.node.runtime._atomic_files import replace_file
 from discovery_net.node.runtime.cometbft_genesis_writer import CometBFTGenesisWriter
 from discovery_net.node.runtime.cometbft_node_launcher import CometBFTNodeLauncher
 from discovery_net.node.runtime.cometbft_validator_provisioner import (
@@ -24,4 +25,5 @@ __all__ = [
     "PeerAddress",
     "PeerAdmissionPolicy",
     "ValidatorIdentity",
+    "replace_file",
 ]

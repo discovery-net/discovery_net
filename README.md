@@ -44,6 +44,16 @@ discovery-node --help
 discovery-cometbft --help
 ```
 
+First launch requires an initialized home with an installed genesis. For a new nonvoting peer, use the chain ID and digest received from a trusted source. Every CometBFT home has a validator key. Only keys listed in genesis can vote at launch.
+
+```bash
+discovery-network initialize-validator --home "$COMET_HOME"
+discovery-network install-genesis --non-validator --home "$COMET_HOME" \
+  --genesis "$GENESIS_FILE" --chain-id "$CHAIN_ID" --genesis-sha256 "$GENESIS_SHA256"
+```
+
+For a genesis validator, omit `--non-validator` and use a key whose public descriptor was included in genesis. For Docker, provision `$COMETBFT_DATA_DIRECTORY/cometbft` as the container user before starting the stack. Never reinitialize an existing home.
+
 The [Docker Compose stack](https://github.com/discovery-net/discovery_net/blob/main/deploy/docker/compose.yaml) runs the application, CometBFT and a loopback RPC proxy. It expects a provisioned node, a trusted genesis file and an existing P2P network. It publishes no inbound P2P port.
 
 For an existing deployment, keep the original data directories, project name, environment file and network. Stop the old stack from its original checkout before switching Compose files. Unset exported Compose settings that would override the saved values. Set `NODE_ENV_FILE` to the path of the node’s environment file.

@@ -6,14 +6,13 @@ import subprocess
 from pathlib import Path
 
 from discovery_net.node.runtime import (
+    CometBFTValidatorProvisioner,
     Endpoint,
     GenesisTrustAnchor,
     NodeLaunchSettings,
     PeerAdmissionPolicy,
 )
-from discovery_net.node.runtime._cometbft_config import _CometBFTConfig
 from discovery_net.node.runtime._cometbft_home import _CometBFTHome
-from discovery_net.node.runtime._cometbft_process import _CometBFTProcess
 from discovery_net.node.runtime.genesis import _VerifiedGenesis
 
 
@@ -46,19 +45,14 @@ def test_real_cometbft_initialization_installs_trusted_genesis_and_preserves_ide
             allow_duplicate_ip=True,
         ),
     )
-    process = _CometBFTProcess(binary=cometbft_binary)
-    home = _CometBFTHome(
-        path=settings.home,
-        config=_CometBFTConfig(),
-        process=process,
-    )
+    provisioner = CometBFTValidatorProvisioner(binary=cometbft_binary)
+    identity = provisioner.initialize_home(home=settings.home)
+    home = _CometBFTHome(path=settings.home)
     verified = _VerifiedGenesis.from_path(
         path=genesis_path,
         trust_anchor=trust_anchor,
     )
 
-    process.require_compatible_command_surface()
-    home.prepare(genesis=verified, settings=settings)
     first_node_id = _run(
         (str(cometbft_binary), "show-node-id", "--home", str(settings.home))
     ).strip()
@@ -70,6 +64,12 @@ def test_real_cometbft_initialization_installs_trusted_genesis_and_preserves_ide
         for validator in document.get("validators", [])
     }
 
+    provisioner.install_genesis(
+        identity=identity,
+        genesis_path=genesis_path,
+        genesis_trust_anchor=trust_anchor,
+        as_validator=False,
+    )
     home.prepare(genesis=verified, settings=settings)
 
     assert (settings.home / "config" / "genesis.json").read_bytes() == genesis_content

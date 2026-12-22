@@ -59,6 +59,25 @@ class DockerNode:
         """Return the host-local client for this node's RPC proxy."""
         return CometBFTRPCClient(url=f"http://127.0.0.1:{self.rpc_port}")
 
+    def provision_nonvalidator(self) -> None:
+        """Bind a new peer before bringing up either long-running service."""
+        command = ("run", "--rm", "--no-deps", "cometbft", "discovery-network")
+        home = "/var/lib/discovery-net/cometbft"
+        self._compose(*command, "initialize-validator", "--home", home)
+        self._compose(
+            *command,
+            "install-genesis",
+            "--non-validator",
+            "--home",
+            home,
+            "--genesis",
+            "/run/discovery-net/genesis.json",
+            "--chain-id",
+            self.chain_id,
+            "--genesis-sha256",
+            self.genesis_sha256,
+        )
+
     def start(self) -> None:
         """Start this node independently and wait for host-local RPC."""
         self._compose("up", "-d", "--no-build")
