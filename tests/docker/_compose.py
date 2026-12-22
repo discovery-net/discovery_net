@@ -13,7 +13,8 @@ from typing import cast
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from discovery_net.node import ArtifactLedgerSnapshot, SQLiteArtifactLedgerStore
+from discovery_net.inspector import SQLiteArtifactLedgerReader
+from discovery_net.node import ArtifactLedgerEntry
 from tests.integration._cometbft_rpc_client import CometBFTRPCClient
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -52,11 +53,6 @@ class DockerNode:
     def ledger_data_directory(self) -> Path:
         """Return the host directory containing only application state."""
         return self.root / "ledger"
-
-    @property
-    def ledger_path(self) -> Path:
-        """Return the host-visible artifact ledger path."""
-        return self.ledger_data_directory / "artifact-ledger.sqlite"
 
     @property
     def rpc(self) -> CometBFTRPCClient:
@@ -109,11 +105,12 @@ class DockerNode:
             time.sleep(0.1)
         raise AssertionError(f"{self.project} did not connect to {sorted(expected)}\n{self.logs()}")
 
-    def snapshot(self) -> ArtifactLedgerSnapshot | None:
-        """Load this node's committed application state from its isolated store."""
-        if not self.ledger_path.exists():
-            return None
-        return SQLiteArtifactLedgerStore(path=self.ledger_path).load()
+    def committed_entries(self) -> tuple[ArtifactLedgerEntry, ...]:
+        """Read the live node's ledger without acquiring a write lock during polling."""
+        path = self.ledger_data_directory / "artifact-ledger.sqlite"
+        if not path.is_file():
+            return ()
+        return SQLiteArtifactLedgerReader(path=path).updates_after(0).entries
 
     def assert_remote_rpc_is_unreachable(self, remote_alias: str, remote_port: int) -> None:
         """Require both P2P-direct and Docker-host routes to reject remote RPC."""
@@ -254,10 +251,9 @@ def wait_for_matching_entries(nodes: tuple[DockerNode, ...], minimum_entries: in
     """Wait until every supplied node has the same committed artifact history."""
     deadline = time.monotonic() + _STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        histories = [s.entries for node in nodes if (s := node.snapshot()) is not None]
+        histories = [node.committed_entries() for node in nodes]
         if (
-            len(histories) == len(nodes)
-            and all(len(entries) >= minimum_entries for entries in histories)
+            all(len(history) >= minimum_entries for history in histories)
             and len(set(histories)) == 1
         ):
             return
