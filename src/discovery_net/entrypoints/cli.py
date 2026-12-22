@@ -26,6 +26,7 @@ from discovery_net.entrypoints._seeding_target import (
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
     VerificationCliResult,
+    default_checker_cache_dir,
     verify_ledger_artifact,
 )
 from discovery_net.entrypoints.graphql import GraphQLQueryExecutor
@@ -333,12 +334,22 @@ def _graphql(arguments: argparse.Namespace) -> int:
 
 
 def _verify(arguments: argparse.Namespace) -> int:
+    checker_cache_dir = (
+        None
+        if arguments.no_checker_cache
+        else (
+            arguments.checker_cache_dir
+            if arguments.checker_cache_dir is not None
+            else default_checker_cache_dir()
+        )
+    )
     options = VerificationCliOptions(
         lean_binary=arguments.lean_binary,
         mathlib_root=arguments.mathlib_root,
         timeout_seconds=arguments.timeout_seconds,
         total_timeout_seconds=arguments.total_timeout_seconds,
         cache_dir=arguments.cache_dir,
+        checker_cache_dir=checker_cache_dir,
         mode=arguments.mode,
         cgroup_root=arguments.cgroup_root,
     )

@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 from typing import Final, assert_never
@@ -57,6 +58,19 @@ _TRANSIENT_HEADROOM_BYTES: Final[int] = 64 * 1024 * 1024
 _MIN_CACHE_BUNDLE_MULTIPLIER: Final[int] = 4
 
 
+def default_checker_cache_dir() -> Path | None:
+    """Returns the default per-user cache directory for compiled Lean checker binaries."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "")
+    if xdg:
+        xdg_path = Path(xdg)
+        if xdg_path.is_absolute():
+            return xdg_path / "discovery-net" / "checker"
+    try:
+        return Path.home() / ".cache" / "discovery-net" / "checker"
+    except (KeyError, RuntimeError):
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class VerificationCliOptions:
     """Validated operational options for one CLI verification run."""
@@ -66,6 +80,7 @@ class VerificationCliOptions:
     timeout_seconds: float = 60.0
     total_timeout_seconds: float = 300.0
     cache_dir: Path | None = None
+    checker_cache_dir: Path | None = field(default_factory=default_checker_cache_dir)
     mode: Mode = "reuse"
     cache_max_bytes: int = _DEFAULT_CACHE_MAX_BYTES
     cgroup_root: Path | None = None
@@ -292,6 +307,7 @@ def verify_ledger_artifact(
         allow_unsandboxed=False,
         timeout_seconds=options.timeout_seconds,
         mathlib_root=options.mathlib_root,
+        checker_cache_dir=options.checker_cache_dir,
         sandbox=SandboxConfig(cgroup_root=options.cgroup_root),
     )
     transient = max(_MIN_TRANSIENT_BYTES, 2 * cfg.max_bundle_bytes + _TRANSIENT_HEADROOM_BYTES)

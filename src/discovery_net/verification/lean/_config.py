@@ -98,6 +98,10 @@ class LeanCheckerConfig:
         mathlib_version: Lean version whose pinned Mathlib spec enters
             ``policy_fingerprint`` when ``mathlib_root`` is set (defaults to
             ``DEFAULT_MATHLIB_VERSION``).
+        checker_cache_dir: Optional directory for persisting compiled,
+            SHA-256-verified ``_discovery_verify`` checker binaries across
+            processes. Operational only (does not affect
+            ``policy_fingerprint``). Defaults to ``None`` (ephemeral temp dir).
     """
 
     lean_binary: str = "lean"
@@ -111,6 +115,7 @@ class LeanCheckerConfig:
     sandbox: SandboxConfig = _DEFAULT_SANDBOX
     mathlib_root: Path | None = None
     mathlib_version: str = DEFAULT_MATHLIB_VERSION
+    checker_cache_dir: Path | None = None
 
     def _validate_mathlib_fields(self) -> None:
         norm = normalize_toolchain_version(self.mathlib_version)
@@ -135,10 +140,21 @@ class LeanCheckerConfig:
                 "mathlib_root must be a non-blank single-line UTF-8 path without NUL or pathsep"
             )
 
+    def _validate_checker_cache_dir(self) -> None:
+        if self.checker_cache_dir is None:
+            return
+        raw = str(self.checker_cache_dir)
+        if not is_clean_text(raw) or os.pathsep in raw or "\n" in raw or "\r" in raw:
+            raise ValueError(
+                "checker_cache_dir must be a non-blank single-line UTF-8 path "
+                "without NUL or pathsep"
+            )
+
     def __post_init__(self) -> None:
         if not is_clean_text(self.lean_binary):
             raise ValueError("lean_binary must be a non-blank valid UTF-8 path without NUL bytes")
         self._validate_mathlib_fields()
+        self._validate_checker_cache_dir()
         if (
             isinstance(self.timeout_seconds, bool)
             or not math.isfinite(self.timeout_seconds)

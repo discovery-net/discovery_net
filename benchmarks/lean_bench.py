@@ -15,6 +15,9 @@ Usage:
 
     # 4. Run optional live Lean 4.36.0 compile_and_check vs zero-compile replay benchmark
     .venv/bin/python benchmarks/lean_bench.py run --live-lean
+
+    # 5. Run optional cold ephemeral vs. persistent checker-cache warm_up benchmark
+    .venv/bin/python benchmarks/lean_bench.py run --live-warmup-cache --trials 3
 """
 
 import argparse
@@ -163,6 +166,7 @@ class RunSettings:
     scenarios: tuple[ScenarioName, ...]
     assert_thresholds: bool
     live_lean: bool
+    live_warmup_cache: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +205,31 @@ class LiveLeanSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class WarmUpCacheModeResult:
+    """Cold ephemeral vs. persistent SHA-256-verified checker cache ``warm_up`` timings."""
+
+    mode: Literal["unsandboxed", "sandboxed"]
+    sandbox_policy_tag: str
+    trials: int
+    cold_ephemeral_median_ms: float
+    cold_cache_populate_ms: float
+    warm_cache_hit_median_ms: float
+    speedup_vs_ephemeral: float
+    cache_entry_bytes: int
+    checker_executable_bytes: int
+    post_warmup_verify_ok: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WarmUpCacheSummary:
+    """Isolated cold-vs-cached ``warm_up`` benchmark summary (zero Mathlib imports)."""
+
+    lean_binary: str
+    load_avg_1m: float | None
+    modes: tuple[WarmUpCacheModeResult, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class BenchmarkReport:
     """Self-describing JSON report for a complete Lean benchmark run."""
 
@@ -218,6 +247,7 @@ class BenchmarkReport:
     measured_trials: int
     results: list[ScenarioResult]
     live_lean: LiveLeanSummary | None = None
+    warmup_cache: WarmUpCacheSummary | None = None
 
 
 class _PlotAxes(Protocol):
@@ -653,6 +683,97 @@ def _measure_live_pair(
     return round(c_med, 3), round(r_med, 3), round(c_med / r_med if r_med > 0.0 else 0.0, 2)
 
 
+def _file_size_or_zero(path: Path) -> int:
+    try:
+        return path.lstat().st_size
+    except OSError:
+        return 0
+
+
+def _dir_size_bytes(path: Path) -> int:
+    return sum(
+        _file_size_or_zero(Path(root) / name)
+        for root, _dirs, files in os.walk(path, followlinks=False)
+        for name in files
+    )
+
+
+def _measure_single_warmup(cfg: LeanCheckerConfig) -> tuple[float, int, int]:
+    with LeanArtifactChecker(cfg) as chk:
+        t0 = time.perf_counter_ns()
+        err = chk.warm_up(budget=_budget())
+        elapsed_ms = (time.perf_counter_ns() - t0) / _NS_PER_MS
+        if err is not None:
+            raise RuntimeError(f"warm_up failed: {err}")
+        info = chk._toolchain._info
+        assert info is not None
+        exe_bytes = info.checker_executable.stat().st_size if info.checker_executable else 0
+        dir_bytes = _dir_size_bytes(info.checker_dir)
+    return elapsed_ms, dir_bytes, exe_bytes
+
+
+def _verify_cached_checker_once(cfg: LeanCheckerConfig) -> tuple[str, bool]:
+    with LeanArtifactChecker(cfg) as verify_chk:
+        tag = verify_chk._runner.policy_tag.decode("ascii", errors="replace")
+        p_req = _prepare_live_proof_request(verify_chk)
+        p_res = verify_chk.compile_and_check(p_req, budget=_budget())
+        ok = isinstance(p_res, CheckedBundle) and (
+            verify_chk.replay(p_req, p_res.bundle, budget=_budget()) == p_res.checked
+        )
+    return tag, ok
+
+
+def _measure_warmup_cache_mode(
+    lean_bin: str, *, allow_unsandboxed: bool, trials: int
+) -> WarmUpCacheModeResult:
+    ephemeral_cfg = LeanCheckerConfig(
+        lean_binary=lean_bin, allow_unsandboxed=allow_unsandboxed, timeout_seconds=60.0
+    )
+    ephemeral_samples = [_measure_single_warmup(ephemeral_cfg)[0] for _ in range(trials)]
+    with tempfile.TemporaryDirectory(prefix="dn_bench_chk_cache_") as raw_cache:
+        cached_cfg = LeanCheckerConfig(
+            lean_binary=lean_bin,
+            allow_unsandboxed=allow_unsandboxed,
+            timeout_seconds=60.0,
+            checker_cache_dir=Path(raw_cache),
+        )
+        populate_ms, entry_bytes, exe_bytes = _measure_single_warmup(cached_cfg)
+        hit_samples = [_measure_single_warmup(cached_cfg)[0] for _ in range(trials)]
+        tag, ok = _verify_cached_checker_once(cached_cfg)
+    eph_med, hit_med = statistics.median(ephemeral_samples), statistics.median(hit_samples)
+    speedup = eph_med / hit_med if hit_med > 0.0 else 0.0
+    mode_name: Literal["unsandboxed", "sandboxed"] = (
+        "unsandboxed" if allow_unsandboxed else "sandboxed"
+    )
+    return WarmUpCacheModeResult(
+        mode_name,
+        tag,
+        trials,
+        round(eph_med, 3),
+        round(populate_ms, 3),
+        round(hit_med, 3),
+        round(speedup, 2),
+        entry_bytes,
+        exe_bytes,
+        ok,
+    )
+
+
+def _run_warmup_cache_benchmark(trials: int) -> WarmUpCacheSummary:
+    lean_bin = _find_pinned_lean_436()
+    if lean_bin is None:
+        raise RuntimeError("Pinned Lean 4.36.0 toolchain not found for --live-warmup-cache")
+    try:
+        load_1m: float | None = round(os.getloadavg()[0], 2)
+    except OSError:
+        load_1m = None
+    modes = (
+        _measure_warmup_cache_mode(lean_bin, allow_unsandboxed=True, trials=trials),
+        _measure_warmup_cache_mode(lean_bin, allow_unsandboxed=False, trials=trials),
+    )
+    return WarmUpCacheSummary(lean_binary=lean_bin, load_avg_1m=load_1m, modes=modes)
+
+
 def _run_live_lean_benchmark(trials: int) -> LiveLeanSummary:
     lean_bin = _find_pinned_lean_436()
     if lean_bin is None:
@@ -809,6 +930,28 @@ def _result_to_dict(item: ScenarioResult) -> dict[str, object]:
     }
 
 
+def _warmup_cache_to_dict(summary: WarmUpCacheSummary) -> dict[str, object]:
+    return {
+        "lean_binary": summary.lean_binary,
+        "load_avg_1m": summary.load_avg_1m,
+        "modes": [
+            {
+                "mode": m.mode,
+                "sandbox_policy_tag": m.sandbox_policy_tag,
+                "trials": m.trials,
+                "cold_ephemeral_median_ms": m.cold_ephemeral_median_ms,
+                "cold_cache_populate_ms": m.cold_cache_populate_ms,
+                "warm_cache_hit_median_ms": m.warm_cache_hit_median_ms,
+                "speedup_vs_ephemeral": m.speedup_vs_ephemeral,
+                "cache_entry_bytes": m.cache_entry_bytes,
+                "checker_executable_bytes": m.checker_executable_bytes,
+                "post_warmup_verify_ok": m.post_warmup_verify_ok,
+            }
+            for m in summary.modes
+        ],
+    }
+
+
 def _report_to_dict(report: BenchmarkReport) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema_version": report.schema_version,
@@ -838,6 +981,8 @@ def _report_to_dict(report: BenchmarkReport) -> dict[str, object]:
             "sandboxed_replay_median_ms": report.live_lean.sandboxed_replay_median_ms,
             "sandboxed_speedup": report.live_lean.sandboxed_speedup,
         }
+    if report.warmup_cache is not None:
+        payload["warmup_cache"] = _warmup_cache_to_dict(report.warmup_cache)
     return payload
 
 
@@ -920,6 +1065,7 @@ def _build_settings(args: argparse.Namespace, sha: str, branch: str) -> RunSetti
         scenarios=selected,
         assert_thresholds=args.assert_thresholds,
         live_lean=args.live_lean,
+        live_warmup_cache=args.live_warmup_cache,
     )
 
 
@@ -928,6 +1074,7 @@ def _make_report(
     meta: tuple[str, str, bool],
     results: list[ScenarioResult],
     live_lean: LiveLeanSummary | None = None,
+    warmup_cache: WarmUpCacheSummary | None = None,
 ) -> BenchmarkReport:
     sha, branch, dirty = meta
     return BenchmarkReport(
@@ -945,7 +1092,27 @@ def _make_report(
         measured_trials=settings.trials,
         results=results,
         live_lean=live_lean,
+        warmup_cache=warmup_cache,
     )
+
+
+def _print_warmup_cache(summary: WarmUpCacheSummary) -> None:
+    print(
+        f"\nLive Lean 4.36.0 Checker-Cache Warm-Up (load_avg_1m={summary.load_avg_1m}):",
+        flush=True,
+    )
+    for item in summary.modes:
+        print(
+            f"  {item.mode} ({item.sandbox_policy_tag}, {item.trials} trials): "
+            f"cold_ephemeral={item.cold_ephemeral_median_ms:.1f} ms | "
+            f"cold_populate={item.cold_cache_populate_ms:.1f} ms | "
+            f"warm_hit={item.warm_cache_hit_median_ms:.1f} ms | "
+            f"speedup={item.speedup_vs_ephemeral:.2f}x | "
+            f"exe={item.checker_executable_bytes // 1024} KiB | "
+            f"entry={item.cache_entry_bytes // 1024} KiB | "
+            f"verify_ok={item.post_warmup_verify_ok}",
+            flush=True,
+        )
 
 
 def run_benchmark(args: argparse.Namespace) -> int:
@@ -972,8 +1139,13 @@ def run_benchmark(args: argparse.Namespace) -> int:
             f"speedup={live_summary.sandboxed_speedup:.2f}x",
             flush=True,
         )
+    warmup_summary: WarmUpCacheSummary | None = None
+    if settings.live_warmup_cache:
+        warmup_summary = _run_warmup_cache_benchmark(min(settings.trials, 5))
+        _print_warmup_cache(warmup_summary)
     if settings.out is not None:
-        _write_report(settings.out, _make_report(settings, meta, results, live_summary))
+        report = _make_report(settings, meta, results, live_summary, warmup_summary)
+        _write_report(settings.out, report)
         print(f"\nSaved {len(results)} scenario(s) to {settings.out}", flush=True)
     return _enforce_thresholds(results, settings.scale) if settings.assert_thresholds else 0
 
@@ -1134,6 +1306,11 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--assert-thresholds", action="store_true", help="fail on slow/leaky runs")
     run_p.add_argument(
         "--live-lean", action="store_true", help="run live Lean 4.36.0 replay speedup"
+    )
+    run_p.add_argument(
+        "--live-warmup-cache",
+        action="store_true",
+        help="run live Lean 4.36.0 cold-ephemeral vs. cached warm_up speedup",
     )
     cmp_p = subparsers.add_parser("compare", help="compare two saved JSON reports")
     cmp_p.add_argument("baseline", help="baseline JSON report")
