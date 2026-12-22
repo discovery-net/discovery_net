@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from functools import lru_cache
+from typing import Self
 
 from multiformats import CID, multihash
 from pydantic import (
@@ -49,27 +50,36 @@ class _SourceFilePayload(_WireModel):
 
 
 class _LeanSpecPayload(_WireModel):
-    assumptions: tuple[StrictStr, ...]
+    assumptions: tuple[ArtifactRef, ...]
     declaration: StrictStr | None
-    dependencies: tuple[StrictStr, ...]
+    dependencies: tuple[ArtifactRef, ...]
     entrypoint: StrictStr
     role: LeanRole
-    target: StrictStr | None
+    target: ArtifactRef | None
     toolchain: StrictStr
 
     @field_validator("target")
     @classmethod
-    def validate_target_ref(cls, value: str | None) -> str | None:
-        if value is not None:
-            parse_artifact_ref(value)
-        return value
+    def validate_target_ref(cls, value: str | None) -> ArtifactRef | None:
+        if value is None:
+            return None
+        return parse_artifact_ref(value)
 
     @field_validator("dependencies", "assumptions")
     @classmethod
-    def validate_ref_tuple(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        for reference in value:
-            parse_artifact_ref(reference)
-        return value
+    def validate_ref_tuple(cls, value: tuple[str, ...]) -> tuple[ArtifactRef, ...]:
+        return tuple(parse_artifact_ref(reference) for reference in value)
+
+    def to_spec(self) -> LeanSpec:
+        return LeanSpec(
+            toolchain=self.toolchain,
+            role=self.role,
+            entrypoint=self.entrypoint,
+            declaration=self.declaration,
+            target=self.target,
+            dependencies=self.dependencies,
+            assumptions=self.assumptions,
+        )
 
 
 class _ContributionPayload(_WireModel):
@@ -79,6 +89,20 @@ class _ContributionPayload(_WireModel):
     kind: ContributionKind
     lean: _LeanSpecPayload | None = None
     title: StrictStr
+
+    def to_artifact(self) -> Contribution:
+        return Contribution(
+            kind=self.kind,
+            title=self.title,
+            body=self.body,
+            created_at=self.created_at,
+            # Validate the Lean spec first to preserve the public error for invalid inputs.
+            lean=self.lean.to_spec() if self.lean is not None else None,
+            files=tuple(
+                SourceFile(path=source_file.path, content=source_file.content)
+                for source_file in self.files
+            ),
+        )
 
 
 class _RelationPayload(_WireModel):
@@ -93,6 +117,14 @@ class _RelationPayload(_WireModel):
         parse_artifact_ref(value)
         return value
 
+    def to_artifact(self) -> ContributionRelation:
+        return ContributionRelation(
+            from_contribution=ArtifactRef(self.from_contribution),
+            to_contribution=ArtifactRef(self.to_contribution),
+            kind=self.kind,
+            created_at=self.created_at,
+        )
+
 
 class _EnvelopePayload(_WireModel):
     chain_id: StrictStr
@@ -100,6 +132,28 @@ class _EnvelopePayload(_WireModel):
     payload_type: PayloadType
     signature: StrictStr
     signer_public_key: StrictStr
+
+    @classmethod
+    def from_envelope(cls, envelope: SignedEnvelope) -> Self:
+        _, payload = _decode_payload(envelope.payload_type, envelope.payload)
+        return cls(
+            chain_id=envelope.chain_id,
+            payload=payload,
+            payload_type=envelope.payload_type,
+            signature=envelope.signature.hex(),
+            signer_public_key=envelope.signer_public_key.hex(),
+        )
+
+    def to_envelope(self) -> SignedEnvelope:
+        envelope = SignedEnvelope(
+            chain_id=self.chain_id,
+            payload_type=self.payload_type,
+            payload=_canonical_json(self.payload),
+            signer_public_key=bytes.fromhex(self.signer_public_key),
+            signature=bytes.fromhex(self.signature),
+        )
+        decode_payload(envelope.payload_type, envelope.payload)
+        return envelope
 
     @field_validator("chain_id")
     @classmethod
@@ -135,42 +189,17 @@ class _TransactionPayload(_WireModel):
 def encode_payload(artifact: Artifact) -> tuple[PayloadType, bytes]:
     """Encode a supported knowledge-graph artifact into canonical JSON bytes."""
 
-    try:
-        if isinstance(artifact, Contribution):
-            lean_payload = (
-                None
-                if artifact.lean is None
-                else _LeanSpecPayload(
-                    assumptions=artifact.lean.assumptions,
-                    declaration=artifact.lean.declaration,
-                    dependencies=artifact.lean.dependencies,
-                    entrypoint=artifact.lean.entrypoint,
-                    role=artifact.lean.role,
-                    target=artifact.lean.target,
-                    toolchain=artifact.lean.toolchain,
-                )
-            )
-            model = _ContributionPayload(
-                body=artifact.body,
-                created_at=artifact.created_at,
-                files=tuple(
-                    _SourceFilePayload(content=source_file.content, path=source_file.path)
-                    for source_file in artifact.files
-                ),
-                kind=artifact.kind,
-                lean=lean_payload,
-                title=artifact.title,
-            )
-            return PayloadType.CONTRIBUTION, _canonical_json(_contribution_value(model))
+    model_type: type[_ContributionPayload | _RelationPayload]
+    match artifact:
+        case Contribution():
+            payload_type, model_type = PayloadType.CONTRIBUTION, _ContributionPayload
+        case ContributionRelation():
+            payload_type, model_type = PayloadType.CONTRIBUTION_RELATION, _RelationPayload
+        case _:
+            raise TypeError("artifact must be a Contribution or ContributionRelation")
 
-        if isinstance(artifact, ContributionRelation):
-            relation = _RelationPayload(
-                created_at=artifact.created_at,
-                from_contribution=artifact.from_contribution,
-                kind=artifact.kind,
-                to_contribution=artifact.to_contribution,
-            )
-            return PayloadType.CONTRIBUTION_RELATION, _canonical_json(_relation_value(relation))
+    try:
+        model = model_type.model_validate(artifact, from_attributes=True)
     except ValidationError as error:
         raise CodecError(
             "artifact fields are invalid",
@@ -179,55 +208,32 @@ def encode_payload(artifact: Artifact) -> tuple[PayloadType, bytes]:
             ),
         ) from error
 
-    raise TypeError("artifact must be a Contribution or ContributionRelation")
+    return payload_type, _canonical_json(_payload_value(model))
 
 
 def decode_payload(payload_type: PayloadType, data: bytes) -> Artifact:
     """Decode one canonical knowledge-graph payload."""
 
+    artifact, _ = _decode_payload(payload_type, data)
+    return artifact
+
+
+def _decode_payload(payload_type: PayloadType, data: bytes) -> tuple[Artifact, JSONObject]:
     if not isinstance(data, bytes):
         raise TypeError("payload data must be bytes")
 
     try:
+        model: _ContributionPayload | _RelationPayload
         if payload_type is PayloadType.CONTRIBUTION:
             model = _ContributionPayload.model_validate_json(data)
-            lean_spec = (
-                None
-                if model.lean is None
-                else LeanSpec(
-                    toolchain=model.lean.toolchain,
-                    role=model.lean.role,
-                    entrypoint=model.lean.entrypoint,
-                    declaration=model.lean.declaration,
-                    target=None if model.lean.target is None else ArtifactRef(model.lean.target),
-                    dependencies=tuple(ArtifactRef(ref) for ref in model.lean.dependencies),
-                    assumptions=tuple(ArtifactRef(ref) for ref in model.lean.assumptions),
-                )
-            )
-            artifact: Artifact = Contribution(
-                kind=model.kind,
-                title=model.title,
-                body=model.body,
-                created_at=model.created_at,
-                files=tuple(
-                    SourceFile(path=source_file.path, content=source_file.content)
-                    for source_file in model.files
-                ),
-                lean=lean_spec,
-            )
         elif payload_type is PayloadType.CONTRIBUTION_RELATION:
-            relation = _RelationPayload.model_validate_json(data)
-            artifact = ContributionRelation(
-                from_contribution=ArtifactRef(relation.from_contribution),
-                to_contribution=ArtifactRef(relation.to_contribution),
-                kind=relation.kind,
-                created_at=relation.created_at,
-            )
+            model = _RelationPayload.model_validate_json(data)
         else:
             raise CodecError(
                 "payload type is not supported",
                 public_reason="payload type is not supported",
             )
+        artifact = model.to_artifact()
     except CodecError:
         raise
     except (ValidationError, ValidationFailure, TypeError, ValueError) as error:
@@ -235,8 +241,8 @@ def decode_payload(payload_type: PayloadType, data: bytes) -> Artifact:
             error, label="payload fields are invalid", scope="payload"
         ) from error
 
-    _, canonical = encode_payload(artifact)
-    if canonical != data:
+    value = _payload_value(model)
+    if _canonical_json(value) != data:
         raise CodecError(
             "payload is not canonical",
             public_reason=(
@@ -244,7 +250,7 @@ def decode_payload(payload_type: PayloadType, data: bytes) -> Artifact:
                 "(must be sorted, compact, use UTC 'Z' timestamps, and omit empty files/null lean)"
             ),
         )
-    return artifact
+    return artifact, value
 
 
 def encode_signing_payload(envelope: SignedEnvelope) -> bytes:
@@ -267,7 +273,7 @@ def decode_envelope(data: bytes) -> SignedEnvelope:
 
     try:
         model = _EnvelopePayload.model_validate_json(data)
-        envelope = _envelope_from_model(model)
+        envelope = model.to_envelope()
     except CodecError:
         raise
     except (ValidationError, ValidationFailure, TypeError, ValueError) as error:
@@ -312,7 +318,7 @@ def decode_transaction(data: bytes) -> SignedTransaction:
     total_envelopes = len(model.envelopes)
     for index, envelope in enumerate(model.envelopes):
         try:
-            decoded_envelopes.append(_envelope_from_model(envelope))
+            decoded_envelopes.append(envelope.to_envelope())
         except CodecError as error:
             raise prefix_envelope_error(error, index=index, total=total_envelopes) from error
 
@@ -369,71 +375,16 @@ def _parse_artifact_ref(value: str) -> ArtifactRef:
     return ArtifactRef(value)
 
 
-def _lean_spec_value(model: _LeanSpecPayload) -> JSONObject:
-    return {
-        "assumptions": list(model.assumptions),
-        "declaration": model.declaration,
-        "dependencies": list(model.dependencies),
-        "entrypoint": model.entrypoint,
-        "role": model.role.value,
-        "target": model.target,
-        "toolchain": model.toolchain,
-    }
-
-
-def _contribution_value(model: _ContributionPayload) -> JSONObject:
-    value: JSONObject = {
-        "body": model.body,
-        "created_at": _encode_datetime(model.created_at),
-        "kind": model.kind.value,
-        "title": model.title,
-    }
-    if model.files:
-        value["files"] = [
-            {"content": source_file.content, "path": source_file.path}
-            for source_file in model.files
-        ]
-    if model.lean is not None:
-        value["lean"] = _lean_spec_value(model.lean)
+def _payload_value(model: _ContributionPayload | _RelationPayload) -> JSONObject:
+    # Only files and lean have defaults. Required nulls inside Lean specs stay on the wire.
+    value = model.model_dump(mode="json", exclude_defaults=True, exclude={"created_at"})
+    value["created_at"] = _encode_datetime(model.created_at)
     return value
-
-
-def _relation_value(model: _RelationPayload) -> JSONObject:
-    return {
-        "created_at": _encode_datetime(model.created_at),
-        "from_contribution": model.from_contribution,
-        "kind": model.kind.value,
-        "to_contribution": model.to_contribution,
-    }
 
 
 def _envelope_value(envelope: SignedEnvelope, *, include_signature: bool) -> JSONObject:
-    artifact = decode_payload(envelope.payload_type, envelope.payload)
-    if isinstance(artifact, Contribution):
-        payload_type, payload = encode_payload(artifact)
-        payload_model = _ContributionPayload.model_validate_json(payload)
-        payload_value = _contribution_value(payload_model)
-    else:
-        payload_type, payload = encode_payload(artifact)
-        relation_model = _RelationPayload.model_validate_json(payload)
-        payload_value = _relation_value(relation_model)
-
-    model = _EnvelopePayload(
-        chain_id=envelope.chain_id,
-        payload=payload_value,
-        payload_type=payload_type,
-        signature=envelope.signature.hex(),
-        signer_public_key=envelope.signer_public_key.hex(),
-    )
-    value: JSONObject = {
-        "chain_id": model.chain_id,
-        "payload": model.payload,
-        "payload_type": model.payload_type.value,
-        "signer_public_key": model.signer_public_key,
-    }
-    if include_signature:
-        value["signature"] = model.signature
-    return value
+    model = _EnvelopePayload.from_envelope(envelope)
+    return model.model_dump(mode="json", exclude=None if include_signature else {"signature"})
 
 
 def _transaction_value(
@@ -449,18 +400,6 @@ def _transaction_value(
     if include_signature:
         value["signature"] = transaction.signature.hex()
     return value
-
-
-def _envelope_from_model(model: _EnvelopePayload) -> SignedEnvelope:
-    envelope = SignedEnvelope(
-        chain_id=model.chain_id,
-        payload_type=model.payload_type,
-        payload=_canonical_json(model.payload),
-        signer_public_key=bytes.fromhex(model.signer_public_key),
-        signature=bytes.fromhex(model.signature),
-    )
-    decode_payload(envelope.payload_type, envelope.payload)
-    return envelope
 
 
 def _canonical_json(value: object) -> bytes:

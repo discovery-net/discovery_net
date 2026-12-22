@@ -43,7 +43,10 @@ class CodecError(ValueError):
         self.public_reason: str | None = public_reason
 
 
-def _safe_field_path(loc: tuple[int | str, ...]) -> str | None:
+def _safe_field_path(loc: tuple[int | str, ...], *, scope: str) -> str | None:
+    # Artifact encoding historically validated the Lean spec separately, with local field names.
+    if scope == "artifact" and loc[:1] == ("lean",):
+        loc = loc[1:]
     if not loc:
         return None
     parts: list[str] = []
@@ -65,7 +68,7 @@ def pydantic_public_reason(error: ValidationError, fallback: str, *, scope: str)
         ctx_err = ctx.get("error") if isinstance(ctx, dict) else None
         if not isinstance(ctx_err, ValidationFailure):
             continue
-        field_path = _safe_field_path(item.get("loc", ()))
+        field_path = _safe_field_path(item.get("loc", ()), scope=scope)
         return (
             f"{ctx_err.public_reason} (field '{field_path}')"
             if field_path is not None
@@ -79,7 +82,7 @@ def pydantic_public_reason(error: ValidationError, fallback: str, *, scope: str)
         return f"{scope} must be valid UTF-8 JSON"
     if err_type == "extra_forbidden":
         return f"{fallback}: unexpected field"
-    field_path = _safe_field_path(first.get("loc", ()))
+    field_path = _safe_field_path(first.get("loc", ()), scope=scope)
     if field_path is None:
         return fallback
     if err_type == "missing":

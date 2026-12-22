@@ -395,8 +395,9 @@ def test_lean_spec_encoding_rejects_non_cid_references() -> None:
         ),
     )
 
-    with pytest.raises(CodecError, match="artifact fields are invalid"):
+    with pytest.raises(CodecError, match="artifact fields are invalid") as error:
         encode_payload(contribution)
+    assert error.value.public_reason == "artifact reference must be a valid CID (field 'target')"
 
 
 def test_codec_error_public_reason_is_fail_closed_and_propagates_cid_diagnostics() -> None:
