@@ -1,4 +1,8 @@
-"""Command-line interface to a local Discovery Net node and ledger."""
+"""Command-line interface for Discovery Net nodes, ledgers, and local proofs.
+
+Use ``verify-draft`` to check unsigned proof files before submission and
+``verify`` to check a committed artifact by its ledger reference.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +22,6 @@ from discovery_net.entrypoints._cli_parser import build_argument_parser
 from discovery_net.entrypoints._init import run_init
 from discovery_net.entrypoints._verification import (
     VerificationCliOptions,
-    VerificationCliResult,
     verify_ledger_artifact,
 )
 from discovery_net.entrypoints.graphql import GraphQLQueryExecutor
@@ -123,20 +126,6 @@ class _VerificationOutput(BaseModel):
     dispute_detected: bool
     reason: str | None
 
-    @classmethod
-    def from_result(cls, result: VerificationCliResult) -> _VerificationOutput:
-        return cls(
-            artifact_ref=result.artifact_ref,
-            status=result.status,
-            role=result.role,
-            declaration=result.declaration,
-            target=result.target,
-            open_premises=result.open_premises,
-            conflicts=result.conflicts,
-            dispute_detected=result.dispute_detected,
-            reason=result.reason,
-        )
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _SeedCliOptions:
@@ -183,7 +172,7 @@ _argument_parser = build_argument_parser
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    """Run one Discovery Net command and return its process exit code."""
+    """Runs one Discovery Net command and returns its process exit code."""
     parsed = _argument_parser().parse_args(arguments)
     if parsed.command == "init":
         return run_init(parsed)
@@ -192,7 +181,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return _submit(parsed)
         if parsed.command == "query":
             return _query(parsed)
-        if parsed.command == "verify":
+        if parsed.command in ("verify", "verify-draft"):
             return _verify(parsed)
         if parsed.command == "seed":
             return _seed(parsed)
@@ -266,24 +255,26 @@ def _seed(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def _submit_contribution(
-    submitter: ArtifactSubmitter, arguments: argparse.Namespace
-) -> SubmissionReceipt:
+def _build_contribution(arguments: argparse.Namespace) -> Contribution:
     files = _load_source_files(arguments.files)
-    lean_spec = _build_lean_spec(arguments)
-    relations: tuple[IncomingRelation | OutgoingRelation, ...] = (
-        *(OutgoingRelation(kind=k, to_contribution=ref) for k, ref in arguments.outgoing),
-        *(IncomingRelation(from_contribution=ref, kind=k) for k, ref in arguments.incoming),
-    )
-    contribution = Contribution(
+    return Contribution(
         kind=arguments.kind,
         title=arguments.title,
         body=arguments.body,
         created_at=datetime.now(UTC),
         files=files,
-        lean=lean_spec,
+        lean=_build_lean_spec(arguments, files),
     )
-    return submitter.submit_contribution(contribution, relations=relations)
+
+
+def _submit_contribution(
+    submitter: ArtifactSubmitter, arguments: argparse.Namespace
+) -> SubmissionReceipt:
+    relations: tuple[IncomingRelation | OutgoingRelation, ...] = (
+        *(OutgoingRelation(kind=k, to_contribution=ref) for k, ref in arguments.outgoing),
+        *(IncomingRelation(from_contribution=ref, kind=k) for k, ref in arguments.incoming),
+    )
+    return submitter.submit_contribution(_build_contribution(arguments), relations=relations)
 
 
 def _submit(arguments: argparse.Namespace) -> int:
@@ -351,9 +342,20 @@ def _verify(arguments: argparse.Namespace) -> int:
         mode=arguments.mode,
         cgroup_root=arguments.cgroup_root,
     )
-    index = _load_index(arguments.ledger_path)
-    result = verify_ledger_artifact(arguments.artifact_ref, index, options)
-    _write_output(_VerificationOutput.from_result(result))
+    root: Contribution | ArtifactRef
+    if arguments.command == "verify-draft":
+        if arguments.ledger_path is None and (
+            arguments.lean_target or arguments.lean_dependencies or arguments.lean_assumptions
+        ):
+            raise ValueError(
+                "--ledger-path is required for Lean targets, dependencies or assumptions"
+            )
+        root = _build_contribution(arguments)
+    else:
+        root = arguments.artifact_ref
+    index = _load_index(arguments.ledger_path) if arguments.ledger_path else KnowledgeGraphIndex()
+    result = verify_ledger_artifact(root, index, options)
+    _write_output(_VerificationOutput.model_validate(result, from_attributes=True))
     if result.dispute_detected:
         return 1
     if arguments.require_verified:
@@ -388,11 +390,21 @@ def _load_source_files(entries: Sequence[tuple[str, Path]]) -> tuple[SourceFile,
     return tuple(loaded)
 
 
-def _build_lean_spec(arguments: argparse.Namespace) -> LeanSpec | None:
+def _build_lean_spec(
+    arguments: argparse.Namespace, files: tuple[SourceFile, ...]
+) -> LeanSpec | None:
+    entrypoint = arguments.lean_entrypoint
+    if arguments.command == "verify-draft" and entrypoint is None:
+        paths = [file.path for file in files if file.path.endswith(".lean")]
+        if len(paths) != 1:
+            raise ValueError(
+                "provide one .lean file or select its TARGET_PATH with --lean-entrypoint"
+            )
+        entrypoint = paths[0]
     scalar_fields = (
         arguments.lean_toolchain,
         arguments.lean_role,
-        arguments.lean_entrypoint,
+        entrypoint,
         arguments.lean_declaration,
         arguments.lean_target,
     )
@@ -402,24 +414,18 @@ def _build_lean_spec(arguments: argparse.Namespace) -> LeanSpec | None:
         and not arguments.lean_assumptions
     ):
         return None
-    if (
-        arguments.lean_toolchain is None
-        or arguments.lean_role is None
-        or arguments.lean_entrypoint is None
-    ):
+    if arguments.lean_toolchain is None or arguments.lean_role is None or entrypoint is None:
         raise ValueError(
             "Lean submissions require --lean-toolchain, --lean-role, and --lean-entrypoint"
         )
-    dependencies = _sorted_unique_cli_refs(arguments.lean_dependencies, "dependency")
-    assumptions = _sorted_unique_cli_refs(arguments.lean_assumptions, "assumption")
     return LeanSpec(
         toolchain=arguments.lean_toolchain,
         role=arguments.lean_role,
-        entrypoint=arguments.lean_entrypoint,
+        entrypoint=entrypoint,
         declaration=arguments.lean_declaration,
         target=arguments.lean_target,
-        dependencies=dependencies,
-        assumptions=assumptions,
+        dependencies=_sorted_unique_cli_refs(arguments.lean_dependencies, "dependency"),
+        assumptions=_sorted_unique_cli_refs(arguments.lean_assumptions, "assumption"),
     )
 
 

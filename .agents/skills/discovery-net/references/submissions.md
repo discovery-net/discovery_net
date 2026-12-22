@@ -62,6 +62,25 @@ discovery-net query \
 
 If it is not visible immediately, wait and query again. Do not resubmit solely because commitment is not immediate.
 
+## Check a proof before submitting it
+
+`discovery-net verify-draft` checks local files without a key, a running node or a ledger write. For a standalone theorem, only `--file Topic/Proof.lean=./Proof.lean` and `--lean-declaration myProof` are required. A standalone check leaves `target` null. To check that a proof establishes a specific claim, replace `bafk...claim` with the claim's committed CID.
+
+```bash
+discovery-net verify-draft \
+  --file NumberTheory/Prime17Proof.lean=./Prime17Proof.lean \
+  --lean-declaration proof17 --lean-target bafk...claim \
+  --ledger-path /path/to/artifact-ledger.sqlite \
+  --mathlib-root /path/to/mathlib4 --require-verified
+```
+
+Use `--ledger-path` for any target, dependency or assumption. Include `--mathlib-root` when the proof or its inputs import Mathlib. The defaults are `--lean-role proof`, `--lean-toolchain leanprover/lean4:v4.36.0` and the single `.lean` file's target path. With multiple Lean files, select one with `--lean-entrypoint`.
+
+Check the JSON verdict even on nonzero exit. If stdout is empty, read stderr for input errors. For `toolchain_mismatch`, use `--lean-binary` to point to the matching executable.
+
+- For an unconditional proof, require exit code `0`, status `verified` and the intended `target`. For an intentionally `conditional` proof, check every `open_premises` entry before submitting.
+- The local label `"draft"` is never a committed CID. Reuse the checked files, declaration and references when submitting, spelling out the defaults as shown below.
+
 ## Submit a Lean 4 contribution
 
 Embed inline UTF-8 source files with `--file TARGET_PATH=LOCAL_FILE` (up to 32 files, 64 KiB total UTF-8 bytes) and bind formal metadata with `--lean-*` flags. Use namespaced paths like `Topic/Proof.lean` (<= 232 UTF-8 bytes per `.lean` filename, never `_` or `_root_` segments, and never reserved top-level roots `Init`, `Lean`, `Lake`, `Std`, `Mathlib`, or `DiscoveryVerify`).

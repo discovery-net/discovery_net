@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -687,6 +687,84 @@ def test_verification_limit_exceeded_and_flock_contention(
             ("verify", "--ledger-path", str(ledger_path), "--cache-dir", str(cache_dir), ref)
         )
     assert exit_code == 1 and "locked by another process" in capsys.readouterr().err
+
+
+def test_draft_and_committed_proof_share_assumption_and_refutation_verdicts() -> None:
+    axiom, proof, refutation = _live_axiom_chain("leanprover/lean4:v4.36.0")
+    ref = artifact_ref(proof.transaction.envelopes[0])
+    indexed = _index_from_entries([axiom, proof]).get(ref)
+    assert indexed is not None
+    draft = indexed.contribution_detail
+    for witnesses, status in (
+        ([], AssessmentStatus.CONDITIONAL),
+        ([refutation], AssessmentStatus.FAILED),
+    ):
+        local = _run_offline_verify(draft, _index_from_entries([axiom, *witnesses]))
+        committed = _run_offline_verify(ref, _index_from_entries([axiom, proof, *witnesses]))
+        assert local.status is status
+        assert local == replace(committed, artifact_ref=ArtifactRef("draft"))
+
+
+def test_draft_rejects_ambiguous_entrypoint_and_missing_or_invalid_references(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "proof.lean"
+    source.write_text("theorem result : True := trivial\n", encoding="utf-8")
+    args = ("verify-draft", f"--file=Demo/Proof.lean={source}", "--lean-declaration=result")
+    assert main((*args, f"--file=Demo/Other.lean={source}")) == 1
+    assert "--lean-entrypoint" in capsys.readouterr().err
+    for flag in ("--lean-target", "--lean-dependency", "--lean-assumption"):
+        assert main((*args, flag, PARENT_REF)) == 1
+        assert "--ledger-path" in capsys.readouterr().err
+
+    axiom = _single(0, _Single(ContributionKind.AXIOM, "Demo/A.lean", "axiom a : True\n", "a"))
+    ref = artifact_ref(axiom.transaction.envelopes[0])
+    ledger = _save_entries(tmp_path / "ledger.sqlite", (axiom,))
+    linked = (*args, f"--ledger-path={ledger}")
+    assert main((*linked, "--lean-target", ref)) == 1
+    assert "must be a claim" in capsys.readouterr().err
+    assert main((*linked, "--lean-dependency", PARENT_REF)) == 1
+    assert f"--lean-dependency {PARENT_REF}" in capsys.readouterr().err
+    assert main((*linked, "--lean-assumption", ref, "--lean-toolchain=other")) == 1
+    assert "does not match" in capsys.readouterr().err
+
+
+@requires_lean_436
+def test_cli_verify_draft_checks_the_exact_claim_without_changing_the_ledger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    claim = _single(
+        0,
+        _Single(
+            ContributionKind.CLAIM, "Demo/Claim.lean", "theorem c : 2 + 2 = 4 := by sorry\n", "c"
+        ),
+    )
+    target = artifact_ref(claim.transaction.envelopes[0])
+    ledger = _save_entries(tmp_path / "ledger.sqlite", (claim,))
+    before = ledger.read_bytes()
+    source = tmp_path / "proof.lean"
+    args = (
+        "verify-draft",
+        f"--lean-binary={_LEAN_436_BIN}",
+        f"--file=Demo/Proof.lean={source}",
+        "--lean-declaration=result",
+        "--require-verified",
+        f"--cache-dir={tmp_path / 'cache'}",
+    )
+    source.write_text("theorem result : True := trivial\n", encoding="utf-8")
+    assert main(args) == 0
+    standalone = json.loads(capsys.readouterr().out)
+    assert standalone["artifact_ref"] == "draft" and standalone["target"] is None
+    assert standalone["status"] == "verified"
+
+    targeted = (*args, f"--ledger-path={ledger}", f"--lean-target={target}")
+    assert main(targeted) == 1
+    mismatch = json.loads(capsys.readouterr().out)
+    assert mismatch["status"] == "failed" and mismatch["target"] == target
+    source.write_text("theorem result : 2 + 2 = 4 := rfl\n", encoding="utf-8")
+    assert main(targeted) == 0
+    assert json.loads(capsys.readouterr().out) == {**standalone, "target": target}
+    assert ledger.read_bytes() == before
 
 
 @requires_lean_436
@@ -1400,7 +1478,7 @@ class _LeanEntrySpec:
 
 
 def _run_offline_verify(
-    root: ArtifactRef,
+    root: ArtifactRef | Contribution,
     index: KnowledgeGraphIndex,
     *,
     store: MemoryCheckStore | _DisputingFirstPinStore | None = None,

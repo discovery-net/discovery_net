@@ -1,9 +1,8 @@
-"""Pure ledger-to-``verification`` conversion and fixpoint deductive slicing.
+"""Conversion of committed contributions and local drafts for verification.
 
-Converts committed ``Contribution`` records from ``KnowledgeGraphIndex`` into
-immutable ``verification`` graph artifacts (strictly filtering ``.lean`` files
-with verbatim UTF-8 bytes and mapping ``AXIOM`` to ``Axiom``), and slices only
-the deductively relevant subgraph via forward edges plus reverse witnesses.
+Both kinds of roots use the committed index for dependencies, assumptions,
+targets and reverse witnesses. An unsigned root exists only in the resulting
+verification context. Only ``.lean`` sources enter that context.
 """
 
 from __future__ import annotations
@@ -14,15 +13,16 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Final, Literal
 
-from discovery_net.indexing import KnowledgeGraphIndex
+from discovery_net.indexing import IndexedArtifact, KnowledgeGraphIndex
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
     ContributionKind,
     LeanRole,
     LeanSpec,
+    validate_contribution_lean_coherence,
+    validate_lean_reference_endpoints,
 )
-from discovery_net.knowledge_graph.grammar import validate_contribution_lean_coherence
 from discovery_net.verification import (
     Artifact,
     Axiom,
@@ -40,9 +40,17 @@ DEFAULT_MAX_SLICE_ARTIFACTS: Final[int] = 10_000
 DEFAULT_MAX_SLICE_SOURCE_BYTES: Final[int] = 128 * 1024 * 1024
 
 
+type VerificationRoot = ArtifactRef | Contribution
+
+
+def verification_ref(root: VerificationRoot) -> ArtifactRef:
+    """Returns the committed CID or the request-local label for an unsigned draft."""
+    return ArtifactRef("draft") if isinstance(root, Contribution) else root
+
+
 @dataclass(frozen=True, slots=True)
 class RootMetadata:
-    """Ledger metadata preserved for the CLI verification output."""
+    """Root metadata preserved for the CLI verification output."""
 
     artifact_ref: ArtifactRef
     role: LeanRole
@@ -52,7 +60,7 @@ class RootMetadata:
 
 @dataclass(frozen=True, slots=True)
 class SliceReady:
-    """Validated verification request paired with its root ledger metadata."""
+    """Validated verification request paired with its root metadata."""
 
     request: VerificationRequest
     meta: RootMetadata
@@ -63,7 +71,7 @@ type SliceFailureKind = Literal["invalid", "operational"]
 
 @dataclass(frozen=True, slots=True)
 class SliceRejected:
-    """Pre-engine rejection reason and optional root ledger metadata."""
+    """Pre-engine rejection reason and optional root metadata."""
 
     reason: str
     meta: RootMetadata | None = None
@@ -326,34 +334,76 @@ def slice_verification_context(
     return _run_slice_bfs(root, state)
 
 
+def _validate_draft_references(
+    draft: Contribution, spec: LeanSpec, index: KnowledgeGraphIndex
+) -> None:
+    """Checks direct draft references against the same rules as a submission."""
+
+    def endpoint(ref: ArtifactRef, flag: str) -> tuple[ArtifactRef, Contribution]:
+        match index.get(ref):
+            case None:
+                raise ValueError(f"{flag} {ref} was not found in this ledger")
+            case IndexedArtifact(artifact=Contribution() as contribution):
+                return ref, contribution
+            case _:
+                raise ValueError(f"{flag} {ref} must reference a contribution")
+
+    validate_lean_reference_endpoints(
+        draft,
+        target=endpoint(spec.target, "--lean-target") if spec.target is not None else None,
+        dependencies=(endpoint(ref, "--lean-dependency") for ref in spec.dependencies),
+        assumptions=(endpoint(ref, "--lean-assumption") for ref in spec.assumptions),
+    )
+
+
+def _root_contribution(
+    root: VerificationRoot, index: KnowledgeGraphIndex
+) -> Contribution | SliceRejected:
+    match root:
+        case Contribution():
+            if root.lean is not None:
+                _validate_draft_references(root, root.lean, index)
+            return root
+        case ref:
+            indexed = index.get(ref)
+            if indexed is None:
+                return SliceRejected("artifact_not_found")
+            if not isinstance(indexed.artifact, Contribution):
+                return SliceRejected("artifact_not_contribution")
+            return indexed.artifact
+
+
 def slice_request(
-    root: ArtifactRef,
+    root: VerificationRoot,
     index: KnowledgeGraphIndex,
     *,
     max_artifacts: int = DEFAULT_MAX_SLICE_ARTIFACTS,
     max_source_bytes: int = DEFAULT_MAX_SLICE_SOURCE_BYTES,
     deadline_monotonic: float | None = None,
 ) -> SliceResult:
-    """Validates ``root`` and returns ``SliceReady`` or ``SliceRejected``."""
+    """Builds a bounded request from a ledger reference or an unsigned draft.
+
+    Raises:
+        ValueError: A draft contains a missing or incompatible ledger reference.
+    """
     bounds = _SliceBounds(max_artifacts, max_source_bytes, deadline_monotonic)
-    indexed = index.get(root)
-    if indexed is None:
-        return SliceRejected("artifact_not_found")
-    if not isinstance(indexed.artifact, Contribution):
-        return SliceRejected("artifact_not_contribution")
-    spec = indexed.artifact.lean
+    contribution = _root_contribution(root, index)
+    if isinstance(contribution, SliceRejected):
+        return contribution
+    spec = contribution.lean
     if spec is None:
         return SliceRejected("artifact_not_lean")
-    meta = RootMetadata(root, spec.role, spec.declaration, spec.target)
+    ref = verification_ref(root)
+    meta = RootMetadata(ref, spec.role, spec.declaration, spec.target)
     if _deadline_expired(bounds.deadline_monotonic):
         return SliceRejected("slice_timeout", meta, kind="operational")
-    if _lean_char_lower_bound(indexed.artifact) > bounds.max_source_bytes:
+    if _lean_char_lower_bound(contribution) > bounds.max_source_bytes:
         return SliceRejected("context_too_large", meta, kind="operational")
-    root_art = convert_contribution(root, indexed.artifact)
+    root_art = convert_contribution(ref, contribution)
     if root_art is None:
         return SliceRejected("incoherent_lean_role", meta)
-    state = _SliceState(index=index, bounds=bounds, preconverted=(root, root_art, spec))
-    sliced = _run_slice_bfs(root, state)
+    state = _SliceState(index=index, bounds=bounds, preconverted=(ref, root_art, spec))
+    sliced = _run_slice_bfs(ref, state)
     if isinstance(sliced, SliceRejected):
         return SliceRejected(sliced.reason, meta, kind=sliced.kind)
-    return SliceReady(VerificationRequest(context=sliced, root=Ref(root)), meta)
+    return SliceReady(VerificationRequest(context=sliced, root=Ref(ref)), meta)
