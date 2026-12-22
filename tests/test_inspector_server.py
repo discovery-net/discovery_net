@@ -1,3 +1,5 @@
+"""HTTP server and frontend rendering contract tests for Discovery Net Inspector."""
+
 from __future__ import annotations
 
 import json
@@ -164,6 +166,10 @@ def test_inspector_ui_uses_safe_local_renderers_and_consensus_ordering() -> None
     assert 'FORBID_ATTR: ["style"]' in script
     assert "trust: false" in script
     assert "throwOnError: false" in script
+    assert 'ignoredClasses: ["math-literal"]' in script
+    assert "function highlightLean(" in script
+    assert "function renderMathText(" in script
+    assert "lean-meta" in script
     assert 'roots: "#mathematics-root"' in script
     assert "nodeDimensionsIncludeLabels: true" in script
     assert "artifact.artifact_index" in script

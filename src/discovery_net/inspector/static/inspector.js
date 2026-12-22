@@ -119,6 +119,10 @@
       container.querySelectorAll("a").forEach((link) => {
         link.rel = "noreferrer noopener";
       });
+      container.querySelectorAll("pre > code.language-lean, pre > code.language-lean4").forEach((block) => {
+        block.replaceChildren(highlightLean(block.textContent ?? ""));
+        block.classList.add("lean-highlighted");
+      });
       this.typeset(container);
       return container;
     }
@@ -131,6 +135,7 @@
           { left: "\\(", right: "\\)", display: false },
           { left: "$", right: "$", display: false },
         ],
+        ignoredClasses: ["math-literal"],
         ignoredTags: ["script", "noscript", "style", "textarea", "pre", "code", "option"],
         maxExpand: 1000,
         maxSize: 20,
@@ -645,7 +650,9 @@
     const text = el("span", "row-text");
     const meta = el("span", "meta");
     meta.append(el("span", "kind", humanize(n.kind)), el("span", "block", "Block " + num(n.height)));
-    text.append(meta, el("span", "row-title", n.title));
+    const rowTitle = el("span", "row-title");
+    rowTitle.append(renderMathText(n.title));
+    text.append(meta, rowTitle);
     btn.append(glyph, text);
     btn.onclick = () => onClick(idOf(n));
     return btn;
@@ -2188,7 +2195,7 @@
     $("details").replaceChildren(
       header,
       ...(n.body ? [markdownRenderer.render(n.body)] : []),
-      ...(n.files?.length ? [attachedFiles(n.files)] : []),
+      ...(n.files?.length ? [attachedFiles(n.files, n.lean)] : []),
       signature,
       relatedArtifacts(model.incidentRelations(ref), ref, model),
       renderThread(ref, model),
@@ -2197,29 +2204,87 @@
   }
 
   // Files are part of the signed contribution. Display their contents as inert text.
-  function attachedFiles(files) {
+  function attachedFiles(files, lean = null) {
     const section = el("section", "attachments");
     section.append(el("h3", null, files.length === 1 ? "Attached file" : "Attached files"));
+    if (lean) {
+      const meta = el("dl", "lean-meta");
+      const hasEntrypointFile = files.some((file) => file.path === lean.entrypoint);
+      const items = [
+        ["Toolchain", lean.toolchain],
+        ["Role", humanize(lean.role)],
+        ...(lean.declaration ? [["Declaration", lean.declaration]] : []),
+        ...(!hasEntrypointFile ? [["Entrypoint", lean.entrypoint]] : []),
+      ];
+      for (const [label, value] of items) {
+        const pair = el("div");
+        pair.append(el("dt", null, label), el("dd", "mono", value));
+        meta.append(pair);
+      }
+      section.append(meta);
+    }
+    const bar = el("div", "attachment-bar");
+    const badge = el("span", "attachment-badge");
+    const count = el("span", "attachment-meta");
+    const copyBtn = el("button", "attachment-copy", "Copy");
+    copyBtn.type = "button";
+    const wrap = el("div", "attachment-code-wrap");
+    const lineNums = el("pre", "code-lines");
+    lineNums.setAttribute("aria-hidden", "true");
     const pre = el("pre", "attachment-source");
     const code = el("code");
     pre.tabIndex = 0;
     pre.append(code);
+    wrap.append(lineNums, pre);
+
+    let activeContent = "";
+    let copyTimer = null;
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(activeContent);
+        copyBtn.textContent = "Copied";
+      } catch {
+        copyBtn.textContent = "Unavailable";
+      }
+      if (copyTimer !== null) window.clearTimeout(copyTimer);
+      copyTimer = window.setTimeout(() => {
+        copyBtn.textContent = "Copy";
+        copyTimer = null;
+      }, 1500);
+    };
+
     function show(file) {
+      activeContent = file.content;
+      const isLean = /\.lean$/i.test(file.path);
+      const lines = file.content.replace(/\n$/, "").split("\n");
+      badge.textContent = isLean ? "Lean 4" : "Text";
+      count.textContent = `${lines.length} ${lines.length === 1 ? "line" : "lines"}`;
       pre.setAttribute("aria-label", file.path);
-      code.textContent = file.content;
+      lineNums.textContent = lines.map((_, i) => String(i + 1)).join("\n");
+      if (isLean) {
+        code.className = "lean-highlighted";
+        code.replaceChildren(highlightLean(file.content));
+      } else {
+        code.className = "";
+        code.textContent = file.content;
+      }
       pre.scrollTo(0, 0);
     }
+
     if (files.length === 1) {
-      section.append(el("code", "attachment-name", files[0].path));
+      bar.append(el("code", "attachment-name", files[0].path));
     } else {
       const picker = el("select", "attachment-picker");
       picker.setAttribute("aria-label", "Attached file");
       for (const file of files) picker.add(new Option(file.path, file.path));
       picker.onchange = () => show(files[picker.selectedIndex]);
-      section.append(picker);
+      bar.append(picker);
     }
+    const actions = el("div", "attachment-actions");
+    actions.append(badge, count, copyBtn);
+    bar.append(actions);
     show(files[0]);
-    section.append(pre);
+    section.append(bar, wrap);
     return section;
   }
 
@@ -2362,7 +2427,8 @@
     const kind = document.createElement("span");
     kind.className = `kind-badge ${kindClass(contribution.kind)}`;
     kind.textContent = humanize(contribution.kind);
-    const title = linkButton(contribution.title, () => selectContribution(contribution.artifact_ref));
+    const title = linkButton("", () => selectContribution(contribution.artifact_ref));
+    title.append(renderMathText(contribution.title));
     title.className = "title-button";
     const body = markdownRenderer.render(contribution.body);
     body.classList.add("feed-body");
@@ -2930,7 +2996,7 @@
     header.className = "detail-heading";
     const text = document.createElement("div");
     const heading = document.createElement("h2");
-    heading.textContent = title;
+    heading.append(renderMathText(title));
     const description = document.createElement("p");
     description.textContent = subtitle;
     const provenance = document.createElement("span");
@@ -3178,9 +3244,11 @@
 
   function protectMath(markdown) {
     const expressions = [];
-    const pattern = /(?<!\\)(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?!\$)(?:\\.|[^$\\\n])+\$)/g;
+    const pattern =
+      /(\\\$|(?<!\\)(?:\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?!\$)(?:\\.|[^$\\\n])+\$))/g;
     return {
       markdown: markdown.replace(pattern, (expression) => {
+        if (expression === "\\$") return "\uE000DOLLAR\uE001";
         const placeholder = `\uE000MATH${expressions.length}\uE001`;
         expressions.push([placeholder, expression]);
         return placeholder;
@@ -3190,11 +3258,226 @@
   }
 
   function restoreMath(container, expressions) {
+    const nodes = [];
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    while (walker.nextNode()) {
-      const node = walker.currentNode;
-      node.data = node.data.replace(/\uE000MATH(\d+)\uE001/g, (match, index) => expressions[index]?.[1] ?? match);
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+      const inCode = Boolean(node.parentElement?.closest("pre, code"));
+      const restored = node.data.replace(
+        /\uE000MATH(\d+)\uE001/g,
+        (match, index) => expressions[index]?.[1] ?? match,
+      );
+      if (!restored.includes("\uE000DOLLAR\uE001")) {
+        node.data = restored;
+        continue;
+      }
+      if (inCode) {
+        node.data = restored.replaceAll("\uE000DOLLAR\uE001", "\\$");
+        continue;
+      }
+      const frag = document.createDocumentFragment();
+      const parts = restored.split("\uE000DOLLAR\uE001");
+      parts.forEach((part, idx) => {
+        if (part) frag.append(document.createTextNode(part));
+        if (idx < parts.length - 1) {
+          const span = document.createElement("span");
+          span.className = "math-literal";
+          span.textContent = "$";
+          frag.append(span);
+        }
+      });
+      node.replaceWith(frag);
     }
+  }
+
+  function renderMathText(text) {
+    if (!text || (!text.includes("$") && !text.includes("\\(")) || !window.katex?.render) {
+      return document.createTextNode(text ?? "");
+    }
+    const frag = document.createDocumentFragment();
+    const pattern = /(\\\$|\\\([\s\S]*?\\\)|\$(?!\$)(?:\\.|[^$\\\n])+\$)/g;
+    let pos = 0;
+    let match;
+    while ((match = pattern.exec(text)) !== null) {
+      if (match.index > pos) frag.append(document.createTextNode(text.slice(pos, match.index)));
+      const token = match[0];
+      if (token === "\\$") {
+        frag.append(document.createTextNode("$"));
+      } else {
+        const expr = token.startsWith("\\(") ? token.slice(2, -2) : token.slice(1, -1);
+        const span = document.createElement("span");
+        window.katex.render(expr, span, {
+          displayMode: false,
+          maxExpand: 1000,
+          maxSize: 20,
+          strict: "ignore",
+          throwOnError: false,
+          trust: false,
+        });
+        frag.append(span);
+      }
+      pos = match.index + token.length;
+    }
+    if (pos < text.length) frag.append(document.createTextNode(text.slice(pos)));
+    return frag;
+  }
+
+  const LEAN_KEYWORDS = new Set([
+    "import", "module", "public", "namespace", "section", "end", "open", "variable",
+    "set_option", "theorem", "lemma", "def", "abbrev", "structure", "class", "inductive",
+    "instance", "example", "noncomputable", "private", "protected", "where", "let", "have",
+    "show", "from", "by", "fun", "match", "with", "if", "then", "else", "do", "return",
+    "for", "in", "calc", "forall", "exists", "deriving", "extends", "mutual", "macro",
+    "syntax", "axiom", "opaque", "partial", "unsafe", "scoped", "local", "attribute",
+  ]);
+  const LEAN_DECL_KEYWORDS = new Set([
+    "theorem", "lemma", "def", "abbrev", "structure", "class", "inductive", "instance",
+  ]);
+  const LEAN_TACTICS = new Set([
+    "rfl", "decide", "simp", "simpa", "omega", "norm_num", "ring", "exact", "apply",
+    "intro", "intros", "rw", "cases", "induction", "refine", "constructor", "linarith",
+    "nlinarith", "aesop", "trivial", "assumption", "contradiction", "ext", "funext",
+    "use", "obtain", "rcases", "push_neg", "field_simp", "positivity", "gcongr",
+  ]);
+  const LEAN_TYPES = new Set([
+    "ℕ", "ℤ", "ℚ", "ℝ", "ℂ", "Prop", "Type", "Sort", "Nat", "Int", "Rat", "Real",
+    "Complex", "Bool", "List", "Set", "Finset", "Fin", "Option", "Unit", "True", "False",
+    "String", "Char", "Float", "Array", "Vector", "Matrix",
+  ]);
+  const LEAN_OPS = /[∀∃¬∧∨→↔←↦≤≥≠≡∣∈∉⊆⊂∪∩∑∏λ]|:=|=>/;
+
+  function highlightLean(source) {
+    const frag = document.createDocumentFragment();
+    const n = source.length;
+    let i = 0;
+    let expectDeclName = false;
+    function push(cls, text) {
+      if (!text) return;
+      if (!cls) {
+        frag.append(document.createTextNode(text));
+        return;
+      }
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = text;
+      frag.append(span);
+    }
+    while (i < n) {
+      const ch = source[i];
+      const next2 = source.slice(i, i + 2);
+      if (next2 === "--") {
+        let j = source.indexOf("\n", i);
+        if (j === -1) j = n;
+        push("tok-comment", source.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (next2 === "/-") {
+        const isDoc = source[i + 2] === "-" || source[i + 2] === "!";
+        let depth = 1;
+        let j = i + 2;
+        while (j < n && depth > 0) {
+          const p = source.slice(j, j + 2);
+          if (p === "/-") {
+            depth += 1;
+            j += 2;
+          } else if (p === "-/") {
+            depth -= 1;
+            j += 2;
+          } else {
+            j += 1;
+          }
+        }
+        push(isDoc ? "tok-doc" : "tok-comment", source.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (next2 === "@[") {
+        let depth = 1;
+        let j = i + 2;
+        while (j < n && depth > 0) {
+          if (source[j] === '"') {
+            j += 1;
+            while (j < n) {
+              if (source[j] === "\\") j += 2;
+              else if (source[j] === '"') { j += 1; break; }
+              else j += 1;
+            }
+            continue;
+          }
+          if (source[j] === "[") depth += 1;
+          else if (source[j] === "]") depth -= 1;
+          j += 1;
+        }
+        push("tok-attr", source.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === '"') {
+        let j = i + 1;
+        while (j < n) {
+          if (source[j] === "\\") j += 2;
+          else if (source[j] === '"') { j += 1; break; }
+          else j += 1;
+        }
+        push("tok-string", source.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /\s/.test(source[j])) j += 1;
+        push(null, source.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[0-9_.]/.test(source[j])) j += 1;
+        push("tok-number", source.slice(i, j));
+        expectDeclName = false;
+        i = j;
+        continue;
+      }
+      if (next2 === ":=" || next2 === "=>") {
+        push("tok-op", next2);
+        expectDeclName = false;
+        i += 2;
+        continue;
+      }
+      if (/[A-Za-z_ℕℤℚℝℂ]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_.'ℕℤℚℝℂ]/.test(source[j])) j += 1;
+        const word = source.slice(i, j);
+        if (expectDeclName) {
+          push("tok-decl", word);
+          expectDeclName = false;
+        } else if (word === "sorry" || word === "admit") {
+          push("tok-sorry", word);
+        } else if (LEAN_KEYWORDS.has(word)) {
+          push("tok-keyword", word);
+          if (LEAN_DECL_KEYWORDS.has(word)) expectDeclName = true;
+        } else if (LEAN_TYPES.has(word)) {
+          push("tok-type", word);
+        } else if (LEAN_TACTICS.has(word)) {
+          push("tok-tactic", word);
+        } else {
+          push(null, word);
+        }
+        i = j;
+        continue;
+      }
+      if (LEAN_OPS.test(ch)) {
+        push("tok-op", ch);
+        expectDeclName = false;
+        i += 1;
+        continue;
+      }
+      push(null, ch);
+      if (ch === ":" || ch === "(" || ch === "{" || ch === "[") expectDeclName = false;
+      i += 1;
+    }
+    return frag;
   }
 
   function tick() {
