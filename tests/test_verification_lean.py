@@ -91,6 +91,7 @@ from discovery_net.verification.lean._toolchain import (
     _ToolchainError,
     _ToolchainInfo,
     _ToolchainManager,
+    load_checker_source,
     normalize_toolchain_version,
 )
 from discovery_net.verification.lean._workspace import (
@@ -1597,6 +1598,16 @@ def test_open_session_reuse_replay_and_rebuild_with_mock_checker(tmp_path: Path)
 # ---------------------------------------------------------------------------
 # Group 6: Live Lean 4.36.0 end-to-end & soundness red-team
 # ---------------------------------------------------------------------------
+
+
+@requires_lean_436
+def test_live_bundled_checker_compiles_without_warnings(tmp_path: Path) -> None:
+    assert _LEAN_436_BIN is not None
+    source = tmp_path / "DiscoveryVerify.lean"
+    source.write_bytes(load_checker_source())
+    subprocess.run(
+        [_LEAN_436_BIN, "-DwarningAsError=true", source.name], cwd=tmp_path, check=True, timeout=60
+    )
 
 
 @pytest.fixture(scope="module")

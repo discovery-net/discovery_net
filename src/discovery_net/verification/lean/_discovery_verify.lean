@@ -1,7 +1,5 @@
 import Lean
 
-set_option linter.deprecated false
-
 open Lean
 
 namespace DiscoveryVerify
@@ -155,7 +153,7 @@ private def decodeImplementedByEntries
 private structure OleanEntry where
   moduleName : Name
   path : String
-  deriving Inhabited
+  deriving Inhabited, BEq
 
 private def parseOleanEntry (j : Json) : Except String OleanEntry := do
   let modStr ← j.getObjValAs? String "module"
@@ -220,10 +218,6 @@ private def canonName : Name → String
   | .str p s => s!"S({canonName p},{lenPrefix s})"
   | .num p n => s!"N({canonName p},{n})"
 
-private def stripMData : Expr → Expr
-  | .mdata _ inner => stripMData inner
-  | e => e
-
 private structure LevelCollectState where
   visitedExprs : Std.HashSet Expr := {}
   visitedLevels : Std.HashSet Level := {}
@@ -254,7 +248,7 @@ private partial def collectLevelParamsFromLevel (l : Level) : StateM LevelCollec
       modify fun s => { s with paramMap := s.paramMap.insert n canon }
 
 private partial def collectLevelParamsFromExpr (e : Expr) : StateM LevelCollectState Unit := do
-  let e := stripMData e
+  let e := e.consumeMData
   if (← get).visitedExprs.contains e then
     return
   modify fun s => { s with visitedExprs := s.visitedExprs.insert e }
@@ -550,7 +544,7 @@ private def lookupCanonLevel (l : Level) : StateT CanonState (Except VerifyErr) 
   | none => throw (mkErr "kernel_check_failed" "missing canonical level id")
 
 private partial def canonExprAux (e : Expr) : StateT CanonState (Except VerifyErr) Nat := do
-  let e := stripMData e
+  let e := e.consumeMData
   if let some id := (← get).exprMap[e]? then
     return id
   let repr ←
@@ -876,6 +870,11 @@ private def validatePartConstants
             s!"{partLabel} part constant '{partC.name}' in '{modName}' missing from private module")
   return pubMap
 
+-- Convert between the elaborator and kernel environments in one place.
+private def replayChecked (env : Environment) (decls : Std.HashMap Name ConstantInfo) :
+    IO Environment := do
+  return .ofKernelEnv (← env.toKernelEnv.replay decls)
+
 private structure ReplayResult where
   env : Environment
   added : Array ConstantInfo
@@ -994,7 +993,7 @@ private def replayOleanIntoEnv
       return .error err
   let env' ←
     try
-      env.replay newConsts
+      replayChecked env newConsts
     catch e =>
       return .error (mkErr "kernel_replay_failed"
         s!"kernel replay failed for '{entry.moduleName}': {e.toString}")
@@ -1370,26 +1369,6 @@ private def replaySequence
       allAdded := allAdded ++ res.added
   return .ok (env, allowed, allAdded)
 
-private def oleanEntriesSamePaths (a : Array OleanEntry) (b : Array OleanEntry) : Bool :=
-  if a.size != b.size then
-    false
-  else
-    Id.run do
-      for i in [:a.size] do
-        if a[i]!.path != b[i]!.path || a[i]!.moduleName != b[i]!.moduleName then
-          return false
-      return true
-
-private def oleanEntriesHavePrefix (full : Array OleanEntry) (pref : Array OleanEntry) : Bool :=
-  if pref.size > full.size then
-    false
-  else
-    Id.run do
-      for i in [:pref.size] do
-        if full[i]!.path != pref[i]!.path || full[i]!.moduleName != pref[i]!.moduleName then
-          return false
-      return true
-
 private def handleVerifyContext (req : Json) (resp? : Option String) : IO Unit := do
   let .ok sysroot := req.getObjValAs? String "sysroot"
     | failJson resp? "missing sysroot" "invalid_request"
@@ -1569,7 +1548,7 @@ private def writeSealedStatementModule
     sealEnv := sealEnv.setMainModule entrypointOlean.moduleName
     sealEnv ←
       try
-        sealEnv.replay helperMap
+        replayChecked sealEnv helperMap
       catch e =>
         return .error (mkErr "kernel_replay_failed"
           s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}")
@@ -1612,7 +1591,7 @@ private def writeSealedStatementModule
     sealEnv := sealEnv.setExporting false
     sealEnv ←
       try
-        sealEnv.replay helperMap
+        replayChecked sealEnv helperMap
       catch e =>
         return .error (mkErr "kernel_replay_failed"
           s!"sealing helper replay failed for '{entrypointOlean.moduleName}': {e.toString}")
@@ -1803,7 +1782,7 @@ private def handleVerifyAndSealStatement (req : Json) (resp? : Option String) : 
           ({} : Std.HashMap Name ConstantInfo).insert targetInfo.name targetInfo
         let envFull ←
           try
-            envNoTarget.replay targetMap
+            replayChecked envNoTarget targetMap
           catch e =>
             failJson resp? s!"kernel replay failed for statement '{declName}': {e.toString}"
               "kernel_replay_failed"
@@ -2079,7 +2058,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
       -- Step 2: Independently replay Target statement & run kernel-checked comparison in envCheck,
       -- reusing already-replayed dependency environments whenever possible to avoid 3x replay.
       let tDepRes ←
-        if oleanEntriesSamePaths targetDepOleans depOleans then
+        if targetDepOleans == depOleans then
           pure (.ok (depEnv, allowedAfterDeps, #[]))
         else
           replaySequence baseEnv targetDepOleans trusted limits
@@ -2117,11 +2096,11 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
                 mergedDeps := mergedDeps.push dep
 
           let checkEnv0Res ←
-            if oleanEntriesSamePaths mergedDeps depOleans then
+            if mergedDeps == depOleans then
               pure (.ok (depEnv, allowedAfterDeps, #[]))
-            else if oleanEntriesSamePaths mergedDeps targetDepOleans then
+            else if mergedDeps == targetDepOleans then
               pure (.ok (tDepEnv, tAllowedAfterDeps, #[]))
-            else if oleanEntriesHavePrefix mergedDeps targetDepOleans then
+            else if targetDepOleans.isPrefixOf mergedDeps then
               replaySequence tDepEnv (mergedDeps.extract targetDepOleans.size mergedDeps.size)
                 tAllowedAfterDeps limits
             else
@@ -2163,7 +2142,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
 
             let checkEnv1 ←
               try
-                checkEnv0.replay tReplayMap
+                replayChecked checkEnv0 tReplayMap
               catch e =>
                 failJson resp? s!"check environment target replay failed: {e.toString}"
                   "kernel_replay_failed"
@@ -2183,7 +2162,7 @@ private def handleVerifyProof (req : Json) (resp? : Option String) : IO Unit := 
 
             let checkEnv ←
               try
-                checkEnv1.replay pReplayMap
+                replayChecked checkEnv1 pReplayMap
               catch e =>
                 failJson resp? s!"check environment proof replay failed: {e.toString}"
                   "kernel_replay_failed"
