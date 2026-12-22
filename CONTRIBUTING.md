@@ -81,7 +81,7 @@ Before opening or updating a PR, humans and agents should follow these steps.
 
 ### Python lint policy
 
-`make lint` checks whole changed Python files, including stubs, staged edits, unstaged edits and non-ignored new files. It skips deleted files, symlinks and generated CometBFT bindings. A change to a legacy file can surface existing findings in it. Keep unrelated cleanup separate.
+`make lint` checks changed Python files (including stubs, staged edits, unstaged edits, and non-ignored new files) against the branch base, enforcing all rules on new files while ratcheting only newly introduced, touched, or worsened findings on existing files. It skips deleted files, symlinks, and generated CometBFT bindings. Use `make lint-all` or pass explicit paths to audit whole files including pre-existing legacy debt.
 
 Use a current target ref. Without an override the runner looks for `upstream/main`, `origin/main`, then `main` locally. For stacked PRs or forks, run `make lint LINT_BASE=<target-ref-or-sha>`. You can also audit specific files or packages directly with `python -m tools.lint src/discovery_net/verification`. CI compares against the PR base or the previous main commit. Type checks and the fast unit suite stay project-wide.
 
