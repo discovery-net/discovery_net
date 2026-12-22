@@ -37,8 +37,12 @@ from typing import Any, Literal
 # Allow running directly without editable install inside a fresh worktree.
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = _REPO_ROOT / "src"
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
+
+from benchmarks._stats import quartiles  # noqa: E402
 
 DEFAULT_SIZES: tuple[str, ...] = ("256", "1k", "4k", "16k", "64k", "256k", "1m", "4m")
 _SEED_BATCH_SIZE = 10_000
@@ -145,20 +149,6 @@ def _db_disk_bytes(db_path: Path) -> int:
         if candidate.exists():
             total += candidate.stat().st_size
     return total
-
-
-def _percentile(sorted_values: Sequence[float], fraction: float) -> float:
-    if not sorted_values:
-        raise ValueError("sorted_values must not be empty")
-    if len(sorted_values) == 1:
-        return sorted_values[0]
-    pos = fraction * (len(sorted_values) - 1)
-    lower = math.floor(pos)
-    upper = math.ceil(pos)
-    if lower == upper:
-        return sorted_values[lower]
-    weight = pos - lower
-    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
 
 
 def _write_run_json(out_path: Path, run: BenchmarkRun) -> None:
@@ -542,18 +532,18 @@ def run_benchmark(args: argparse.Namespace) -> int:
                         seed_seconds=round(seed_seconds, 3),
                     )
                 else:
-                    sorted_ms = sorted(timings_ms)
+                    timing = quartiles(timings_ms)
                     point = BenchmarkPoint(
                         ledger_size=target_size,
                         size_label=format_size(target_size),
                         workload=workload,
                         status="ok",
                         trials_completed=len(timings_ms),
-                        median_ms=round(statistics.median(sorted_ms), 3),
-                        p25_ms=round(_percentile(sorted_ms, 0.25), 3),
-                        p75_ms=round(_percentile(sorted_ms, 0.75), 3),
-                        min_ms=round(sorted_ms[0], 3),
-                        max_ms=round(sorted_ms[-1], 3),
+                        median_ms=round(timing.median, 3),
+                        p25_ms=round(timing.p25, 3),
+                        p75_ms=round(timing.p75, 3),
+                        min_ms=round(min(timings_ms), 3),
+                        max_ms=round(max(timings_ms), 3),
                         decoded_rows_median=int(statistics.median(decoded_counts)),
                         db_bytes=db_bytes,
                         seed_seconds=round(seed_seconds, 3),
@@ -577,14 +567,14 @@ def _fit_log_slope(xs: Sequence[int], ys: Sequence[float]) -> float | None:
     ]
     if len(pairs) < 2:
         pairs = [(math.log10(x), math.log10(y)) for x, y in zip(xs, ys, strict=True) if y > 0]
-    if len(pairs) < 2:
+    # A floating-point mean can differ slightly from a repeated x on Python 3.12.
+    if len({x for x, _ in pairs}) < 2:
         return None
-    mean_x = sum(p[0] for p in pairs) / len(pairs)
-    mean_y = sum(p[1] for p in pairs) / len(pairs)
-    denom = sum((p[0] - mean_x) ** 2 for p in pairs)
-    if denom == 0:
+    log_xs, log_ys = zip(*pairs, strict=True)
+    try:
+        return statistics.linear_regression(log_xs, log_ys).slope
+    except statistics.StatisticsError:
         return None
-    return sum((p[0] - mean_x) * (p[1] - mean_y) for p in pairs) / denom
 
 
 def plot_runs(args: argparse.Namespace) -> int:

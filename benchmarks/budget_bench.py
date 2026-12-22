@@ -19,26 +19,27 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import math
 import os
 import platform
-import statistics
 import subprocess
 import sys
 import threading
 import time
 import tracemalloc
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = _REPO_ROOT / "src"
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
+from benchmarks._stats import quartiles  # noqa: E402
 from discovery_net.verification.budget import Budget, BudgetExceeded, Limits  # noqa: E402
 
 type ScenarioName = Literal[
@@ -308,18 +309,6 @@ def _git_metadata() -> tuple[str, str, bool]:
     return sha, branch, dirty
 
 
-def _percentile(sorted_values: Sequence[float], fraction: float) -> float:
-    if len(sorted_values) == 1:
-        return sorted_values[0]
-    pos = fraction * (len(sorted_values) - 1)
-    lower = math.floor(pos)
-    upper = math.ceil(pos)
-    if lower == upper:
-        return sorted_values[lower]
-    weight = pos - lower
-    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
-
-
 def _measure_samples(
     scenario: ScenarioName,
     runner: _Runner,
@@ -364,63 +353,27 @@ def _run_scenario(scenario: ScenarioName, run_settings: RunSettings) -> Scenario
     runner = _RUNNERS[scenario]
     samples, actual_ops = _measure_samples(scenario, runner, run_settings)
     peak_bytes, retained_bytes = _measure_allocations(runner, run_settings.threads)
-    ordered = sorted(samples)
-    median_ns = statistics.median(ordered)
-    ops_per_sec = _NS_PER_SECOND / median_ns if median_ns > 0.0 else 0.0
+    timing = quartiles(samples)
+    ops_per_sec = _NS_PER_SECOND / timing.median if timing.median > 0.0 else 0.0
     return ScenarioResult(
         scenario=scenario,
         ops=actual_ops,
-        trials=len(ordered),
-        median_ns_per_op=round(median_ns, 2),
-        p25_ns_per_op=round(_percentile(ordered, 0.25), 2),
-        p75_ns_per_op=round(_percentile(ordered, 0.75), 2),
-        min_ns_per_op=round(ordered[0], 2),
-        max_ns_per_op=round(ordered[-1], 2),
+        trials=len(samples),
+        median_ns_per_op=round(timing.median, 2),
+        p25_ns_per_op=round(timing.p25, 2),
+        p75_ns_per_op=round(timing.p75, 2),
+        min_ns_per_op=round(min(samples), 2),
+        max_ns_per_op=round(max(samples), 2),
         ops_per_sec=round(ops_per_sec, 1),
         peak_alloc_bytes=peak_bytes,
         retained_alloc_bytes=retained_bytes,
     )
 
 
-def _result_to_dict(result: ScenarioResult) -> dict[str, object]:
-    return {
-        "scenario": result.scenario,
-        "ops": result.ops,
-        "trials": result.trials,
-        "median_ns_per_op": result.median_ns_per_op,
-        "p25_ns_per_op": result.p25_ns_per_op,
-        "p75_ns_per_op": result.p75_ns_per_op,
-        "min_ns_per_op": result.min_ns_per_op,
-        "max_ns_per_op": result.max_ns_per_op,
-        "ops_per_sec": result.ops_per_sec,
-        "peak_alloc_bytes": result.peak_alloc_bytes,
-        "retained_alloc_bytes": result.retained_alloc_bytes,
-    }
-
-
-def _report_to_dict(report: BenchmarkReport) -> dict[str, object]:
-    return {
-        "schema_version": report.schema_version,
-        "label": report.label,
-        "timestamp_utc": report.timestamp_utc,
-        "git_sha": report.git_sha,
-        "git_branch": report.git_branch,
-        "git_dirty": report.git_dirty,
-        "python_version": report.python_version,
-        "platform_info": report.platform_info,
-        "cpu_count": report.cpu_count,
-        "ops_requested": report.ops_requested,
-        "warmup_trials": report.warmup_trials,
-        "measured_trials": report.measured_trials,
-        "threads": report.threads,
-        "results": [_result_to_dict(item) for item in report.results],
-    }
-
-
 def _write_report(out_path: Path, report: BenchmarkReport) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
-    tmp_path.write_text(json.dumps(_report_to_dict(report), indent=2) + "\n", encoding="utf-8")
+    tmp_path.write_text(json.dumps(asdict(report), indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(out_path)
 
 
