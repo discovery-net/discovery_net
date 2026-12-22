@@ -9,7 +9,7 @@ Performs zero filesystem I/O and spawns zero subprocesses.
 import json
 import struct
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Final, NoReturn
 
@@ -393,17 +393,9 @@ def _prepare_encode_entries(
     return tuple(entries), blobs, total_payload
 
 
-def _assemble_bundle(manifest_bytes: bytes, blobs: list[bytes], total_size: int) -> Bundle:
-    out = bytearray(total_size)
-    out[0:8] = BUNDLE_MAGIC
-    struct.pack_into("!I", out, 8, len(manifest_bytes))
-    pos = _HEADER_BYTES
-    out[pos : pos + len(manifest_bytes)] = manifest_bytes
-    pos += len(manifest_bytes)
-    for blob in blobs:
-        out[pos : pos + len(blob)] = blob
-        pos += len(blob)
-    return Bundle(bytes(out))
+def _assemble_bundle(manifest_bytes: bytes, blobs: list[bytes]) -> Bundle:
+    length = struct.pack("!I", len(manifest_bytes))
+    return Bundle(b"".join((BUNDLE_MAGIC, length, manifest_bytes, *blobs)))
 
 
 def _manifest_dict(meta: BundleMetadata, entries: tuple[BundleFileEntry, ...]) -> dict[str, object]:
@@ -440,14 +432,8 @@ def encode_bundle(
 ) -> Bundle:
     """Encodes validated artifact outputs into a canonical binary ``Bundle``."""
     budget.check()
-    normalized = BundleMetadata(
-        policy_fingerprint_hex=meta.policy_fingerprint_hex,
-        role=meta.role,
-        declaration=meta.declaration,
-        has_target=meta.has_target,
-        toolchain=meta.toolchain,
-        entrypoint_module=meta.entrypoint_module,
-        self_order=meta.self_order,
+    normalized = replace(
+        meta,
         dep_instances=tuple(sorted(set(meta.dep_instances))),
         assumption_instances=tuple(sorted(set(meta.assumption_instances))),
     )
@@ -459,4 +445,4 @@ def encode_bundle(
     if len(manifest_bytes) > MAX_MANIFEST_BYTES or total_size > max_bundle_bytes:
         raise BundleError("bundle_size_limit")
     with budget.reserve(total_size * 2):
-        return _assemble_bundle(manifest_bytes, blobs, total_size)
+        return _assemble_bundle(manifest_bytes, blobs)
