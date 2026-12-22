@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
-import tempfile
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from discovery_net.node.runtime._atomic_files import create_file
 from discovery_net.node.runtime.cometbft_genesis_writer import CometBFTGenesisWriter
 from discovery_net.node.runtime.cometbft_validator_provisioner import (
     CometBFTValidatorProvisioner,
@@ -80,14 +79,19 @@ def _export_validator(arguments: argparse.Namespace) -> None:
         name=arguments.name,
         voting_power=arguments.voting_power,
     )
-    _write_new_public_file(
-        arguments.output,
-        (validator.model_dump_json(indent=2) + "\n").encode(),
+    path: Path = arguments.output
+    content = (validator.model_dump_json(indent=2) + "\n").encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    create_file(
+        path,
+        content,
+        mode=0o644,
+        exists_message=f"validator descriptor already exists: {path}",
     )
     _emit(
         _ValidatorOutput(
             address=validator.address,
-            descriptor=str(arguments.output),
+            descriptor=str(path),
         )
     )
 
@@ -134,33 +138,6 @@ def _read_validator(path: Path) -> GenesisValidator:
         raise ValueError(f"validator descriptor could not be read: {path}") from error
     except ValidationError as error:
         raise ValueError(f"validator descriptor is invalid: {path}") from error
-
-
-def _write_new_public_file(path: Path, content: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(content)
-            output.flush()
-            os.fsync(output.fileno())
-        temporary_path.chmod(0o644)
-        try:
-            os.link(temporary_path, path)
-        except FileExistsError:
-            raise FileExistsError(f"validator descriptor already exists: {path}") from None
-        _sync_directory(path.parent)
-    finally:
-        temporary_path.unlink(missing_ok=True)
-
-
-def _sync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _emit(value: BaseModel) -> None:

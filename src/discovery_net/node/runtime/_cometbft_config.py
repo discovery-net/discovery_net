@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import stat
-import tempfile
 import tomllib
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
@@ -12,6 +10,7 @@ from typing import cast, final
 
 import tomlkit
 
+from discovery_net.node.runtime._atomic_files import replace_file
 from discovery_net.node.runtime.node_launch_settings import NodeLaunchSettings
 
 
@@ -61,7 +60,7 @@ class _CometBFTConfig:
         except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
             raise ValueError("rendered CometBFT configuration could not be parsed") from error
         _require_settings(rendered_document, settings)
-        _replace_file(path, rendered)
+        replace_file(path, rendered, mode=stat.S_IMODE(path.stat().st_mode))
         self.verify(path=path, settings=settings)
 
     def verify(self, *, path: Path, settings: NodeLaunchSettings) -> None:
@@ -132,27 +131,3 @@ def _require_values(
     for key, expected_value in expected.items():
         if actual.get(key) != expected_value:
             raise ValueError(f"CometBFT {section} configuration did not preserve {key}")
-
-
-def _replace_file(path: Path, content: bytes) -> None:
-    mode = stat.S_IMODE(path.stat().st_mode)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as temporary_file:
-            temporary_file.write(content)
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-        temporary_path.chmod(mode)
-        os.replace(temporary_path, path)
-        _sync_directory(path.parent)
-    finally:
-        temporary_path.unlink(missing_ok=True)
-
-
-def _sync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
