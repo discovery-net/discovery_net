@@ -1,4 +1,4 @@
-# Adapts CometBFT protocol callbacks to the local callback handler.
+"""Adapts CometBFT protocol callbacks to the local callback handler."""
 
 from typing import final
 
@@ -38,7 +38,7 @@ class CometBFTABCIAdapter:
         """Validate one mempool transaction without changing application state."""
         _require_message(request, _abci.RequestCheckTx)
         result = self._handler.check_tx(request.tx)
-        return _abci.ResponseCheckTx(code=result.code)
+        return _abci.ResponseCheckTx(code=result.code, log=result.reason or "")
 
     def prepare_proposal(
         self,
@@ -81,7 +81,8 @@ class CometBFTABCIAdapter:
         )
         return _abci.ResponseFinalizeBlock(
             tx_results=(
-                _abci.ExecTxResult(code=tx_result.code) for tx_result in result.transaction_results
+                _abci.ExecTxResult(code=tx_result.code, log=tx_result.reason or "")
+                for tx_result in result.transaction_results
             ),
             app_hash=result.state_hash,
         )
@@ -93,6 +94,7 @@ class CometBFTABCIAdapter:
         return _abci.ResponseCommit()
 
 
+# lint-reason: ABCI adapter boundary validates concrete protobuf request message type.
 def _require_message(message: object, message_type: type[object]) -> None:
     if not isinstance(message, message_type):
         raise TypeError(f"request must be a {message_type.__name__}")

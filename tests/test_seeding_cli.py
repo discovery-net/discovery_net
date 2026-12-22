@@ -67,6 +67,7 @@ class _FakeCometBFTState:
         self.request_count = 0
         self.pending_polls_before_commit = 1
         self.force_check_tx_code: int | None = None
+        self.force_check_tx_log: str = "validator rejected seed tx"
         self.force_deliver_code: int | None = None
         self.corrupt_broadcast_hash = False
         self._txs: dict[str, tuple[int, int, str, int]] = {}
@@ -95,14 +96,22 @@ class _FakeCometBFTState:
             return {
                 "jsonrpc": "2.0",
                 "id": 1,
-                "result": {"hash": returned_hash, "code": self.force_check_tx_code},
+                "result": {
+                    "hash": returned_hash,
+                    "code": self.force_check_tx_code,
+                    "log": self.force_check_tx_log,
+                },
             }
         verdict = self.validator.validate(raw, self.ledger)
         if verdict.code is not TransactionCode.ACCEPTED:
             return {
                 "jsonrpc": "2.0",
                 "id": 1,
-                "result": {"hash": returned_hash, "code": int(verdict.code)},
+                "result": {
+                    "hash": returned_hash,
+                    "code": int(verdict.code),
+                    "log": verdict.reason or "",
+                },
             }
         if self.force_deliver_code is not None:
             self._txs[tx_hash] = (self.height + 1, self.force_deliver_code, "deliver failed", 0)
@@ -324,6 +333,7 @@ def test_cometbft_target_rejections_hash_mismatch_and_timeout(tmp_path: Path) ->
         rejected = target.submit(pack.nodes[:1], (), resolved={})
         assert isinstance(rejected, SubmitRejected)
         assert rejected.code == 7
+        assert rejected.reason == "validator rejected seed tx"
 
         state.force_check_tx_code = None
         state.force_deliver_code = 9
@@ -470,4 +480,24 @@ def test_cli_seed_translates_rejection_without_uncaught_runtime_error(
             ]
         )
     assert code == 1
-    assert "seed submission rejected for pack 'arxiv-math' (code 7)" in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    assert "seed submission rejected for pack 'arxiv-math' (code 7)" in stderr
+    assert "validator rejected seed tx" in stderr
+
+
+def test_cometbft_target_strips_whitespace_only_check_tx_log() -> None:
+    pack = load_seed_packs(_PACKS_ROOT, ("arxiv-math",))[0]
+    state = _FakeCometBFTState(chain_id="seed-blank-log")
+    state.force_check_tx_code = 7
+    state.force_check_tx_log = "   \t\n  "
+    with _mock_rpc_server(state) as rpc_url:
+        target = CometBFTSeedTarget(
+            SeedTargetOptions(
+                rpc_url=rpc_url,
+                private_key=Ed25519PrivateKey.generate(),
+                poll_interval_seconds=0.01,
+            )
+        )
+        rejected = target.submit(pack.nodes[:1], (), resolved={})
+    assert isinstance(rejected, SubmitRejected)
+    assert rejected.reason == "CheckTx rejected seed transaction"

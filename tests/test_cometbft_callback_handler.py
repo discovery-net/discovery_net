@@ -1,3 +1,5 @@
+"""Unit tests for the CometBFT callback handler and state recovery."""
+
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
@@ -135,7 +137,8 @@ def test_check_tx_and_finalize_block_enforce_identical_resource_limits() -> None
         committed = handler.commit()
 
         assert checked.code is expected_code
-        assert finalized.transaction_results == (TransactionResult(code=expected_code),)
+        assert checked.reason
+        assert finalized.transaction_results == (checked,)
         assert committed == ()
         assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=())
 
@@ -373,17 +376,17 @@ def test_finalize_block_executes_transactions_in_order_without_persisting() -> N
         )
         assert outcome is AppendOutcome.ACCEPTED
 
-    assert result == FinalizeBlockResult(
-        transaction_results=(
-            TransactionResult(code=TransactionCode.ACCEPTED),
-            TransactionResult(code=TransactionCode.INVALID_TRANSACTION),
-            TransactionResult(code=TransactionCode.WRONG_CHAIN),
-            TransactionResult(code=TransactionCode.INVALID_SIGNATURE),
-            TransactionResult(code=TransactionCode.DUPLICATE),
-            TransactionResult(code=TransactionCode.ACCEPTED),
-        ),
-        state_hash=expected_ledger.state_hash(),
+    assert tuple(tx_result.code for tx_result in result.transaction_results) == (
+        TransactionCode.ACCEPTED,
+        TransactionCode.INVALID_TRANSACTION,
+        TransactionCode.WRONG_CHAIN,
+        TransactionCode.INVALID_SIGNATURE,
+        TransactionCode.DUPLICATE,
+        TransactionCode.ACCEPTED,
     )
+    assert all(result.transaction_results[i].reason is None for i in (0, 5))
+    assert all(result.transaction_results[i].reason for i in (1, 2, 3, 4))
+    assert result.state_hash == expected_ledger.state_hash()
     assert store.save_calls == 0
     assert store.snapshot is None
     assert handler.check_tx(first) == TransactionResult(code=TransactionCode.ACCEPTED)
@@ -440,9 +443,9 @@ def test_finalize_block_discards_an_entire_transaction_with_a_missing_endpoint()
     result = handler.finalize_block(height=1, transactions=(encoded,))
     committed = handler.commit()
 
-    assert result.transaction_results == (
-        TransactionResult(code=TransactionCode.MISSING_REFERENCE),
-    )
+    assert len(result.transaction_results) == 1
+    assert result.transaction_results[0].code is TransactionCode.MISSING_REFERENCE
+    assert result.transaction_results[0].reason
     assert committed == ()
     assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=())
 
@@ -461,7 +464,9 @@ def test_commit_persists_then_promotes_pending_state() -> None:
         transaction_index=0,
     )
     assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=committed_entries)
-    assert handler.check_tx(encoded) == TransactionResult(code=TransactionCode.DUPLICATE)
+    duplicate = handler.check_tx(encoded)
+    assert duplicate.code is TransactionCode.DUPLICATE
+    assert duplicate.reason
 
 
 def test_empty_block_advances_committed_height_without_changing_state_hash() -> None:
@@ -531,7 +536,9 @@ def test_failed_persistence_preserves_pending_and_committed_state_for_retry() ->
 
     assert store.save_calls == 2
     assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=committed_entries)
-    assert handler.check_tx(encoded) == TransactionResult(code=TransactionCode.DUPLICATE)
+    duplicate = handler.check_tx(encoded)
+    assert duplicate.code is TransactionCode.DUPLICATE
+    assert duplicate.reason
 
 
 def test_handler_recovers_committed_state_from_store() -> None:
@@ -542,7 +549,9 @@ def test_handler_recovers_committed_state_from_store() -> None:
 
     recovered, _ = callback_handler(store)
 
-    assert recovered.check_tx(first) == TransactionResult(code=TransactionCode.DUPLICATE)
+    duplicate = recovered.check_tx(first)
+    assert duplicate.code is TransactionCode.DUPLICATE
+    assert duplicate.reason
     second = transaction("Second")
     result = recovered.finalize_block(height=2, transactions=(second,))
     assert result.transaction_results == (TransactionResult(code=TransactionCode.ACCEPTED),)

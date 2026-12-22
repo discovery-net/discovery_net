@@ -1,3 +1,5 @@
+"""Unit tests for artifact submission and CometBFT JSON-RPC decoding."""
+
 import base64
 import json
 from datetime import UTC, datetime
@@ -131,6 +133,7 @@ def test_submitter_atomically_broadcasts_a_contribution_and_both_relation_direct
     )
     assert receipt.transaction_hash == sha256(captured_transaction).hexdigest().upper()
     assert receipt.check_tx_code == 0
+    assert receipt.check_tx_log == ""
     assert receipt.accepted
 
 
@@ -177,7 +180,7 @@ def test_submitter_reports_a_rejected_check_tx_without_claiming_commitment() -> 
         _client: _CometBFTRPCClient,
         transaction: bytes,
     ) -> _BroadcastResponse:
-        return _response(transaction, check_tx_code=2)
+        return _response(transaction, check_tx_code=2, check_tx_log="wrong chain")
 
     with (
         patch.object(_CometBFTRPCClient, "fetch_chain_id", autospec=True, return_value=CHAIN_ID),
@@ -188,6 +191,7 @@ def test_submitter_reports_a_rejected_check_tx_without_claiming_commitment() -> 
         receipt = _submitter().submit_contribution(ARTIFACT)
 
     assert receipt.check_tx_code == 2
+    assert receipt.check_tx_log == "wrong chain"
     assert not receipt.accepted
 
 
@@ -258,6 +262,28 @@ def test_submitter_requires_an_ed25519_private_key() -> None:
         )
 
 
+def test_public_submission_sdk_rejects_wrong_runtime_types() -> None:
+    from discovery_net.submission import SubmissionReceipt
+
+    with pytest.raises(TypeError, match="contribution must be a Contribution"):
+        _submitter().submit_contribution(object())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="relations must contain"):
+        _submitter().submit_contribution(ARTIFACT, relations=[])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="relation must be a ContributionRelation"):
+        _submitter().submit_relation(object())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="check_tx_code must be an integer"):
+        SubmissionReceipt(artifact_refs=(AREA_REF,), transaction_hash="0" * 64, check_tx_code=1.5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="check_tx_log must be a string"):
+        SubmissionReceipt(
+            artifact_refs=(AREA_REF,),
+            transaction_hash="0" * 64,
+            check_tx_code=0,
+            check_tx_log=123,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="artifact_refs must be a tuple"):
+        SubmissionReceipt(artifact_refs=[AREA_REF], transaction_hash="0" * 64, check_tx_code=0)  # type: ignore[arg-type]
+
+
 def test_rpc_client_encodes_broadcast_tx_sync_and_decodes_check_tx() -> None:
     transaction = b"canonical transaction"
     transaction_hash = sha256(transaction).hexdigest().upper()
@@ -287,6 +313,7 @@ def test_rpc_client_encodes_broadcast_tx_sync_and_decodes_check_tx() -> None:
     assert result == _BroadcastResponse(
         transaction_hash=transaction_hash,
         check_tx_code=3,
+        check_tx_log="wrong chain",
     )
 
 
@@ -465,10 +492,16 @@ def _submitter() -> ArtifactSubmitter:
     )
 
 
-def _response(transaction: bytes, *, check_tx_code: int = 0) -> _BroadcastResponse:
+def _response(
+    transaction: bytes,
+    *,
+    check_tx_code: int = 0,
+    check_tx_log: str = "",
+) -> _BroadcastResponse:
     return _BroadcastResponse(
         transaction_hash=sha256(transaction).hexdigest().upper(),
         check_tx_code=check_tx_code,
+        check_tx_log=check_tx_log,
     )
 
 

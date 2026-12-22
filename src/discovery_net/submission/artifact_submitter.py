@@ -1,4 +1,4 @@
-# Signs and submits artifacts through a local CometBFT node.
+"""Signs and submits artifacts through a local CometBFT node."""
 
 from hashlib import sha256
 from typing import final
@@ -36,6 +36,7 @@ class ArtifactSubmitter:
         private_key: Ed25519PrivateKey,
         cometbft_rpc_url: str,
     ) -> None:
+        # lint-reason: public SDK boundary validates Ed25519PrivateKey at runtime.
         if not isinstance(private_key, Ed25519PrivateKey):
             raise TypeError("private_key must be an Ed25519PrivateKey")
 
@@ -49,9 +50,9 @@ class ArtifactSubmitter:
         relations: tuple[AttachedRelation, ...] = (),
     ) -> SubmissionReceipt:
         """Submit a contribution and its initial directed relations atomically."""
-        if not isinstance(contribution, Contribution):
+        if not isinstance(contribution, Contribution):  # lint-reason: public SDK boundary.
             raise TypeError("contribution must be a Contribution")
-        if not isinstance(relations, tuple) or any(
+        if not isinstance(relations, tuple) or any(  # lint-reason: public SDK boundary.
             not isinstance(relation, (IncomingRelation, OutgoingRelation)) for relation in relations
         ):
             raise TypeError("relations must contain incoming or outgoing relations")
@@ -85,6 +86,7 @@ class ArtifactSubmitter:
 
     def submit_relation(self, relation: ContributionRelation) -> SubmissionReceipt:
         """Submit a directed relation between existing contributions."""
+        # lint-reason: public SDK boundary validates runtime argument types.
         if not isinstance(relation, ContributionRelation):
             raise TypeError("relation must be a ContributionRelation")
         chain_id = self._rpc_client.fetch_chain_id()
@@ -112,6 +114,7 @@ class ArtifactSubmitter:
             ),
             transaction_hash=response.transaction_hash,
             check_tx_code=response.check_tx_code,
+            check_tx_log=response.check_tx_log,
         )
 
 

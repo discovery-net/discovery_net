@@ -9,6 +9,7 @@ class BroadcastResponse:
 
     transaction_hash: str
     check_tx_code: int
+    check_tx_log: str = ""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

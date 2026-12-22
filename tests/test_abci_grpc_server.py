@@ -1,3 +1,5 @@
+"""Unit tests for the ABCI gRPC transport server."""
+
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,7 +89,8 @@ def test_transport_runs_the_supported_consensus_lifecycle(
         code=TransactionCode.ACCEPTED
     )
     assert client.CheckTx(abci.RequestCheckTx(tx=b"not-an-envelope")) == abci.ResponseCheckTx(
-        code=TransactionCode.INVALID_TRANSACTION
+        code=TransactionCode.INVALID_TRANSACTION,
+        log="transaction fields are invalid",
     )
     assert tuple(
         client.PrepareProposal(

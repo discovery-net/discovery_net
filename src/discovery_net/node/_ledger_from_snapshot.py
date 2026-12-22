@@ -20,7 +20,8 @@ def ledger_from_snapshot(
 
         result = validator.validate(transaction, ledger)
         if result.code is not TransactionCode.ACCEPTED:
-            raise ValueError(f"stored snapshot contains an invalid transaction: {result.code.name}")
+            detail = f"{result.code.name}: {result.reason}" if result.reason else result.code.name
+            raise ValueError(f"stored snapshot contains an invalid transaction: {detail}")
         ledger, outcome = ledger.append_transaction(entry)
         if outcome is not AppendOutcome.ACCEPTED:
             raise ValueError("stored snapshot contains a duplicate artifact")

@@ -205,6 +205,7 @@ def test_cli_builds_and_submits_a_contribution_to_the_local_node(
         "artifact_refs": ["bafy-artifact"],
         "transaction_hash": TRANSACTION_HASH,
         "check_tx_code": 0,
+        "check_tx_log": "",
         "accepted_for_broadcast": True,
     }
     assert cls.call_args.kwargs["cometbft_rpc_url"] == "http://127.0.0.1:26657"
@@ -228,6 +229,7 @@ def test_cli_returns_failure_when_check_tx_rejects_the_contribution(
         artifact_refs=(ArtifactRef("bafy-rejected"),),
         transaction_hash=TRANSACTION_HASH,
         check_tx_code=2,
+        check_tx_log="transaction chain_id does not match expected chain 'discovery-net-devnet'",
     )
     args = (
         "submit",
@@ -246,6 +248,7 @@ def test_cli_returns_failure_when_check_tx_rejects_the_contribution(
     assert exit_code == 1
     output = json.loads(capsys.readouterr().out)
     assert output["transaction_hash"] == TRANSACTION_HASH and output["check_tx_code"] == 2
+    assert "expected chain" in output["check_tx_log"]
     assert output["accepted_for_broadcast"] is False
 
 

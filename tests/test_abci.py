@@ -1,3 +1,5 @@
+"""Unit tests for the CometBFT ABCI adapter."""
+
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -7,6 +9,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from discovery_net._cometbft.v0_40.tendermint.abci import types_pb2 as abci
 from discovery_net.knowledge_graph import Contribution, ContributionKind
 from discovery_net.node import (
+    AppendOutcome,
+    ArtifactLedgerEntry,
     ArtifactLedgerSnapshot,
     CometBFTABCIAdapter,
     CometBFTCallbackHandler,
@@ -16,6 +20,7 @@ from discovery_net.node import (
 )
 from discovery_net.wire import (
     TRANSACTION_LIMITS,
+    decode_transaction,
     encode_transaction,
     sign_artifact,
     sign_transaction,
@@ -152,8 +157,9 @@ def test_check_tx_maps_validation_code_without_changing_state() -> None:
     accepted = application.check_tx(abci.RequestCheckTx(tx=encoded))
     invalid = application.check_tx(abci.RequestCheckTx(tx=b"not-an-envelope"))
 
-    assert accepted == abci.ResponseCheckTx(code=TransactionCode.ACCEPTED)
-    assert invalid == abci.ResponseCheckTx(code=TransactionCode.INVALID_TRANSACTION)
+    assert accepted == abci.ResponseCheckTx(code=TransactionCode.ACCEPTED, log="")
+    assert invalid.code == TransactionCode.INVALID_TRANSACTION
+    assert invalid.log == "transaction fields are invalid"
     assert store.snapshot is None
 
 
@@ -219,9 +225,42 @@ def test_finalize_block_preserves_transaction_order_and_returns_app_hash() -> No
         TransactionCode.DUPLICATE,
         TransactionCode.ACCEPTED,
     )
+    assert response.tx_results[0].log == ""
+    assert response.tx_results[1].log == "transaction fields are invalid"
+    assert "already committed" in response.tx_results[2].log
+    assert response.tx_results[3].log == ""
     assert len(response.app_hash) == 32
     assert store.snapshot is None
     assert abci.ResponseFinalizeBlock.FromString(response.SerializeToString()) == response
+
+
+def test_finalize_block_app_hash_matches_ledger_when_rejections_carry_logs() -> None:
+    rejected_app, _ = adapter()
+    first = transaction("First")
+    second = transaction("Second")
+
+    with_rejections = rejected_app.finalize_block(
+        abci.RequestFinalizeBlock(
+            height=1,
+            txs=(first, b"not-an-envelope", first, second),
+        )
+    )
+    expected_ledger = LocalArtifactLedger()
+    for tx_index, raw in ((0, first), (3, second)):
+        expected_ledger, outcome = expected_ledger.append_transaction(
+            ArtifactLedgerEntry(
+                transaction=decode_transaction(raw),
+                height=1,
+                transaction_index=tx_index,
+            )
+        )
+        assert outcome is AppendOutcome.ACCEPTED
+
+    assert with_rejections.app_hash == expected_ledger.state_hash()
+    assert with_rejections.tx_results[0].log == ""
+    assert with_rejections.tx_results[1].log != ""
+    assert with_rejections.tx_results[2].log != ""
+    assert with_rejections.tx_results[3].log == ""
 
 
 def test_finalize_block_rejects_an_oversized_transaction_that_bypassed_check_tx() -> None:
@@ -235,6 +274,10 @@ def test_finalize_block_rejects_an_oversized_transaction_that_bypassed_check_tx(
     assert proposal.status == abci.ResponseProcessProposal.REJECT
     assert tuple(result.code for result in finalized.tx_results) == (
         TransactionCode.TRANSACTION_TOO_LARGE,
+    )
+    assert (
+        f"{len(oversized)} exceeds {TRANSACTION_LIMITS.maximum_encoded_bytes} bytes"
+        in finalized.tx_results[0].log
     )
     assert finalized.app_hash == LocalArtifactLedger().state_hash()
     assert store.snapshot == ArtifactLedgerSnapshot(height=1, entries=())

@@ -8,6 +8,10 @@ All notable changes to Discovery Net are documented in this file.
 
 - **Standalone `discovery_net.verification` engine rewrite and CLI schema update:** Replaced the legacy Lean 4 verifier (`LeanVerifier`, `tests/test_lean4_verifier.py`, `tests/test_lean4_sandbox_dos.py`) with the rewritten, stdlib-only, fail-closed sandboxed `discovery_net.verification` engine (`Engine`, `LeanArtifactChecker`, `DiskCheckStore`, `MemoryCheckStore`, `Budget`/`Limits`, `VerificationObserver`) and packaged it in wheel/sdist distributions. `discovery-net verify` now emits the first-principles verification JSON schema (`artifact_ref`, `status`, `role`, `declaration`, `target`, `open_premises`, `conflicts`, `dispute_detected`, `reason`), adds `--cache-dir`, `--cgroup-root`, and `--mode {reuse,replay,rebuild,rebuild_closure}` (`--mode replay` requires `--cache-dir`), exits non-zero whenever `dispute_detected` is `true`, raises the default `MemoryCheckStore` ceiling to `256 MiB`, and removes legacy compatibility fields (`axioms`, `undischarged_assumptions`, `discharged_assumptions`, `refuted_assumptions`).
 
+### Added
+
+- **Diagnostic `reason` on `TransactionResult` and ABCI/CLI rejection logs (#107):** `TransactionResult` now carries a deterministic, bounded (<= 256 single-line printable chars) `reason: str | None = None` (`None` on `ACCEPTED`, non-empty on every `TransactionValidator` rejection, with allowlisted codec/model messages and offending CIDs/roles/toolchains). `CometBFTABCIAdapter` surfaces `reason` in `ResponseCheckTx.log` and `ExecTxResult.log` (`""` on acceptance, leaving `TransactionCode` `0..7` and `app_hash` unchanged). `BroadcastResponse`, `SubmissionReceipt`, `discovery-net submit` stdout JSON, and `CometBFTSeedTarget` now propagate `check_tx_log`. *Compatibility note:* equality assertions against rejected `TransactionResult(code=...)` instances now compare `reason` as well.
+
 ### Fixed
 
 - Discovery Net’s CometBFT build waits for the peer address book to finish saving on graceful shutdown. A restarted node can reconnect to peers it learned before its original bootstrap peer went offline. Rebuild the node image to pick up the fix.

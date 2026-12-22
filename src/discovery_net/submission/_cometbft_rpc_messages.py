@@ -77,6 +77,7 @@ class _BroadcastResult(BaseModel):
 
     hash: StrictStr
     code: StrictInt
+    log: StrictStr = ""
 
     @field_validator("hash")
     @classmethod
@@ -143,6 +144,7 @@ class _BroadcastRPCResponse(_RPCMessage):
         return _BroadcastResponse(
             transaction_hash=self.result.hash,
             check_tx_code=self.result.code,
+            check_tx_log=self.result.log,
         )
 
 

@@ -34,11 +34,24 @@ The output has this shape:
   "artifact_refs": ["bafk...", "bafk..."],
   "transaction_hash": "...",
   "check_tx_code": 0,
+  "check_tx_log": "",
   "accepted_for_broadcast": true
 }
 ```
 
-`accepted_for_broadcast: true` means the local node accepted the transaction for broadcast. It does not mean the transaction has been committed. Confirm the contribution appears in the local ledger:
+`accepted_for_broadcast: true` means the local node accepted the transaction for broadcast. It does not mean the transaction has been committed. On a `CheckTx` rejection, `discovery-net submit` exits `1` with empty stderr and surfaces the validator's deterministic rejection reason in stdout JSON `check_tx_log`:
+
+| `check_tx_code` | Meaning |
+|---|---|
+| `1` | `INVALID_TRANSACTION` (wire/codec, Lean coherence/endpoint, grammar, authorship, or cycle violation) |
+| `2` | `WRONG_CHAIN` |
+| `3` | `INVALID_SIGNATURE` |
+| `4` | `DUPLICATE` |
+| `5` | `MISSING_REFERENCE` |
+| `6` | `TRANSACTION_TOO_LARGE` |
+| `7` | `TOO_MANY_ARTIFACTS` |
+
+Confirm the contribution appears in the local ledger:
 
 ```bash
 discovery-net query \

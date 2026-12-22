@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -141,29 +142,41 @@ def _delta_from_scan(packs: Sequence[SeedPack], scan: _LedgerScan) -> SeedDelta:
     edges_to_submit = 0
     skipped_edges = 0
     for edge in (edge for pack in packs for edge in pack.edges):
-        from_ref = resolved.get(edge.from_id)
-        to_ref = resolved.get(edge.to_id)
-        if from_ref is None or to_ref is None:
-            logical_key = (edge.from_id, edge.to_id, edge.kind)
-            if logical_key in seen_logical_keys:
-                continue
-            seen_logical_keys.add(logical_key)
+        delta_flag = _classify_edge(edge, resolved, seen_existing, seen_ref_keys, seen_logical_keys)
+        if delta_flag == "submit":
             edges_to_submit += 1
-            continue
-        ref_key = (from_ref, to_ref, edge.kind)
-        if ref_key in seen_existing:
+        elif delta_flag == "skip":
             skipped_edges += 1
-            continue
-        if ref_key in seen_ref_keys:
-            continue
-        seen_ref_keys.add(ref_key)
-        edges_to_submit += 1
     return SeedDelta(
         nodes_to_submit=nodes_to_submit,
         edges_to_submit=edges_to_submit,
         skipped_nodes=skipped_nodes,
         skipped_edges=skipped_edges,
     )
+
+
+def _classify_edge(
+    edge: SeedEdge,
+    resolved: Mapping[LogicalId, Ref],
+    seen_existing: set[tuple[Ref, Ref, SeedEdgeKind]],
+    seen_ref_keys: set[tuple[Ref, Ref, SeedEdgeKind]],
+    seen_logical_keys: set[tuple[LogicalId, LogicalId, SeedEdgeKind]],
+) -> Literal["submit", "skip", "duplicate"]:
+    from_ref = resolved.get(edge.from_id)
+    to_ref = resolved.get(edge.to_id)
+    if from_ref is None or to_ref is None:
+        logical_key = (edge.from_id, edge.to_id, edge.kind)
+        if logical_key in seen_logical_keys:
+            return "duplicate"
+        seen_logical_keys.add(logical_key)
+        return "submit"
+    ref_key = (from_ref, to_ref, edge.kind)
+    if ref_key in seen_existing:
+        return "skip"
+    if ref_key in seen_ref_keys:
+        return "duplicate"
+    seen_ref_keys.add(ref_key)
+    return "submit"
 
 
 def count_seed_delta(
@@ -273,7 +286,7 @@ class CometBFTSeedTarget:
         if response.check_tx_code != 0:
             return SubmitRejected(
                 code=response.check_tx_code,
-                reason="CheckTx rejected seed transaction",
+                reason=response.check_tx_log.strip() or "CheckTx rejected seed transaction",
             )
         result = self._await_commit(expected_hash, created)
         if isinstance(result, SubmitCommitted):
@@ -304,47 +317,14 @@ class CometBFTSeedTarget:
         envelopes: list[SignedEnvelope] = []
         created: dict[LogicalId, Ref] = {}
         for node in nodes:
-            files = tuple(SourceFile(path=f.path, content=f.content) for f in node.files)
-            lean: LeanSpec | None = None
-            if node.lean is not None:
-                dep_refs = tuple(
-                    sorted({ArtifactRef(known[dep]) for dep in node.lean.dependencies})
-                )
-                lean = LeanSpec(
-                    toolchain=node.lean.toolchain,
-                    role=LeanRole.CONTEXT if node.lean.role == "context" else LeanRole.STATEMENT,
-                    entrypoint=node.lean.entrypoint,
-                    declaration=node.lean.declaration,
-                    dependencies=dep_refs,
-                )
-            envelope = sign_artifact(
-                chain_id=chain_id,
-                artifact=Contribution(
-                    kind=_NODE_KIND_MAP[node.kind],
-                    title=node.title,
-                    body=node.body,
-                    created_at=created_at,
-                    files=files,
-                    lean=lean,
-                ),
-                private_key=self._options.private_key,
-            )
+            envelope = _sign_seed_node(node, known, chain_id, created_at, self._options.private_key)
             ref = Ref(artifact_ref(envelope))
             envelopes.append(envelope)
             known[node.logical_id] = ref
             created[node.logical_id] = ref
         for edge in edges:
             envelopes.append(
-                sign_artifact(
-                    chain_id=chain_id,
-                    artifact=ContributionRelation(
-                        from_contribution=ArtifactRef(known[edge.from_id]),
-                        to_contribution=ArtifactRef(known[edge.to_id]),
-                        kind=_EDGE_KIND_MAP[edge.kind],
-                        created_at=created_at,
-                    ),
-                    private_key=self._options.private_key,
-                )
+                _sign_seed_edge(edge, known, chain_id, created_at, self._options.private_key)
             )
         return tuple(envelopes), created
 
@@ -352,18 +332,67 @@ class CometBFTSeedTarget:
         deadline = time.monotonic() + self._options.commit_timeout_seconds
         while True:
             outcome = self._rpc_client.fetch_tx_outcome(tx_hash)
-            if outcome is None:
-                if time.monotonic() >= deadline:
-                    raise SubmissionError(
-                        f"timed out waiting for seed transaction {tx_hash} to commit"
-                    )
-                time.sleep(self._options.poll_interval_seconds)
-                continue
-            if outcome.transaction_hash != tx_hash:
-                raise SubmissionError("CometBFT returned commit info for a different hash")
-            if outcome.code != 0:
-                return SubmitRejected(
-                    code=outcome.code,
-                    reason=outcome.log or "FinalizeBlock rejected seed transaction",
-                )
-            return SubmitCommitted(tx_hash=tx_hash, node_refs=created)
+            if outcome is not None:
+                break
+            if time.monotonic() >= deadline:
+                raise SubmissionError(f"timed out waiting for seed transaction {tx_hash} to commit")
+            time.sleep(self._options.poll_interval_seconds)
+        if outcome.transaction_hash != tx_hash:
+            raise SubmissionError("CometBFT returned commit info for a different hash")
+        if outcome.code != 0:
+            return SubmitRejected(
+                code=outcome.code,
+                reason=outcome.log.strip() or "FinalizeBlock rejected seed transaction",
+            )
+        return SubmitCommitted(tx_hash=tx_hash, node_refs=created)
+
+
+def _sign_seed_node(
+    node: SeedNode,
+    known: Mapping[LogicalId, Ref],
+    chain_id: str,
+    created_at: datetime,
+    private_key: Ed25519PrivateKey,
+) -> SignedEnvelope:
+    files = tuple(SourceFile(path=f.path, content=f.content) for f in node.files)
+    lean: LeanSpec | None = None
+    if node.lean is not None:
+        dep_refs = tuple(sorted({ArtifactRef(known[dep]) for dep in node.lean.dependencies}))
+        lean = LeanSpec(
+            toolchain=node.lean.toolchain,
+            role=LeanRole.CONTEXT if node.lean.role == "context" else LeanRole.STATEMENT,
+            entrypoint=node.lean.entrypoint,
+            declaration=node.lean.declaration,
+            dependencies=dep_refs,
+        )
+    return sign_artifact(
+        chain_id=chain_id,
+        artifact=Contribution(
+            kind=_NODE_KIND_MAP[node.kind],
+            title=node.title,
+            body=node.body,
+            created_at=created_at,
+            files=files,
+            lean=lean,
+        ),
+        private_key=private_key,
+    )
+
+
+def _sign_seed_edge(
+    edge: SeedEdge,
+    known: Mapping[LogicalId, Ref],
+    chain_id: str,
+    created_at: datetime,
+    private_key: Ed25519PrivateKey,
+) -> SignedEnvelope:
+    return sign_artifact(
+        chain_id=chain_id,
+        artifact=ContributionRelation(
+            from_contribution=ArtifactRef(known[edge.from_id]),
+            to_contribution=ArtifactRef(known[edge.to_id]),
+            kind=_EDGE_KIND_MAP[edge.kind],
+            created_at=created_at,
+        ),
+        private_key=private_key,
+    )
