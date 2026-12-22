@@ -37,6 +37,7 @@ class _SubmissionOutput(BaseModel):
     artifact_refs: tuple[StrictStr, ...]
     transaction_hash: StrictStr
     check_tx_code: StrictInt
+    check_tx_log: StrictStr = ""
     accepted_for_broadcast: StrictBool
 
     @field_validator("artifact_refs")
@@ -179,5 +180,9 @@ class DiscoveryNetCLI:
                 "Discovery Net CLI returned an invalid submission result"
             ) from error
         if not output.accepted_for_broadcast:
-            raise AssertionError("Discovery Net CLI did not report CheckTx acceptance")
+            detail = f": {output.check_tx_log}" if output.check_tx_log else ""
+            raise AssertionError(
+                f"Discovery Net CLI did not report CheckTx acceptance "
+                f"(check_tx_code={output.check_tx_code}{detail})"
+            )
         return tuple(ArtifactRef(reference) for reference in output.artifact_refs)

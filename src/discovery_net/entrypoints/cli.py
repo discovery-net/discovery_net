@@ -64,6 +64,7 @@ class _SubmissionOutput(BaseModel):
     artifact_refs: tuple[ArtifactRef, ...]
     transaction_hash: str
     check_tx_code: int
+    check_tx_log: str = ""
     accepted_for_broadcast: bool
 
 
@@ -304,6 +305,7 @@ def _submit(arguments: argparse.Namespace) -> int:
             artifact_refs=receipt.artifact_refs,
             transaction_hash=receipt.transaction_hash,
             check_tx_code=receipt.check_tx.code,
+            check_tx_log=receipt.check_tx.log,
             accepted_for_broadcast=receipt.accepted,
         )
     )
