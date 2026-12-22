@@ -869,6 +869,9 @@ def test_pinned_library_allowed_and_discovery_verify_reserved_in_planning() -> N
             ("Foo", "Bar.Baz", "Qux"),
         ),
         (b"import Foo -- trailing\n/- nested /- comment -/ -/\nimport Bar\n", ("Foo", "Bar")),
+        (b"-- note\rimport Missing\nimport Std\n", ("Std",)),
+        (b"-- note\nimport Std\n", ("Std",)),
+        (b"-- note\r\nimport Std\r\n", ("Std",)),
         (b"import Foo\nimport Foo\n", ("Foo",)),
         (
             b"import Foo._bar\nimport Foo.x'\nimport Caf\xc3\xa9.Main\n",

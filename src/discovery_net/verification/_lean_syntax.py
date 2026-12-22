@@ -22,7 +22,8 @@ RESERVED_ROOTS: Final[frozenset[str]] = frozenset(
 DISALLOWED_SEGMENTS: Final[frozenset[str]] = frozenset({"_", "_root_"})
 SEGMENT_RE: Final = re.compile(r"[^\W\d][\w']*\Z")
 
-_TRIVIA_RE: Final = re.compile(r"[ \t\r\n]+|--[^\r\n]*")
+# Lean treats a bare CR inside a line comment as text until the next LF.
+_TRIVIA_RE: Final = re.compile(r"[ \t\r\n]+|--[^\n]*")
 _COMMENT_RE: Final = re.compile(r"/-|-/")
 _WORD_RE: Final = re.compile(r"[^\W\d][\w']*")
 _MOD_RE: Final = re.compile(r"[^\W\d][\w']*(?:\.[^\W\d][\w']*)*")
