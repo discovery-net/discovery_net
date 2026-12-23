@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -85,6 +86,29 @@ def test_initialize_describe_and_bind_one_pristine_identity(tmp_path: Path) -> N
     assert (home / "config" / "priv_validator_key.json").read_bytes() == key_content
     assert (home / "data" / "priv_validator_state.json").read_bytes() == state_content
     assert (home / "config" / "genesis.json").read_bytes() == genesis_path.read_bytes()
+
+
+def test_node_id_reads_the_public_peer_id_from_the_configured_binary(tmp_path: Path) -> None:
+    identity = ValidatorIdentity(directory=tmp_path)
+    binary = Path("/opt/cometbft")
+    command = (str(binary), "show-node-id", "--home", str(tmp_path))
+    result = subprocess.CompletedProcess(command, 0, stdout="AB" * 20 + "\n")
+
+    with patch("subprocess.run", return_value=result) as run:
+        assert CometBFTValidatorProvisioner(binary=binary).node_id(identity) == "ab" * 20
+
+    assert run.call_args.args[0] == command
+
+
+@pytest.mark.parametrize(("code", "error"), [(0, ValueError), (1, RuntimeError)])
+def test_node_id_rejects_invalid_output_without_disclosing_it(
+    tmp_path: Path, code: int, error: type[Exception]
+) -> None:
+    result = subprocess.CompletedProcess((), code, stdout="private data", stderr="private error")
+    with patch("subprocess.run", return_value=result), pytest.raises(error, match="node ID") as exc:
+        CometBFTValidatorProvisioner().node_id(ValidatorIdentity(directory=tmp_path))
+
+    assert "private" not in str(exc.value)
 
 
 def test_install_rejects_a_home_not_initialized_by_the_provisioner(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Persist the operator's choices separately from CometBFT-managed files.
+"""Persist peer identity and operator choices separately from CometBFT-managed files.
 
 The role is fixed when the peer is created. Only successful installation
 supplies a trust anchor. A restart must never derive trust from the local
@@ -7,14 +7,17 @@ genesis file it is about to verify.
 
 from __future__ import annotations
 
+import fcntl
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Self
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from discovery_net.node.runtime import Endpoint, GenesisTrustAnchor, PeerAddress, replace_file
+from discovery_net.node.runtime.peer_address import normalize_node_id
 
 
 class Network(BaseModel, extra="forbid", frozen=True):
@@ -27,8 +30,9 @@ class Network(BaseModel, extra="forbid", frozen=True):
 
 
 class Peer(BaseModel, extra="forbid", strict=True, frozen=True, hide_input_in_errors=True):
-    """Operator inputs for an initialized peer, before or after installation."""
+    """Public node identity, role and any trust established during installation."""
 
+    node_id: Annotated[str, AfterValidator(normalize_node_id)]
     validator: bool
     trust: GenesisTrustAnchor | None = None
     network: Network = Network()
@@ -41,35 +45,34 @@ class Peer(BaseModel, extra="forbid", strict=True, frozen=True, hide_input_in_er
         except FileNotFoundError as error:
             raise ValueError(f"peer is not initialized: {home}") from error
 
+    def for_launch(self, home: Path, overrides: Network) -> Self:
+        """Check local prerequisites and combine saved settings with explicit flags."""
+        if not (home / "artifact-ledger.sqlite").is_file():
+            raise ValueError(f"peer ledger is missing: {home}")
+        if not (home / "cometbft/config/genesis.json").is_file():
+            raise ValueError(f"installed genesis is missing: {home}")
+        network = Network.model_validate(
+            self.network.model_dump() | overrides.model_dump(exclude_unset=True)
+        )
+        return self.model_copy(update={"network": network})
+
     def save(self, home: Path) -> None:
         """Publish a complete peer record in the private home directory."""
         replace_file(home / "peer.json", self.model_dump_json(indent=2).encode(), mode=0o600)
 
 
 @contextmanager
-def launch_settings(home: Path, network: Network) -> Iterator[tuple[GenesisTrustAnchor, Network]]:
-    """Apply overrides under the peer lock and restore prior settings on failure.
-
-    Keep the runtime authoritative for validation. A rejected launch, including
-    a port bind error, must leave plain start usable with the previous options.
-    """
-    peer = Peer.load(home)
-    if peer.trust is None:
-        raise ValueError(f"install genesis before starting the peer: {home}")
-    if not (home / "artifact-ledger.sqlite").is_file():
-        raise ValueError(f"peer ledger is missing: {home}")
-    if not (home / "cometbft/config/genesis.json").is_file():
-        raise ValueError(f"installed genesis is missing: {home}")
-
-    settings = Network.model_validate(
-        peer.network.model_dump() | network.model_dump(exclude_unset=True)
-    )
-    if settings == peer.network:
-        yield peer.trust, settings
-        return
-    peer.model_copy(update={"network": settings}).save(home)
+def locked_directory(home: Path, mode: int) -> Iterator[int]:
+    """Lock the peer home without waiting or creating any files."""
     try:
-        yield peer.trust, settings
-    except BaseException:
-        peer.save(home)
-        raise
+        directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise ValueError(f"peer is not initialized: {home}") from error
+    try:
+        fcntl.flock(directory, mode | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise BlockingIOError(f"peer home is in use: {home}") from error
+    else:
+        yield directory
+    finally:
+        os.close(directory)

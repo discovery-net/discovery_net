@@ -7,17 +7,18 @@ CometBFT. The stop command waits for both to close before reporting success.
 from __future__ import annotations
 
 import fcntl
-import os
 import signal
 import socket
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, chdir, contextmanager
 from pathlib import Path
 from types import FrameType
 
-from discovery_net.entrypoints._peer import Network, Peer, launch_settings
+from discovery_net.entrypoints._peer import Network, Peer, locked_directory
+from discovery_net.inspector import CometBFTObservationSource
+from discovery_net.inspector.models import NodeStatus
 from discovery_net.node import (
     ABCIGRPCServer,
     CometBFTABCIAdapter,
@@ -36,14 +37,30 @@ def run_peer(home: Path, *, network: Network, binary: Path) -> int:
     home = home.absolute()
     with ExitStack() as owner:
         try:
-            directory = owner.enter_context(_locked_directory(home, fcntl.LOCK_EX))
+            directory = owner.enter_context(locked_directory(home, fcntl.LOCK_EX))
         except BlockingIOError as error:
             raise ValueError(f"peer already running: {home}") from error
-        trust, settings = owner.enter_context(launch_settings(home, network))
+        saved = Peer.load(home)
+        if saved.trust is None:
+            raise ValueError(f"install genesis before starting the peer: {home}")
+        peer = saved.for_launch(home, network)
         control = owner.enter_context(_control_socket(home))
-        server = owner.enter_context(_application(home, trust))
-        command = _command(home, trust, settings, binary, server.bound_port)
-        client = _supervise(owner, command, control, directory)
+        server = owner.enter_context(_application(home, saved.trust))
+        command = _command(home, saved.trust, peer.network, binary, server.bound_port)
+
+        def save_when_ready(child: subprocess.Popen[bytes]) -> bool:
+            if peer.network == saved.network:
+                return True
+            try:
+                node = live_status(peer)
+            except OSError:
+                return False  # RPC may still be starting.
+            if not node.listening or child.poll() is not None:
+                return False
+            peer.save(home)
+            return True
+
+        client = _supervise(owner, command, control, directory, save_when_ready)
         if client is None:
             return 0
         with client:
@@ -56,7 +73,7 @@ def run_peer(home: Path, *, network: Network, binary: Path) -> int:
 def peer_is_running(home: Path) -> bool:
     """Check for an exclusive owner without connecting to the shutdown socket."""
     try:
-        with _locked_directory(home, fcntl.LOCK_SH):
+        with locked_directory(home, fcntl.LOCK_SH):
             return False
     except BlockingIOError:
         return True
@@ -77,14 +94,17 @@ def stop_peer(home: Path) -> int:
     return 0
 
 
-@contextmanager
-def _locked_directory(home: Path, mode: int) -> Iterator[int]:
-    directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, mode | fcntl.LOCK_NB)
-        yield directory
-    finally:
-        os.close(directory)
+def live_status(peer: Peer) -> NodeStatus:
+    """Read a local node only if it matches the installed chain and public P2P ID."""
+    url = f"http://127.0.0.1:{peer.network.rpc_port}"
+    node = CometBFTObservationSource(url=url).status()
+    if (
+        peer.trust is None
+        or node.chain_id != peer.trust.expected_chain_id
+        or node.node_id != peer.node_id
+    ):
+        raise ValueError(f"RPC at {url} does not match the configured peer")
+    return node
 
 
 @contextmanager
@@ -145,7 +165,11 @@ def _command(
 
 
 def _supervise(
-    owner: ExitStack, command: list[str], control: socket.socket, directory: int
+    owner: ExitStack,
+    command: list[str],
+    control: socket.socket,
+    directory: int,
+    save_when_ready: Callable[[subprocess.Popen[bytes]], bool],
 ) -> socket.socket | None:
     stopping = False
 
@@ -162,9 +186,12 @@ def _supervise(
         subprocess.Popen(command, start_new_session=True, pass_fds=(directory,))
     )
     owner.callback(_shutdown, child)
+    ready = False
     while child.poll() is None:
         if stopping:
             return None
+        if not ready:
+            ready = save_when_ready(child)
         try:
             client, _ = control.accept()
         except TimeoutError:

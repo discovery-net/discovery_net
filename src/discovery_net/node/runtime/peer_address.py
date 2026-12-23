@@ -20,11 +20,7 @@ class PeerAddress:
     def __post_init__(self) -> None:
         if not isinstance(self.node_id, str):
             raise TypeError("node_id must be a string")
-        normalized_node_id = self.node_id.lower()
-        if len(normalized_node_id) != _NODE_ID_LENGTH or any(
-            character not in "0123456789abcdef" for character in normalized_node_id
-        ):
-            raise ValueError("node_id must be a 40-character hexadecimal CometBFT node ID")
+        normalized_node_id = normalize_node_id(self.node_id)
         if not isinstance(self.endpoint, Endpoint):
             raise TypeError("endpoint must be an Endpoint")
         if self.endpoint.is_unspecified:
@@ -43,3 +39,13 @@ class PeerAddress:
 
     def __str__(self) -> str:
         return f"{self.node_id}@{self.endpoint}"
+
+
+def normalize_node_id(node_id: str) -> str:
+    """Validate a CometBFT node ID and return its lowercase form."""
+    normalized = node_id.lower()
+    if len(normalized) != _NODE_ID_LENGTH or any(
+        character not in "0123456789abcdef" for character in normalized
+    ):
+        raise ValueError("node_id must be a 40-character hexadecimal CometBFT node ID")
+    return normalized

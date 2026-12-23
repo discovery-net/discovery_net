@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from discovery_net.entrypoints._formation import create_chain, initialize_peer, install_genesis
 from discovery_net.entrypoints._peer import Peer
 from discovery_net.entrypoints.cli import main
 from discovery_net.node.runtime import GenesisValidator
@@ -23,6 +24,7 @@ def test_form_chain_and_bind_both_roles(
     assert main(("init-peer", "--home", str(bob), *binary)) == 0
     peer = json.loads(capsys.readouterr().out)
     assert peer["node_id"] != validator["node_id"]
+    assert Peer.load(bob).node_id == peer["node_id"]
     assert not (bob / "validator.json").exists()
     assert main(("init-peer", "--home", str(bob), *binary)) == 1
 
@@ -45,3 +47,23 @@ def test_form_chain_and_bind_both_roles(
         assert (home / "cometbft/config/genesis.json").read_bytes() == genesis.read_bytes()
         trust = Peer.load(home).trust
         assert trust is not None and trust.expected_sha256 == digest
+
+
+def test_install_retry_reverifies_genesis_without_replacing_peer_record(
+    tmp_path: Path, cometbft_binary: Path
+) -> None:
+    home = tmp_path / "alice"
+    genesis = tmp_path / "genesis.json"
+    initialize_peer(home, validator=True, binary=cometbft_binary)
+    trust = create_chain(
+        genesis, chain_id="pilot", validators=(home / "validator.json",), binary=cometbft_binary
+    )
+    install_genesis(home, genesis=genesis, trust=trust)
+    record = home / "peer.json"
+    original = record.stat()
+    install_genesis(home, genesis=genesis, trust=trust)
+    assert record.stat().st_ino == original.st_ino
+
+    genesis.write_bytes(genesis.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="SHA-256"):
+        install_genesis(home, genesis=genesis, trust=trust)
