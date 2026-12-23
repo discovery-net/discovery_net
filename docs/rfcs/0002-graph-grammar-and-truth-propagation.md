@@ -1,7 +1,6 @@
 # RFC 0002: Stratified Graph Grammar, AND-OR Hypergraph Topology, and Truth Propagation
 
 - **Status:** Draft (Request for Comments)
-- **Amendment:** [RFC 0005](0005-organizational-grammar.md) revises the organizational vocabulary.
 - **Author:** Njall Skarphedinsson
 - **Date:** 2026-12-14
 - **Companion Analysis:** [Mathematical & Graph-Theoretic Analysis (PDF)](./0002-graph-grammar-and-truth-propagation/analysis.pdf) ([LaTeX source](./0002-graph-grammar-and-truth-propagation/analysis.tex))
@@ -91,8 +90,13 @@ Organizational / Discourse edges (plane O):
   subarea_of   : Area -> Area            (taxonomic DAG)
   about        : V    -> Area | M        (indexing)
   replies_to   : V    -> V               (discourse multigraph; cycles benign)
-  cites        : V    -> V               (bibliographic; cycles benign)
 ```
+
+### Organizational grammar update
+
+Retire `cites` ([#228](https://github.com/discovery-net/discovery_net/issues/228)). Credit authors and sources in the signed body. Lean proofs still declare dependencies in `LeanSpec`.
+
+A retired kind invalidates the whole transaction, including bundled edges. Validators must upgrade together. Replay affected ledgers with the original software and data. Use a fresh chain ID and separate data directories for the new grammar. Rewriting signed history invalidates signatures and changes artifact references.
 
 ### Axiom Footprints & Conservativity
 

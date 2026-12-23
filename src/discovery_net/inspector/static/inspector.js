@@ -25,6 +25,7 @@
     ["about", 3],
     ["assumes", 4],
     ["uses_context", 5],
+    ["depends_on", 5],
   ]);
   const state = {
     currentView: "feed",
@@ -64,7 +65,13 @@
 
     async graph(afterHeight = null) {
       const query = afterHeight === null ? "" : `?after_height=${afterHeight}`;
-      return this.get(`/api/graph${query}`);
+      const { indexed_height, contributions, relations } = await this.get(`/api/graph${query}`);
+      const links = [...relations];
+      // Lean links share the ledger position of the contribution that declares them.
+      for (const { lean_links, height, transaction_index, artifact_index } of contributions) {
+        for (const link of lean_links ?? []) links.push({ ...link, height, transaction_index, artifact_index });
+      }
+      return { indexed_height, contributions, links };
     }
 
     async feed(before = null) {
@@ -151,12 +158,12 @@
       this.work = graph.contributions.filter((n) => !isArea(n)).sort(compareConsensusAscending);
       this.areas = graph.contributions.filter(isArea).sort(compareConsensusAscending);
       this.contributions = [...graph.contributions].sort(compareConsensusAscending);
-      this.relations = [...graph.relations].sort(compareConsensusAscending);
+      this.links = [...graph.links].sort(compareConsensusAscending);
       this.contributionsByRef = new Map(
         this.contributions.map((contribution) => [contribution.artifact_ref, contribution]),
       );
-      this.incomingByRef = groupRelations(this.relations, "to_contribution");
-      this.outgoingByRef = groupRelations(this.relations, "from_contribution");
+      this.incomingByRef = groupLinks(this.links, "to_contribution");
+      this.outgoingByRef = groupLinks(this.links, "from_contribution");
       this.presentationParents = this.buildPresentationParents();
     }
 
@@ -164,9 +171,9 @@
       return this.contributionsByRef.get(ref) ?? null;
     }
 
-    incidentRelations(ref) {
-      const relations = [...(this.incomingByRef.get(ref) ?? []), ...(this.outgoingByRef.get(ref) ?? [])];
-      return uniqueBy(relations, (relation) => relation.artifact_ref).sort(compareConsensusAscending);
+    incidentLinks(ref) {
+      const links = [...(this.incomingByRef.get(ref) ?? []), ...(this.outgoingByRef.get(ref) ?? [])];
+      return uniqueBy(links, linkKey).sort(compareConsensusAscending);
     }
 
     threadChildren(ref) {
@@ -256,17 +263,17 @@
           },
         };
       });
-      const realEdges = this.relations
-        .filter((relation) => included.has(relation.from_contribution) && included.has(relation.to_contribution))
-        .map((relation) => ({
-          classes: `real-edge relation-${relation.kind}`,
+      const realEdges = this.links
+        .filter((link) => included.has(link.from_contribution) && included.has(link.to_contribution))
+        .map((link) => ({
+          classes: `real-edge relation-${link.kind}`,
           data: {
-            artifactRef: relation.artifact_ref,
-            id: `relation:${relation.artifact_ref}`,
-            kind: relation.kind,
-            label: humanize(relation.kind),
-            source: relation.from_contribution,
-            target: relation.to_contribution,
+            artifactRef: link.artifact_ref ?? null,
+            id: `link:${linkKey(link)}`,
+            kind: link.kind,
+            label: linkLabel(link),
+            source: link.from_contribution,
+            target: link.to_contribution,
           },
         }));
       return [...nodes, ...layoutEdges, ...realEdges];
@@ -289,8 +296,8 @@
       this.contributions.forEach((contribution) => {
         const candidates = (this.outgoingByRef.get(contribution.artifact_ref) ?? [])
           .filter(
-            (relation) =>
-              PRESENTATION_PRIORITY.has(relation.kind) && this.contributionsByRef.has(relation.to_contribution),
+            (link) =>
+              PRESENTATION_PRIORITY.has(link.kind) && this.contributionsByRef.has(link.to_contribution),
           )
           .sort(
             (left, right) =>
@@ -298,7 +305,7 @@
               Number(isArea(this.contribution(left.to_contribution))) -
                 Number(isArea(this.contribution(right.to_contribution))) ||
               left.to_contribution.localeCompare(right.to_contribution) ||
-              left.artifact_ref.localeCompare(right.artifact_ref),
+              linkKey(left).localeCompare(linkKey(right)),
           );
         for (const candidate of candidates) {
           const root = rootOf(candidate.to_contribution);
@@ -541,7 +548,7 @@
       const height = state.viewModel?.graph.indexed_height;
       if (height !== snapshot.node.application_height) {
         const graph = height === undefined ? await api.graph() : await api.graph(height);
-        if (height === undefined || graph.contributions.length || graph.relations.length) {
+        if (height === undefined || graph.contributions.length || graph.links.length) {
           const page = await api.feed();
           applyGraphUpdate(graph);
           applyFeedPage(page, false);
@@ -580,7 +587,7 @@
     if (model) {
       $("areaCount").textContent = num(model.areas.length);
       $("researchCount").textContent = num(model.work.length);
-      $("relationCount").textContent = num(model.relations.length);
+      $("linkCount").textContent = num(model.links.length);
     }
   }
 
@@ -686,7 +693,7 @@
   }
 
   // Atlas uses a single parent for spacing only. Draw the ledger's
-  // actual relations separately, including cross-links and multiple parents.
+  // actual links separately, including cross-links and multiple parents.
   const researchMap = (() => {
     const canvas = $("map"),
       ctx = canvas.getContext("2d");
@@ -754,7 +761,7 @@
       previous = new Map();
     const motion = matchMedia("(prefers-reduced-motion: no-preference)");
 
-    // A primary parent controls placement. Only recorded relations are drawn.
+    // A primary parent controls placement. Only recorded links are drawn.
     // Atlas includes the taxonomy and every contribution visible at this block.
     let nodes, roots, packed, unit, sizeKey, totalWork, highlights;
     function layout() {
@@ -768,7 +775,7 @@
       );
       const active = new Set(items.map(idOf));
       const parentOf = new Map();
-      for (const r of model.relations) {
+      for (const r of model.links) {
         if (r.height <= cutoff && model.presentationParents.get(r.from_contribution) === r.to_contribution)
           parentOf.set(r.from_contribution, r.to_contribution);
       }
@@ -808,7 +815,7 @@
         }
       }
       lines = [];
-      for (const r of model.relations) {
+      for (const r of model.links) {
         const a = nodes.get(r.from_contribution),
           b = nodes.get(r.to_contribution);
         if (!a || !b || r.height > cutoff) continue;
@@ -1523,7 +1530,7 @@
       ctx.lineWidth = 1.3;
       ctx.strokeStyle = color;
       const neighbors = [];
-      for (const edge of model.incidentRelations(p.ref)) {
+      for (const edge of model.incidentLinks(p.ref)) {
         if (edge.height > Number(slider.value)) continue;
         const other = nodes.get(edge.from_contribution === p.ref ? edge.to_contribution : edge.from_contribution);
         if (!other) continue;
@@ -1971,7 +1978,7 @@
       if (!model) return;
       if (timer) return stop();
       const heights = new Set((scope === "areas" ? model.contributions : model.work).map((n) => n.height));
-      for (const relation of model.relations) heights.add(relation.height);
+      for (const link of model.links) heights.add(link.height);
       const frames = [...heights].sort((a, b) => a - b);
       frames.push(Number(slider.max));
       if (slider.value === slider.max) slider.value = 0;
@@ -2109,7 +2116,7 @@
     const model = state.viewModel,
       ref = state.selectedRef;
     if (!model || !ref) return;
-    const edges = model.incidentRelations(ref);
+    const edges = model.incidentLinks(ref);
     const slice = edges.slice(0, 40);
     const refs = new Set([ref]);
     for (const r of slice) {
@@ -2119,14 +2126,14 @@
     knowledgeGraph.render(
       new KnowledgeGraphViewModel({
         contributions: [...refs].map((id) => model.contribution(id)).filter(Boolean),
-        relations: slice,
+        links: slice,
       }),
       "all",
     );
     knowledgeGraph.highlight(ref);
     $("treeNote").textContent =
-      (edges.length > 40 ? "Showing 40 of " + num(edges.length) + " relations. " : "") +
-      "The Mathematics root groups this view. Arrows show committed relations.";
+      (edges.length > 40 ? "Showing 40 of " + num(edges.length) + " links. " : "") +
+      "The Mathematics root groups this view. Arrows show signed relations and Lean declarations. Verify proofs separately.";
   };
   async function readContribution(ref) {
     const chain = state.nodeSnapshot.node.chain_id;
@@ -2197,7 +2204,7 @@
       ...(n.body ? [markdownRenderer.render(n.body)] : []),
       ...(n.files?.length ? [attachedFiles(n.files, n.lean)] : []),
       signature,
-      relatedArtifacts(model.incidentRelations(ref), ref, model),
+      relatedArtifacts(model.incidentLinks(ref), ref, model),
       renderThread(ref, model),
     );
     $("neighborhood").hidden = false;
@@ -2313,7 +2320,7 @@
             [...current.contributions, ...graph.contributions],
             (contribution) => contribution.artifact_ref,
           ),
-          relations: uniqueBy([...current.relations, ...graph.relations], (relation) => relation.artifact_ref),
+          links: uniqueBy([...current.links, ...graph.links], linkKey),
         }
       : graph;
     state.viewModel = new KnowledgeGraphViewModel(merged);
@@ -2648,7 +2655,7 @@
         const bend = y === ty ? 96 : y;
         const d = `M${x} ${y} C${mid} ${bend} ${mid} ${y === ty ? bend : ty} ${tx} ${ty}`;
         const path = svg("path", { d, fill: "none" });
-        if (edge.kind === "assumes" || edge.kind === "uses_context") path.setAttribute("stroke-dasharray", "3 4");
+        if (["assumes", "uses_context", "depends_on"].includes(edge.kind)) path.setAttribute("stroke-dasharray", "3 4");
         graph.append(path);
       }
     }
@@ -2700,7 +2707,7 @@
     const edge = outgoing.find((r) => r.kind !== "about") ?? outgoing[0];
     if (!edge) return "";
     const target = state.viewModel.contribution(edge.to_contribution);
-    return target ? humanize(edge.kind) + " “" + cleanTitle(target) + "”" : "";
+    return target ? linkLabel(edge) + " “" + cleanTitle(target) + "”" : "";
   }
 
   function threadStatement(model, head, thread) {
@@ -2929,24 +2936,24 @@
     );
   }
 
-  function relatedArtifacts(relations, currentRef, viewModel) {
+  function relatedArtifacts(links, currentRef, viewModel) {
     const section = document.createElement("section");
     section.className = "related-section";
     const heading = document.createElement("h3");
-    heading.textContent = `Relations (${relations.length})`;
+    heading.textContent = `Links (${links.length})`;
     const list = document.createElement("div");
     list.className = "relation-list";
-    relations.forEach((relation) => {
-      const outgoing = relation.from_contribution === currentRef;
-      const otherRef = outgoing ? relation.to_contribution : relation.from_contribution;
+    links.forEach((link) => {
+      const outgoing = link.from_contribution === currentRef;
+      const otherRef = outgoing ? link.to_contribution : link.from_contribution;
       const other = viewModel.contribution(otherRef);
       const button = linkButton(
-        `${outgoing ? "→" : "←"} ${humanize(relation.kind)} · ${other?.title ?? shortRef(otherRef)}`,
+        `${outgoing ? "→" : "←"} ${linkLabel(link)} · ${other?.title ?? shortRef(otherRef)}`,
         () => selectContribution(otherRef),
       );
       list.append(button);
     });
-    if (relations.length === 0) list.append(emptyState("No committed relations."));
+    if (links.length === 0) list.append(emptyState("No links."));
     section.append(heading, list);
     return section;
   }
@@ -3141,12 +3148,20 @@
     ];
   }
 
-  function groupRelations(relations, field) {
+  function linkKey(link) {
+    return link.artifact_ref ?? `${link.origin_ref}:${link.kind}:${link.to_contribution}`;
+  }
+
+  function linkLabel(link) {
+    return humanize(link.kind) + (link.origin_ref ? " (Lean declaration)" : "");
+  }
+
+  function groupLinks(links, field) {
     const grouped = new Map();
-    relations.forEach((relation) => {
-      const key = relation[field];
+    links.forEach((link) => {
+      const key = link[field];
       if (!grouped.has(key)) grouped.set(key, []);
-      grouped.get(key).push(relation);
+      grouped.get(key).push(link);
     });
     return grouped;
   }
@@ -3156,7 +3171,7 @@
       left.height - right.height ||
       left.transaction_index - right.transaction_index ||
       artifactIndex(left, 0) - artifactIndex(right, 0) ||
-      left.artifact_ref.localeCompare(right.artifact_ref)
+      (left.artifact_ref ?? left.origin_ref).localeCompare(right.artifact_ref ?? right.origin_ref)
     );
   }
 

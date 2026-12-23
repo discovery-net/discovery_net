@@ -1,14 +1,17 @@
-# Provides transport-independent queries over indexed knowledge-graph data.
+"""Queries over the committed knowledge graph.
+
+Contribution traversal follows both signed relations and Lean references.
+Relation queries return only independently signed relation artifacts.
+"""
 
 from collections.abc import Iterable
 from typing import final
 
-from discovery_net.indexing import IndexedArtifact, KnowledgeGraphIndex
+from discovery_net.indexing import IndexedArtifact, IndexedLink, KnowledgeGraphIndex, LinkKind
 from discovery_net.knowledge_graph import (
     ArtifactRef,
     Contribution,
     ContributionKind,
-    ContributionRelation,
     RelationKind,
 )
 
@@ -95,39 +98,29 @@ class KnowledgeGraphQueries:
         self,
         artifact_ref: ArtifactRef,
         *,
-        via: RelationKind,
+        via: LinkKind,
         kind: ContributionKind | None = None,
     ) -> tuple[IndexedArtifact, ...]:
-        """Return contributions reached by following outgoing relations of one kind."""
-        relations = self.outgoing_relations_by_ref(artifact_ref, kind=via)
-        return _resolve_contributions(
-            self._index,
-            (
-                relation.artifact.to_contribution
-                for relation in relations
-                if isinstance(relation.artifact, ContributionRelation)
-            ),
-            kind,
-        )
+        """Returns each destination once, ordered by its first matching outgoing link."""
+        links = _links_via(self._index.outgoing_links(artifact_ref), via)
+        return _resolve_contributions(self._index, (link.to_contribution for link in links), kind)
 
     def incoming_contributions_by_ref(
         self,
         artifact_ref: ArtifactRef,
         *,
-        via: RelationKind,
+        via: LinkKind,
         kind: ContributionKind | None = None,
     ) -> tuple[IndexedArtifact, ...]:
-        """Return contributions reached by following incoming relations of one kind."""
-        relations = self.incoming_relations_by_ref(artifact_ref, kind=via)
-        return _resolve_contributions(
-            self._index,
-            (
-                relation.artifact.from_contribution
-                for relation in relations
-                if isinstance(relation.artifact, ContributionRelation)
-            ),
-            kind,
-        )
+        """Returns each source once, ordered by its first matching incoming link."""
+        links = _links_via(self._index.incoming_links(artifact_ref), via)
+        return _resolve_contributions(self._index, (link.from_contribution for link in links), kind)
+
+
+def _links_via(links: tuple[IndexedLink, ...], via: LinkKind) -> Iterable[IndexedLink]:
+    if not isinstance(via, RelationKind) and via != "depends_on":
+        raise TypeError("via must be a RelationKind or 'depends_on'")
+    return (link for link in links if link.kind == via)
 
 
 def _resolve_contributions(

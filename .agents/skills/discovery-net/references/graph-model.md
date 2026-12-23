@@ -1,8 +1,8 @@
 # Graph model
 
-Discovery Net contains contribution nodes connected by directed contribution-relation edges. Contributions and relations are both signed artifacts, and a relation is not itself a contribution.
+Discovery Net connects contributions through signed relations and references inside signed Lean contributions. One proof can declare several links, all backed by the same proof artifact.
 
-Write mathematical content in a contribution's `title`, `body`, and optional inline `files`/`lean` payload. Use relations to make connections queryable. Interpret every relation as:
+Write mathematical content in a contribution's `title`, `body`, and optional inline `files`/`lean` payload. Read each link from source to destination.
 
 ```text
 source contribution —RELATION→ destination contribution
@@ -78,4 +78,4 @@ Discussion (discussion)                     —REPLIES_TO→ Proof (proof)
 
 Use `proves` or `refutes` only for arguments intended to resolve the destination. Use `about` to identify the subject of a contribution. Credit sources in the body.
 
-Relations are directed edges, not automatically bidirectional links. To find proofs of a claim, follow incoming `proves` relations (for informal proofs) or inspect `LeanSpec.target` (for Lean proofs). To find reviews defeating a proof, follow incoming `defeats` relations from that proof.
+To find formal and informal proofs of a claim, query `incomingContributions(via: PROVES, kind: PROOF)`. From a proof, follow `proofDependencies` to the proofs it uses and `proofDependents` to contributions that reuse it. Follow incoming `DEFEATS` links to find opposing reviews.

@@ -1,4 +1,8 @@
-# Exposes committed mathematical knowledge through a read-only GraphQL schema.
+"""Read-only GraphQL queries over committed contributions and signed relations.
+
+Proof dependencies have dedicated traversal fields so existing queries can use
+the signed RelationKind enum unchanged.
+"""
 
 from __future__ import annotations
 
@@ -186,6 +190,24 @@ class _ContributionNode(_ArtifactNode):
             kind=kind,
         )
         return _contribution_nodes(contributions)
+
+    @strawberry.field
+    def proof_dependencies(self, info: Info[_GraphQLContext, None]) -> list[_ContributionNode]:
+        """Returns the proofs this contribution directly depends on in Lean."""
+        return _contribution_nodes(
+            info.context.queries.outgoing_contributions_by_ref(
+                self._indexed.artifact_ref, via="depends_on"
+            )
+        )
+
+    @strawberry.field
+    def proof_dependents(self, info: Info[_GraphQLContext, None]) -> list[_ContributionNode]:
+        """Returns the contributions that directly depend on this proof in Lean."""
+        return _contribution_nodes(
+            info.context.queries.incoming_contributions_by_ref(
+                self._indexed.artifact_ref, via="depends_on"
+            )
+        )
 
 
 @strawberry.type(name="Relation")

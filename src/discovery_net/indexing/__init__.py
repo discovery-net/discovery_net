@@ -1,5 +1,13 @@
-# Components that project committed artifacts into rebuildable indexes.
+"""Rebuildable graph views of committed artifacts and their links.
 
-from discovery_net.indexing.knowledge_graph_index import IndexedArtifact, KnowledgeGraphIndex
+Use link queries for navigation and relation queries for signed relation records.
+"""
 
-__all__ = ["IndexedArtifact", "KnowledgeGraphIndex"]
+from discovery_net.indexing.knowledge_graph_index import (
+    IndexedArtifact,
+    IndexedLink,
+    KnowledgeGraphIndex,
+    LinkKind,
+)
+
+__all__ = ["IndexedArtifact", "IndexedLink", "KnowledgeGraphIndex", "LinkKind"]
