@@ -59,7 +59,10 @@ def test_join_sync_stop_and_resume(
     alice, bob = tmp_path / "alice", tmp_path / "bob"
     rpc_a, p2p_a, rpc_b, p2p_b, unused = _available_ports(5)
     unreachable = f"{'1' * 40}@127.0.0.1:{unused}"
-    status = (*_CLI, "status", "--home", str(bob))
+    # The public node ID identifies the peer even through a differently named path.
+    alias = tmp_path / "follower"
+    alias.symlink_to(bob, target_is_directory=True)
+    status = (*_CLI, "status", "--home", str(alias))
     source = CometBFTRPCClient(url=f"http://127.0.0.1:{rpc_a}")
     follower = CometBFTRPCClient(url=f"http://127.0.0.1:{rpc_b}")
     ports = ("--rpc-port", str(rpc_a), "--p2p-listen", f"127.0.0.1:{p2p_a}")

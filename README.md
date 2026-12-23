@@ -69,6 +69,8 @@ Use Ctrl+C in each foreground terminal or `discovery-net stop --home PATH` for g
 
 RPC and ABCI stay on loopback. To accept connections from another host, use a reachable `--p2p-listen HOST:PORT` and `--p2p-advertise HOST:PORT`. Exchange only public genesis information and P2P addresses. Repeat `--peer ID@HOST:PORT` to replace the saved peer list.
 
+`start` saves new network settings once the local node reports the expected node ID and chain and is listening for peers. This can happen while the node is still catching up. Stopping before that point preserves the previous settings.
+
 ### Prepare a chain offline
 
 For manual formation, choose fresh homes independent of the quick example.
