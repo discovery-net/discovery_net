@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from typing import NoReturn, final
 
+from discovery_net.node.runtime.peer_address import normalize_node_id
+
 _COMMAND_TIMEOUT_SECONDS = 30
 _REQUIRED_START_FLAGS = (
     "--abci",
@@ -47,6 +49,15 @@ class _CometBFTProcess:
             "CometBFT initialization",
         )
 
+    def node_id(self, *, home: Path) -> str:
+        """Read the public P2P identity without echoing untrusted command output."""
+        output = self._run(
+            (str(self._binary), "show-node-id", "--home", str(home)),
+            "CometBFT node ID lookup",
+            include_output_on_error=False,
+        )
+        return normalize_node_id(output.strip())
+
     def exec(self, *, home: Path, genesis_sha256: str) -> NoReturn:
         """Replace this process while asking CometBFT to recheck the genesis digest."""
         command = (
@@ -60,7 +71,9 @@ class _CometBFTProcess:
         os.execvp(command[0], command)
 
     @staticmethod
-    def _run(command: tuple[str, ...], description: str) -> str:
+    def _run(
+        command: tuple[str, ...], description: str, *, include_output_on_error: bool = True
+    ) -> str:
         try:
             completed = subprocess.run(
                 command,
@@ -72,8 +85,8 @@ class _CometBFTProcess:
         except OSError as error:
             raise RuntimeError(f"{description} could not start") from error
         if completed.returncode != 0:
-            raise RuntimeError(
-                f"{description} failed with code {completed.returncode}"
-                f"\n{completed.stdout}{completed.stderr}"
-            )
+            message = f"{description} failed with code {completed.returncode}"
+            if include_output_on_error:
+                message += f"\n{completed.stdout}{completed.stderr}"
+            raise RuntimeError(message)
         return completed.stdout

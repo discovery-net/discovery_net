@@ -33,6 +33,10 @@ class CometBFTValidatorProvisioner:
         self._process.require_compatible_command_surface()
         return _CometBFTHome(path=home).provision(process=self._process)
 
+    def node_id(self, identity: ValidatorIdentity) -> str:
+        """Return the public P2P node ID of a provisioned home."""
+        return self._process.node_id(home=identity.directory)
+
     def genesis_validator(
         self,
         identity: ValidatorIdentity,
