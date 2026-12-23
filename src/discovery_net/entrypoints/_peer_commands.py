@@ -10,6 +10,7 @@ from discovery_net.entrypoints._formation import create_chain, initialize_peer, 
 from discovery_net.entrypoints._lifecycle import live_status, peer_is_running, run_peer, stop_peer
 from discovery_net.entrypoints._peer import Network, Peer
 from discovery_net.node.runtime import Endpoint, GenesisTrustAnchor, PeerAddress
+from discovery_net.node.runtime.peer_address import require_distinct_peers
 
 
 def run_peer_command(arguments: argparse.Namespace) -> int:
@@ -117,9 +118,24 @@ def _quick_join(home: Path, *, genesis: Path, trust: GenesisTrustAnchor, binary:
 def _network(arguments: argparse.Namespace) -> Network:
     supplied = vars(arguments)
     options = {name: supplied[name] for name in Network.model_fields if name in supplied}
-    for name in ("p2p_listen", "p2p_advertised"):
-        if name in options:
+    for name, flag in (("p2p_listen", "--p2p-listen"), ("p2p_advertised", "--p2p-advertise")):
+        if name not in options:
+            continue
+        try:
             options[name] = Endpoint.parse(options[name])
+        except ValueError as error:
+            raise ValueError(f"{flag}: {error}") from error
     if "peers" in options:
-        options["peers"] = tuple(PeerAddress.parse(peer) for peer in options["peers"])
-    return Network.model_validate(options)
+        try:
+            options["peers"] = tuple(PeerAddress.parse(peer) for peer in options["peers"])
+            require_distinct_peers(options["peers"])
+        except ValueError as error:
+            raise ValueError(f"--peer: {error}") from error
+    # Endpoints and peer addresses are already parsed. Only the RPC port is still raw.
+    try:
+        network = Network.model_validate(options)
+    except ValueError as error:
+        raise ValueError("--rpc-port must be an integer between 1 and 65535") from error
+    if network.p2p_advertised is not None and network.p2p_advertised.is_unspecified:
+        raise ValueError("--p2p-advertise must be dialable (host:port)")
+    return network

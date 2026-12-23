@@ -10,6 +10,26 @@ from discovery_net.entrypoints._peer import locked_directory
 from discovery_net.entrypoints.cli import main
 
 
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (("--rpc-port", "65536"), "--rpc-port must be an integer between 1 and 65535"),
+        (("--p2p-advertise", "0.0.0.0:1234"), "--p2p-advertise must be dialable (host:port)"),
+        (
+            ("--peer", "a" * 40 + "@one:1234", "--peer", "A" * 40 + "@two:1234"),
+            "--peer: persistent peers must not contain duplicate node identities",
+        ),
+    ],
+)
+def test_invalid_start_options_report_one_error_before_creating_a_peer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], options: tuple[str, ...], message: str
+) -> None:
+    home = tmp_path / "alice"
+    assert main(("quick-start", "--home", str(home), "--chain-id", "pilot", *options)) == 1
+    assert capsys.readouterr() == ("", f"error: {message}\n")
+    assert not home.exists()
+
+
 def test_explicit_binary_path_is_not_reinterpreted_as_a_path_lookup() -> None:
     parsed = build_argument_parser().parse_args(
         ("init-peer", "--home", "alice", "--cometbft-binary", "./cometbft")

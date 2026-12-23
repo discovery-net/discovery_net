@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +11,28 @@ import pytest
 from discovery_net.node.runtime._cometbft_process import _CometBFTProcess
 from discovery_net.node.runtime.formation_process import main
 from tests.runtime_test_support import write_generated_home, write_validator_identity
+
+
+def test_failed_binary_output_is_not_echoed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result = subprocess.CompletedProcess((), 17, stdout="private data", stderr="private error")
+    with patch("subprocess.run", return_value=result):
+        assert main(("initialize-validator", "--home", str(tmp_path / "home"))) == 1
+    assert capsys.readouterr() == ("", "error: CometBFT inspection failed with code 17\n")
+
+
+@pytest.mark.parametrize(
+    ("name", "power", "flag"), [(" ", "1", "--name"), ("a", "0", "--voting-power")]
+)
+def test_invalid_export_reports_the_offending_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, power: str, flag: str
+) -> None:
+    write_validator_identity(tmp_path)
+    export = ("export-validator", "--home", str(tmp_path), "--output", str(tmp_path / "v.json"))
+    assert main((*export, "--name", name, "--voting-power", power)) == 1
+    out, err = capsys.readouterr()
+    assert not out and err.startswith(f"error: {flag} ") and len(err.splitlines()) == 1
 
 
 def _initialize_valid_home(_process: _CometBFTProcess, *, home: Path) -> None:

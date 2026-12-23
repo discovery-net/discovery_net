@@ -102,12 +102,15 @@ def test_join_sync_stop_and_resume(
 
         stopped = json.loads(subprocess.check_output(status, timeout=10))
         assert stopped == {"state": "stopped", "chain_id": "pilot"}
+        start = (*_CLI, "start", "--home", str(bob), "--rpc-port", str(unused))
         failed = subprocess.run(
-            (*_CLI, "start", "--home", str(bob), "--p2p-advertise", "0.0.0.0:12345"),
+            (*start, "--cometbft-binary", str(tmp_path / "missing-cometbft")),
             capture_output=True,
             timeout=10,
         )
-        assert failed.returncode != 0 and b"must be dialable" in failed.stderr
+        assert failed.returncode == 1 and failed.stdout == b""
+        assert b"missing-cometbft" in failed.stderr and b"Traceback" not in failed.stderr
+        assert failed.stderr.count(b"error: ") == 1
         Path(public["genesis"]).unlink()
         second = source.broadcast_commit(signed_transaction("pilot", "While peer is offline"))
         with _running(bob, "start") as restarted:

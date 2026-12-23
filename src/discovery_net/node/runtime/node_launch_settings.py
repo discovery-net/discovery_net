@@ -1,11 +1,11 @@
-# Defines the complete operator-supplied configuration for one CometBFT process.
+"""Define the complete operator-supplied configuration for one CometBFT process."""
 
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from discovery_net.node.runtime.endpoint import Endpoint
 from discovery_net.node.runtime.genesis import GenesisTrustAnchor
-from discovery_net.node.runtime.peer_address import PeerAddress
+from discovery_net.node.runtime.peer_address import PeerAddress, require_distinct_peers
 from discovery_net.node.runtime.peer_admission_policy import PeerAdmissionPolicy
 
 
@@ -51,14 +51,12 @@ class NodeLaunchSettings:
         ):
             raise TypeError("p2p_advertised_endpoint must be an Endpoint or None")
         if self.p2p_advertised_endpoint is not None and self.p2p_advertised_endpoint.is_unspecified:
-            raise ValueError("p2p_advertised_endpoint must be dialable")
+            raise ValueError("advertised P2P endpoint must be dialable")
         if not isinstance(self.persistent_peers, tuple) or any(
             not isinstance(peer, PeerAddress) for peer in self.persistent_peers
         ):
             raise TypeError("persistent_peers must be a tuple of PeerAddress values")
-        node_ids = tuple(peer.node_id for peer in self.persistent_peers)
-        if len(node_ids) != len(set(node_ids)):
-            raise ValueError("persistent_peers must not contain duplicate node identities")
+        require_distinct_peers(self.persistent_peers)
         if not isinstance(self.peer_exchange, bool):
             raise TypeError("peer_exchange must be a boolean")
         if not isinstance(self.peer_admission, PeerAdmissionPolicy):

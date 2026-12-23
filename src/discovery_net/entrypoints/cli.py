@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -189,10 +188,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # Native peer operations require POSIX file locking.
         from discovery_net.entrypoints._peer_commands import run_peer_command
 
-        try:
-            return run_peer_command(parsed)
-        except subprocess.TimeoutExpired as error:
-            raise RuntimeError("CometBFT command timed out") from error
+        return run_peer_command(parsed)
     except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError, SubmissionError) as error:
         _write_error(error)
         return 1

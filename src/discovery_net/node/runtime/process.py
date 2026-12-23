@@ -1,8 +1,12 @@
-# Parses operator input and starts one local CometBFT process through the trusted launcher.
+"""Parse operator input and start one local CometBFT process through the trusted launcher."""
 
 import argparse
+import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import NoReturn
 
+from discovery_net.node.runtime._cometbft_process import CometBFTCommandError
 from discovery_net.node.runtime.cometbft_node_launcher import CometBFTNodeLauncher
 from discovery_net.node.runtime.endpoint import Endpoint
 from discovery_net.node.runtime.genesis import GenesisTrustAnchor
@@ -11,9 +15,17 @@ from discovery_net.node.runtime.peer_address import PeerAddress
 from discovery_net.node.runtime.peer_admission_policy import PeerAdmissionPolicy
 
 
-def main() -> None:
+def main(arguments: Sequence[str] | None = None) -> int:
     """Start one explicitly configured CometBFT process."""
-    arguments = _argument_parser().parse_args()
+    parsed = _argument_parser().parse_args(arguments)
+    try:
+        _start(parsed)
+    except (CometBFTCommandError, OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+
+
+def _start(arguments: argparse.Namespace) -> NoReturn:
     CometBFTNodeLauncher(binary=arguments.cometbft_binary).start(
         NodeLaunchSettings(
             home=arguments.home,
@@ -89,4 +101,4 @@ def _peer_addresses(value: str) -> tuple[PeerAddress, ...]:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

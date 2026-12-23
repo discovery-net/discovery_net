@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Self
 
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, ValidationError
 
 from discovery_net.node.runtime import Endpoint, GenesisTrustAnchor, PeerAddress, replace_file
 from discovery_net.node.runtime.peer_address import normalize_node_id
@@ -44,6 +44,8 @@ class Peer(BaseModel, extra="forbid", strict=True, frozen=True, hide_input_in_er
             return cls.model_validate_json((home / "peer.json").read_bytes())
         except FileNotFoundError as error:
             raise ValueError(f"peer is not initialized: {home}") from error
+        except ValidationError as error:
+            raise ValueError(f"invalid peer configuration: {home / 'peer.json'}") from error
 
     def for_launch(self, home: Path, overrides: Network) -> Self:
         """Check local prerequisites and combine saved settings with explicit flags."""

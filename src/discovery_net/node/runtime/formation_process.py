@@ -1,4 +1,4 @@
-# Exposes explicit commands for forming a genesis validator network.
+"""Expose explicit commands for forming a genesis validator network."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from discovery_net.node.runtime._atomic_files import create_file
+from discovery_net.node.runtime._cometbft_limits import MAX_TOTAL_VOTING_POWER
+from discovery_net.node.runtime._cometbft_process import CometBFTCommandError
 from discovery_net.node.runtime.cometbft_genesis_writer import CometBFTGenesisWriter
 from discovery_net.node.runtime.cometbft_validator_provisioner import (
     CometBFTValidatorProvisioner,
@@ -51,19 +53,22 @@ class _InstalledGenesisOutput(BaseModel):
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run one explicit network-formation operation and return its exit code."""
     parsed = _argument_parser().parse_args(arguments)
-    if parsed.command == "initialize-validator":
-        _initialize_validator(parsed)
-        return 0
-    if parsed.command == "export-validator":
-        _export_validator(parsed)
-        return 0
-    if parsed.command == "create-genesis":
-        _create_genesis(parsed)
-        return 0
-    if parsed.command == "install-genesis":
-        _install_genesis(parsed)
-        return 0
-    raise AssertionError("unknown network-formation command")
+    try:
+        match parsed.command:
+            case "initialize-validator":
+                _initialize_validator(parsed)
+            case "export-validator":
+                _export_validator(parsed)
+            case "create-genesis":
+                _create_genesis(parsed)
+            case "install-genesis":
+                _install_genesis(parsed)
+            case _:
+                raise AssertionError("unknown network-formation command")
+    except (CometBFTCommandError, OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _initialize_validator(arguments: argparse.Namespace) -> None:
@@ -74,11 +79,18 @@ def _initialize_validator(arguments: argparse.Namespace) -> None:
 
 
 def _export_validator(arguments: argparse.Namespace) -> None:
-    validator = CometBFTValidatorProvisioner().genesis_validator(
-        ValidatorIdentity(directory=arguments.home),
-        name=arguments.name,
-        voting_power=arguments.voting_power,
-    )
+    try:
+        validator = CometBFTValidatorProvisioner().genesis_validator(
+            ValidatorIdentity(directory=arguments.home),
+            name=arguments.name,
+            voting_power=arguments.voting_power,
+        )
+    except ValidationError as error:
+        if error.errors()[0]["loc"] == ("name",):
+            raise ValueError("--name must not be blank") from error
+        raise ValueError(
+            f"--voting-power must be between 1 and {MAX_TOTAL_VOTING_POWER}"
+        ) from error
     path: Path = arguments.output
     content = (validator.model_dump_json(indent=2) + "\n").encode()
     path.parent.mkdir(parents=True, exist_ok=True)
