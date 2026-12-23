@@ -3,6 +3,8 @@
 import base64
 import hashlib
 import json
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,11 +53,7 @@ def test_initialize_describe_and_bind_one_pristine_identity(tmp_path: Path) -> N
     home = tmp_path / "validator-home"
 
     with (
-        patch.object(
-            _CometBFTProcess,
-            "require_compatible_command_surface",
-            autospec=True,
-        ),
+        patch.object(_CometBFTProcess, "require_compatible_command_surface", autospec=True),
         patch.object(
             _CometBFTProcess,
             "initialize",
@@ -77,9 +75,40 @@ def test_initialize_describe_and_bind_one_pristine_identity(tmp_path: Path) -> N
         genesis_trust_anchor=trust_anchor,
     )
 
+    with pytest.raises(ValueError, match="already in the genesis validator set"):
+        provisioner.install_genesis(
+            identity=identity,
+            genesis_path=genesis_path,
+            genesis_trust_anchor=trust_anchor,
+            as_validator=False,
+        )
+
     assert (home / "config" / "priv_validator_key.json").read_bytes() == key_content
     assert (home / "data" / "priv_validator_state.json").read_bytes() == state_content
     assert (home / "config" / "genesis.json").read_bytes() == genesis_path.read_bytes()
+
+
+def test_node_id_reads_the_public_peer_id_from_the_configured_binary(tmp_path: Path) -> None:
+    identity = ValidatorIdentity(directory=tmp_path)
+    binary = Path("/opt/cometbft")
+    command = (str(binary), "show-node-id", "--home", str(tmp_path))
+    result = subprocess.CompletedProcess(command, 0, stdout="AB" * 20 + "\n")
+
+    with patch("subprocess.run", return_value=result) as run:
+        assert CometBFTValidatorProvisioner(binary=binary).node_id(identity) == "ab" * 20
+
+    assert run.call_args.args[0] == command
+
+
+@pytest.mark.parametrize(("code", "error"), [(0, ValueError), (1, RuntimeError)])
+def test_node_id_rejects_invalid_output_without_disclosing_it(
+    tmp_path: Path, code: int, error: type[Exception]
+) -> None:
+    result = subprocess.CompletedProcess((), code, stdout="private data", stderr="private error")
+    with patch("subprocess.run", return_value=result), pytest.raises(error, match="node ID") as exc:
+        CometBFTValidatorProvisioner().node_id(ValidatorIdentity(directory=tmp_path))
+
+    assert "private" not in str(exc.value)
 
 
 def test_install_rejects_a_home_not_initialized_by_the_provisioner(tmp_path: Path) -> None:
@@ -198,3 +227,39 @@ def test_identity_rejects_private_files_visible_to_other_users(tmp_path: Path) -
             name="validator-a",
             voting_power=10,
         )
+
+
+def test_interrupted_provisioning_does_not_publish_a_partial_home(tmp_path: Path) -> None:
+    home = tmp_path / "peer"
+
+    def interrupt(*, home: Path) -> None:
+        (home / "partial").touch()
+        raise RuntimeError("interrupted")
+
+    with (
+        patch.object(_CometBFTProcess, "require_compatible_command_surface"),
+        patch.object(_CometBFTProcess, "initialize", side_effect=interrupt),
+        pytest.raises(RuntimeError, match="interrupted"),
+    ):
+        CometBFTValidatorProvisioner().initialize_home(home=home)
+
+    assert not any(path.is_dir() for path in tmp_path.iterdir())
+
+
+def test_concurrent_provisioning_publishes_exactly_one_identity(tmp_path: Path) -> None:
+    home = tmp_path / "peer"
+    provisioner = CometBFTValidatorProvisioner()
+    with (
+        patch.object(_CometBFTProcess, "require_compatible_command_surface"),
+        patch.object(
+            _CometBFTProcess, "initialize", autospec=True, side_effect=_initialize_valid_home
+        ) as initialize,
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        attempts = [executor.submit(provisioner.initialize_home, home=home) for _ in range(2)]
+        failures = [error for attempt in attempts if (error := attempt.exception()) is not None]
+
+    assert len(failures) == 1
+    assert isinstance(failures[0], FileExistsError)
+    initialize.assert_called_once()
+    assert (home / "config" / "node_key.json").is_file()

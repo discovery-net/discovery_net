@@ -6,6 +6,7 @@ All notable changes to Discovery Net are documented in this file.
 
 ### Breaking Changes
 
+- `discovery-cometbft` no longer creates a missing peer on startup. Before first launch, [initialize the home and install genesis](README.md#node-tools). Use `discovery-network install-genesis --non-validator` for joining peers. Restart existing homes in place.
 - Removed the single-node GCP deployment, its Terraform configuration, public inspector proxy and dedicated CI checks. The [last version on main with the deployment](https://github.com/discovery-net/discovery_net/tree/6c794127d73c62b74446f1604d8e89ed9ce8ab2b/deploy/gcp/single-node) remains available for existing operators. Keep your deployment revision and Terraform state to manage live resources. The shared Docker stack does not expose inbound P2P or a public inspector.
 - Removed `localnet/localnet.sh` and the unreleased Python setup package, including `discovery-net init`, saved configuration replay and automatic seed selection. Use the [node tools](README.md#node-tools) and `discovery-net seed` with explicit pack IDs. Existing node data and keys are unchanged.
 - The Dockerfile and Compose stack moved to `deploy/docker/`. The native CometBFT build moved to `build/cometbft/build.sh`. Keep existing Compose environment files and update automation to the new paths.

@@ -78,6 +78,7 @@ def test_independent_docker_nodes_are_isolated_durable_and_convergent(tmp_path: 
             persistent_peers=f"{validator_id}@{validator.p2p_alias}:26656",
         )
         nodes.append(bridge)
+        bridge.provision_nonvalidator()
         bridge.start()
         bridge.wait_for_peers(frozenset({validator.project}))
 
@@ -94,6 +95,7 @@ def test_independent_docker_nodes_are_isolated_durable_and_convergent(tmp_path: 
             persistent_peers=f"{bridge.node_id()}@{bridge.p2p_alias}:26656",
         )
         nodes.append(peer)
+        peer.provision_nonvalidator()
         peer.start()
         peer.wait_for_peers(frozenset({validator.project, bridge.project}))
 
