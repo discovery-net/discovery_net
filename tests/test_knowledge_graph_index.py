@@ -1,3 +1,6 @@
+"""Regression tests for committed graph lookup, traversal and incremental updates."""
+
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -10,7 +13,10 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 from discovery_net.node import ArtifactLedgerEntry, ArtifactLedgerSnapshot
 from discovery_net.wire import artifact_ref, sign_artifact, sign_transaction
@@ -18,6 +24,13 @@ from discovery_net.wire import artifact_ref, sign_artifact, sign_transaction
 CHAIN_ID = "discovery-net-devnet"
 PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 NOW = datetime(2026, 8, 26, 12, tzinfo=UTC)
+TOOLCHAIN = "leanprover/lean4:v4.36.0"
+CLAIM_SPEC = LeanSpec(
+    toolchain=TOOLCHAIN, role=LeanRole.STATEMENT, entrypoint="Goal.lean", declaration="goal"
+)
+PROOF_SPEC = LeanSpec(
+    toolchain=TOOLCHAIN, role=LeanRole.PROOF, entrypoint="Lemma.lean", declaration="lemmaQ"
+)
 
 
 def test_empty_index_has_no_artifacts() -> None:
@@ -153,6 +166,75 @@ def test_refresh_replaces_the_projection_with_the_latest_snapshot() -> None:
     assert _refs(index.contributions()) == (_ref(second),)
 
 
+def test_lean_proof_and_signed_relation_share_traversal_but_keep_their_origins() -> None:
+    goal = _entry(_formal(ContributionKind.CLAIM, CLAIM_SPEC))
+    premise_spec = replace(CLAIM_SPEC, entrypoint="Premise.lean", declaration="premise")
+    premise = _entry(_formal(ContributionKind.CLAIM, premise_spec), transaction_index=1)
+    conditional = replace(PROOF_SPEC, target=_ref(goal), assumptions=(_ref(premise),))
+    proof = _entry(_formal(ContributionKind.PROOF, conditional), height=2)
+    informal = _entry(_contribution(ContributionKind.PROOF, "Informal"), transaction_index=2)
+    relation = _entry(
+        ContributionRelation(
+            from_contribution=_ref(informal),
+            to_contribution=_ref(goal),
+            kind=RelationKind.PROVES,
+            created_at=NOW,
+        ),
+        transaction_index=3,
+    )
+    index = KnowledgeGraphIndex()
+    index.refresh(_snapshot(1, goal, premise, informal, relation))
+    index.append(entries=(proof,), height=2)
+
+    proves, assumes = index.outgoing_links(_ref(proof))
+    assert proves.kind is RelationKind.PROVES
+    assert proves.origin is index.get(_ref(proof))
+    assert assumes.kind is RelationKind.ASSUMES
+    assert index.incoming_links(_ref(premise)) == (assumes,)
+    signed, derived = index.incoming_links(_ref(goal))
+    assert signed.origin is index.get(_ref(relation))
+    assert derived == proves
+    assert _refs(index.incoming_relations(_ref(goal))) == (_ref(relation),)
+    assert index.outgoing_relations(_ref(proof)) == ()
+
+
+def test_refutation_resolves_forward_dependencies_on_refresh_and_append() -> None:
+    context = _formal(
+        ContributionKind.DEFINITION,
+        LeanSpec(toolchain=TOOLCHAIN, role=LeanRole.CONTEXT, entrypoint="Defs.lean"),
+    )
+    proof = _formal(ContributionKind.PROOF, PROOF_SPEC)
+    claim = _entry(_formal(ContributionKind.CLAIM, CLAIM_SPEC))
+    context_ref, proof_ref = _ref(_entry(context)), _ref(_entry(proof))
+    refutation = LeanSpec(
+        toolchain=TOOLCHAIN,
+        role=LeanRole.REFUTATION,
+        entrypoint="Refute.lean",
+        declaration="refute",
+        target=_ref(claim),
+        dependencies=tuple(sorted((context_ref, proof_ref))),
+    )
+    batch = _entry(_formal(ContributionKind.COUNTEREXAMPLE, refutation), context, proof, height=2)
+    appended = KnowledgeGraphIndex()
+    appended.refresh(_snapshot(1, claim))
+    appended.append(entries=(batch,), height=2)
+    rebuilt = KnowledgeGraphIndex()
+    rebuilt.refresh(_snapshot(2, claim, batch))
+
+    links = appended.outgoing_links(_ref(batch))
+    assert links == rebuilt.outgoing_links(_ref(batch))
+    assert len(links) == 3
+    assert {link.to_contribution: link.kind for link in links} == {
+        _ref(claim): RelationKind.REFUTES,
+        context_ref: RelationKind.USES_CONTEXT,
+        proof_ref: "depends_on",
+    }
+    for link in links:
+        assert appended.incoming_links(link.to_contribution) == (link,)
+    assert appended.outgoing_links(proof_ref) == ()
+    assert appended.relations() == ()
+
+
 def test_refresh_expands_every_artifact_in_one_atomic_transaction() -> None:
     # The ledger stores one transaction while the graph exposes each signed artifact normally.
     contribution_envelope = sign_artifact(
@@ -265,19 +347,28 @@ def _contribution(
     )
 
 
+def _formal(kind: ContributionKind, spec: LeanSpec) -> Contribution:
+    return Contribution(
+        kind=kind,
+        title=spec.entrypoint,
+        body="",
+        created_at=NOW,
+        lean=spec,
+        files=(SourceFile(path=spec.entrypoint, content="-- Index fixture"),),
+    )
+
+
 def _entry(
-    artifact: Artifact,
-    *,
+    *artifacts: Artifact,
     height: int = 1,
     transaction_index: int = 0,
 ) -> ArtifactLedgerEntry:
-    envelope = sign_artifact(
-        chain_id=CHAIN_ID,
-        artifact=artifact,
-        private_key=PRIVATE_KEY,
+    envelopes = tuple(
+        sign_artifact(chain_id=CHAIN_ID, artifact=artifact, private_key=PRIVATE_KEY)
+        for artifact in artifacts
     )
     return ArtifactLedgerEntry(
-        transaction=sign_transaction(envelopes=(envelope,), private_key=PRIVATE_KEY),
+        transaction=sign_transaction(envelopes=envelopes, private_key=PRIVATE_KEY),
         height=height,
         transaction_index=transaction_index,
     )
