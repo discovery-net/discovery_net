@@ -600,7 +600,6 @@ def _typed_contribution(kind: ContributionKind, title: str) -> Contribution:
 
 def test_rejects_relations_violating_stratified_grammar() -> None:
     area_tx = signed_transaction((_typed_contribution(ContributionKind.MATHEMATICAL_AREA, "NT"),))
-    discussion_tx = signed_transaction((_typed_contribution(ContributionKind.DISCUSSION, "Chat"),))
     claim_a_tx = signed_transaction((_typed_contribution(ContributionKind.CLAIM, "Claim A"),))
     claim_b_tx = signed_transaction((_typed_contribution(ContributionKind.CLAIM, "Claim B"),))
     proof_tx = signed_transaction((_typed_contribution(ContributionKind.PROOF, "Proof A"),))
@@ -630,7 +629,6 @@ def test_rejects_relations_violating_stratified_grammar() -> None:
     ledger = LocalArtifactLedger()
     txs = (
         area_tx,
-        discussion_tx,
         claim_a_tx,
         claim_b_tx,
         proof_tx,
@@ -641,7 +639,6 @@ def test_rejects_relations_violating_stratified_grammar() -> None:
         ledger = append(ledger, tx, transaction_index=idx)
 
     area_ref = artifact_ref(area_tx.envelopes[0])
-    discussion_ref = artifact_ref(discussion_tx.envelopes[0])
     claim_a_ref = artifact_ref(claim_a_tx.envelopes[0])
     claim_b_ref = artifact_ref(claim_b_tx.envelopes[0])
     proof_ref = artifact_ref(proof_tx.envelopes[0])
@@ -649,14 +646,14 @@ def test_rejects_relations_violating_stratified_grammar() -> None:
     lean_claim_b_ref = artifact_ref(lean_claim_b_tx.envelopes[0])
 
     forbidden = (
-        (discussion_ref, area_ref, RelationKind.PROVES),
-        (proof_ref, discussion_ref, RelationKind.ASSUMES),
+        (area_ref, claim_a_ref, RelationKind.PROVES),
+        (proof_ref, area_ref, RelationKind.ASSUMES),
         (claim_a_ref, claim_b_ref, RelationKind.PROVES),
         (claim_a_ref, claim_b_ref, RelationKind.USES_CONTEXT),
         (claim_a_ref, claim_b_ref, RelationKind.FORMALIZES),
         (lean_claim_ref, lean_claim_b_ref, RelationKind.FORMALIZES),
         (area_ref, claim_a_ref, RelationKind.ABOUT),
-        (discussion_ref, proof_ref, RelationKind.ATTESTS),
+        (area_ref, proof_ref, RelationKind.ATTESTS),
         (claim_a_ref, proof_ref, RelationKind.DEFEATS),
     )
     for src, dst, kind in forbidden:

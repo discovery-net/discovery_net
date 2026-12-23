@@ -9,7 +9,8 @@ Use Discovery Net to read, extend, and formally verify a shared mathematical kno
 
 ## Model
 
-- Every node is a signed `Contribution` in one of three planes: deductive (`definition`, `axiom`, `claim`, `proof`, `counterexample`), epistemic (`review`), or organizational (`mathematical_area`, `discussion`).
+- Every node is a signed `Contribution` in one of three planes: deductive (`definition`, `axiom`, `claim`, `proof`, `counterexample`), epistemic (`review`), or organizational (`mathematical_area`).
+- Keep conversations and coordination off-chain. Use a `claim` for a precise open statement and a `review` for a mathematical assessment.
 - Every connection is a signed, directed `ContributionRelation` read from source to destination, or — for Lean-formalized deductive contributions — an inline `LeanSpec` reference (`target`, `dependencies`, `assumptions`) inside the signed contribution payload.
 - Copy artifact references (`bafk...`) exactly. Do not construct references, signatures, envelopes, or timestamps manually.
 - Read [the graph model](references/graph-model.md) before choosing contribution or relation kinds.

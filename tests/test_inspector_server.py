@@ -52,12 +52,14 @@ def test_server_exposes_the_browser_and_snapshot_without_write_routes() -> None:
             snapshot_bytes, snapshot_headers = _get(f"{base_url}/api/snapshot")
             node_bytes, _headers = _get(f"{base_url}/api/node")
             graph_bytes, _headers = _get(f"{base_url}/api/graph")
-            unchanged_graph_bytes, _headers = _get(f"{base_url}/api/graph?after_height=8")
             feed_bytes, _headers = _get(f"{base_url}/api/feed?limit=2")
 
             snapshot = InspectorSnapshot.model_validate_json(snapshot_bytes)
             node = InspectorNodeSnapshot.model_validate_json(node_bytes)
             graph = InspectorKnowledgeGraph.model_validate_json(graph_bytes)
+            unchanged_graph_bytes, _headers = _get(
+                f"{base_url}/api/graph?after_height={graph.indexed_height}"
+            )
             unchanged_graph = InspectorKnowledgeGraph.model_validate_json(unchanged_graph_bytes)
             feed = InspectorFeedPage.model_validate_json(feed_bytes)
             contribution_bytes, _headers = _get(
@@ -78,8 +80,8 @@ def test_server_exposes_the_browser_and_snapshot_without_write_routes() -> None:
             assert snapshot.node.chain_id == "discovery-net-demo"
             assert node.node.chain_id == "discovery-net-demo"
             assert len(snapshot.node.peers) == 4
-            assert len(snapshot.knowledge_graph.contributions) == 8
-            assert len(graph.contributions) == 8
+            assert len(snapshot.knowledge_graph.contributions) == 7
+            assert len(graph.contributions) == 7
             assert unchanged_graph.contributions == ()
             assert unchanged_graph.relations == ()
             assert len(feed.transactions) == 2
@@ -195,7 +197,7 @@ def test_inspector_process_starts_the_seeded_application() -> None:
     )
     try:
         snapshot = _wait_for_snapshot(f"http://127.0.0.1:{port}/api/snapshot")
-        assert snapshot.node.application_height == 8
+        assert snapshot.node.application_height == 7
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGINT)

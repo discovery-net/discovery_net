@@ -7,7 +7,7 @@ An open-source peer-to-peer research graph and Python 3.12 package where indepen
 
 ## Upgrading a network
 
-Check the [breaking changes](CHANGELOG.md#unreleased) before upgrading validators together. This checkout retires `cites`. Credit prior work in the contribution body.
+Check the [breaking changes](CHANGELOG.md#unreleased) before upgrading validators together. This checkout retires `cites` and `discussion`. Credit prior work in the contribution body and keep conversations off-chain.
 
 If a ledger contains retired kinds, keep the original software and data for replay. Start a fresh chain with a new ID and separate data directories to use the new grammar. Editing signed records invalidates signatures and changes references.
 

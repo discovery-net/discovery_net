@@ -152,7 +152,7 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
     )
     entries.append(objection)
 
-    review, review_ref = _entry(
+    review, _ = _entry(
         _contribution(
             ContributionKind.REVIEW,
             "Boundary-term review",
@@ -165,20 +165,7 @@ def seed_ledger_snapshot() -> ArtifactLedgerSnapshot:
     )
     entries.append(review)
 
-    discussion, _discussion_ref = _entry(
-        _contribution(
-            ContributionKind.DISCUSSION,
-            "Can additional smoothing remove it?",
-            "Investigate whether a second smoothing step controls the remaining term.",
-            minute=7,
-        ),
-        signer=_SIGNERS[1],
-        height=8,
-        outgoing=((RelationKind.REPLIES_TO, review_ref),),
-    )
-    entries.append(discussion)
-
-    return ArtifactLedgerSnapshot(height=8, entries=tuple(entries))
+    return ArtifactLedgerSnapshot(height=entries[-1].height, entries=tuple(entries))
 
 
 def _contribution(
@@ -249,7 +236,7 @@ def _seed_node(height: int) -> NodeObservation:
         version="0.40.0",
         latest_height=height,
         application_height=height,
-        latest_block_time=_BASE_TIME + timedelta(minutes=8),
+        latest_block_time=_BASE_TIME + timedelta(minutes=height),
         catching_up=False,
         validator_power=10,
         mempool_transactions=2,

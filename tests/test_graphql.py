@@ -67,7 +67,7 @@ def test_graphql_composes_filtered_search_and_nested_graph_traversal() -> None:
                 kind
                 title
               }
-              replies: incomingContributions(via: REPLIES_TO, kind: DISCUSSION) {
+              replies: incomingContributions(via: REPLIES_TO, kind: REVIEW) {
                 kind
                 title
               }
@@ -105,7 +105,7 @@ def test_graphql_composes_filtered_search_and_nested_graph_traversal() -> None:
                             {"kind": "REVIEW", "title": "Domain mismatch"}
                         ],
                         "replies": [
-                            {"kind": "DISCUSSION", "title": "Could the domain be restricted?"}
+                            {"kind": "REVIEW", "title": "Restriction to the stated domain"}
                         ],
                     }
                 ],
@@ -263,8 +263,8 @@ def _graph_fixture() -> _GraphFixture:
     references["reply"] = _append(
         entries,
         _contribution(
-            ContributionKind.DISCUSSION,
-            "Could the domain be restricted?",
+            ContributionKind.REVIEW,
+            "Restriction to the stated domain",
         ),
     )
     references["reply_to_proof"] = _append(

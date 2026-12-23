@@ -29,8 +29,8 @@ AREA_REF = ArtifactRef("bafkreif2akiscaildc3up25n4nhiiu5cl2f3l5xptmm5x4ncug5ue5o
 def test_contribution_body_is_required() -> None:
     with pytest.raises(TypeError):
         Contribution(  # type: ignore[call-arg]
-            kind=ContributionKind.DISCUSSION,
-            title="A discussion",
+            kind=ContributionKind.REVIEW,
+            title="A review",
             created_at=NOW,
         )
 
@@ -38,7 +38,7 @@ def test_contribution_body_is_required() -> None:
 def test_contribution_title_must_not_be_blank() -> None:
     with pytest.raises(ValueError, match="title must not be blank"):
         Contribution(
-            kind=ContributionKind.DISCUSSION,
+            kind=ContributionKind.REVIEW,
             title=" ",
             body="A body is still present.",
             created_at=NOW,
@@ -241,8 +241,8 @@ def test_contribution_enforces_lean_role_and_plane_coherence() -> None:
 
     with pytest.raises(ValueError, match="cannot carry a LeanSpec"):
         Contribution(
-            kind=ContributionKind.DISCUSSION,
-            title="Chat with Lean",
+            kind=ContributionKind.REVIEW,
+            title="Review with Lean",
             body="",
             created_at=NOW,
             files=files,

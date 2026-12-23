@@ -28,10 +28,10 @@ class _GraphFixture:
     area: ArtifactRef
     problem: ArtifactRef
     finding: ArtifactRef
-    discussion: ArtifactRef
+    definition: ArtifactRef
     other_finding: ArtifactRef
     supports: ArtifactRef
-    discusses: ArtifactRef
+    about: ArtifactRef
     categorizes: ArtifactRef
 
 
@@ -55,7 +55,7 @@ def test_contribution_queries_expose_selection_explicitly() -> None:
         graph.area,
         graph.problem,
         graph.finding,
-        graph.discussion,
+        graph.definition,
         graph.other_finding,
     )
     assert _refs(graph.queries.contributions_by_kind(ContributionKind.REVIEW)) == (
@@ -76,11 +76,11 @@ def test_relation_queries_expose_selection_and_direction_explicitly() -> None:
 
     assert _refs(graph.queries.relations()) == (
         graph.supports,
-        graph.discusses,
+        graph.about,
         graph.categorizes,
     )
     assert _refs(graph.queries.relations_by_kind(RelationKind.ABOUT)) == (
-        graph.discusses,
+        graph.about,
         graph.categorizes,
     )
     assert _refs(graph.queries.outgoing_relations_by_ref(graph.finding)) == (
@@ -89,14 +89,14 @@ def test_relation_queries_expose_selection_and_direction_explicitly() -> None:
     )
     assert _refs(graph.queries.incoming_relations_by_ref(graph.problem)) == (
         graph.supports,
-        graph.discusses,
+        graph.about,
     )
     assert _refs(
         graph.queries.outgoing_relations_by_ref(
-            graph.discussion,
+            graph.definition,
             kind=RelationKind.ABOUT,
         )
-    ) == (graph.discusses,)
+    ) == (graph.about,)
 
 
 def test_contribution_traversal_resolves_directed_relation_endpoints() -> None:
@@ -113,9 +113,9 @@ def test_contribution_traversal_resolves_directed_relation_endpoints() -> None:
         graph.queries.incoming_contributions_by_ref(
             graph.problem,
             via=RelationKind.ABOUT,
-            kind=ContributionKind.DISCUSSION,
+            kind=ContributionKind.DEFINITION,
         )
-    ) == (graph.discussion,)
+    ) == (graph.definition,)
     assert (
         graph.queries.incoming_contributions_by_ref(
             graph.problem,
@@ -162,9 +162,9 @@ def _graph_fixture() -> _GraphFixture:
         entries,
         _contribution(ContributionKind.REVIEW, "A finding"),
     )
-    discussion = _append(
+    definition = _append(
         entries,
-        _contribution(ContributionKind.DISCUSSION, "A discussion"),
+        _contribution(ContributionKind.DEFINITION, "A definition"),
     )
     other_finding = _append(
         entries,
@@ -174,9 +174,9 @@ def _graph_fixture() -> _GraphFixture:
         entries,
         _relation(finding, problem, RelationKind.ATTESTS),
     )
-    discusses = _append(
+    about = _append(
         entries,
-        _relation(discussion, problem, RelationKind.ABOUT),
+        _relation(definition, problem, RelationKind.ABOUT),
     )
     categorizes = _append(
         entries,
@@ -190,10 +190,10 @@ def _graph_fixture() -> _GraphFixture:
         area=area,
         problem=problem,
         finding=finding,
-        discussion=discussion,
+        definition=definition,
         other_finding=other_finding,
         supports=supports,
-        discusses=discusses,
+        about=about,
         categorizes=categorizes,
     )
 

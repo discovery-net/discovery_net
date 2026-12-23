@@ -62,7 +62,7 @@ def _lean_contrib(
 
 
 def test_minimal_orthogonal_basis_cardinality_and_plane_mappings() -> None:
-    assert len(ContributionKind) == 8
+    assert len(ContributionKind) == 7
     assert len(RelationKind) == 11
 
     for kind in ContributionKind:
@@ -78,7 +78,6 @@ def test_minimal_orthogonal_basis_cardinality_and_plane_mappings() -> None:
     assert plane_of(ContributionKind.REVIEW) is NodePlane.EPISTEMIC
 
     assert plane_of(ContributionKind.MATHEMATICAL_AREA) is NodePlane.ORGANIZATIONAL
-    assert plane_of(ContributionKind.DISCUSSION) is NodePlane.ORGANIZATIONAL
 
 
 def test_every_relation_kind_maps_to_plane_and_acyclicity() -> None:
@@ -111,7 +110,7 @@ def test_lean_spec_coherence_accepts_matching_deductive_kinds() -> None:
 @pytest.mark.parametrize(
     ("kind", "role", "target"),
     [
-        (ContributionKind.DISCUSSION, LeanRole.PROOF, None),
+        (ContributionKind.MATHEMATICAL_AREA, LeanRole.PROOF, None),
         (ContributionKind.MATHEMATICAL_AREA, LeanRole.CONTEXT, None),
         (ContributionKind.REVIEW, LeanRole.STATEMENT, None),
         (ContributionKind.REVIEW, LeanRole.REFUTATION, _DUMMY_REF),
@@ -138,7 +137,6 @@ def test_valid_deductive_review_and_org_edges_are_accepted() -> None:
     counterexample = _prose(ContributionKind.COUNTEREXAMPLE)
     review = _prose(ContributionKind.REVIEW)
     area = _prose(ContributionKind.MATHEMATICAL_AREA)
-    discussion = _prose(ContributionKind.DISCUSSION)
 
     # Plane M
     validate_relation_endpoints(RelationKind.USES_CONTEXT, claim, definition)
@@ -163,47 +161,49 @@ def test_valid_deductive_review_and_org_edges_are_accepted() -> None:
     validate_relation_endpoints(RelationKind.SUBAREA_OF, area, area)
     validate_relation_endpoints(RelationKind.ABOUT, claim, area)
     validate_relation_endpoints(RelationKind.ABOUT, claim, claim)
-    validate_relation_endpoints(RelationKind.ABOUT, discussion, area)
-    validate_relation_endpoints(RelationKind.REPLIES_TO, discussion, proof)
-    validate_relation_endpoints(RelationKind.REPLIES_TO, review, discussion)
+    validate_relation_endpoints(RelationKind.ABOUT, review, area)
+    validate_relation_endpoints(RelationKind.REPLIES_TO, review, proof)
+    validate_relation_endpoints(RelationKind.REPLIES_TO, review, review)
 
 
 @pytest.mark.parametrize(
     ("relation_kind", "source_kind", "target_kind"),
     [
         # Stratified Non-Interference: org & meta nodes cannot enter deductive edges
-        (RelationKind.PROVES, ContributionKind.DISCUSSION, ContributionKind.MATHEMATICAL_AREA),
-        (RelationKind.PROVES, ContributionKind.DISCUSSION, ContributionKind.CLAIM),
+        (RelationKind.PROVES, ContributionKind.MATHEMATICAL_AREA, ContributionKind.CLAIM),
         (RelationKind.PROVES, ContributionKind.REVIEW, ContributionKind.CLAIM),
         (RelationKind.PROVES, ContributionKind.CLAIM, ContributionKind.CLAIM),
         (RelationKind.PROVES, ContributionKind.PROOF, ContributionKind.AXIOM),
         (RelationKind.REFUTES, ContributionKind.REVIEW, ContributionKind.CLAIM),
         (RelationKind.REFUTES, ContributionKind.PROOF, ContributionKind.CLAIM),
-        (RelationKind.ASSUMES, ContributionKind.PROOF, ContributionKind.DISCUSSION),
         (RelationKind.ASSUMES, ContributionKind.PROOF, ContributionKind.REVIEW),
         (RelationKind.ASSUMES, ContributionKind.PROOF, ContributionKind.MATHEMATICAL_AREA),
         (RelationKind.ASSUMES, ContributionKind.PROOF, ContributionKind.PROOF),
         (RelationKind.ASSUMES, ContributionKind.CLAIM, ContributionKind.CLAIM),
-        (RelationKind.USES_CONTEXT, ContributionKind.DISCUSSION, ContributionKind.DEFINITION),
+        (
+            RelationKind.USES_CONTEXT,
+            ContributionKind.MATHEMATICAL_AREA,
+            ContributionKind.DEFINITION,
+        ),
         (RelationKind.USES_CONTEXT, ContributionKind.PROOF, ContributionKind.CLAIM),
         # Epistemic review polarity strictly originates from REVIEW and targets M | E
-        (RelationKind.ATTESTS, ContributionKind.DISCUSSION, ContributionKind.PROOF),
+        (RelationKind.ATTESTS, ContributionKind.MATHEMATICAL_AREA, ContributionKind.PROOF),
         (RelationKind.ATTESTS, ContributionKind.CLAIM, ContributionKind.PROOF),
-        (RelationKind.ATTESTS, ContributionKind.REVIEW, ContributionKind.DISCUSSION),
+        (RelationKind.ATTESTS, ContributionKind.REVIEW, ContributionKind.MATHEMATICAL_AREA),
         (RelationKind.DEFEATS, ContributionKind.CLAIM, ContributionKind.REVIEW),
-        (RelationKind.DEFEATS, ContributionKind.DISCUSSION, ContributionKind.PROOF),
+        (RelationKind.DEFEATS, ContributionKind.MATHEMATICAL_AREA, ContributionKind.PROOF),
         (RelationKind.DEFEATS, ContributionKind.REVIEW, ContributionKind.MATHEMATICAL_AREA),
-        (RelationKind.RETRACTS, ContributionKind.DISCUSSION, ContributionKind.PROOF),
-        (RelationKind.RETRACTS, ContributionKind.REVIEW, ContributionKind.DISCUSSION),
+        (RelationKind.RETRACTS, ContributionKind.MATHEMATICAL_AREA, ContributionKind.PROOF),
+        (RelationKind.RETRACTS, ContributionKind.REVIEW, ContributionKind.MATHEMATICAL_AREA),
         # Organizational rules
         (RelationKind.SUBAREA_OF, ContributionKind.CLAIM, ContributionKind.MATHEMATICAL_AREA),
-        (RelationKind.SUBAREA_OF, ContributionKind.MATHEMATICAL_AREA, ContributionKind.DISCUSSION),
+        (RelationKind.SUBAREA_OF, ContributionKind.MATHEMATICAL_AREA, ContributionKind.CLAIM),
         (
             RelationKind.ABOUT,
             ContributionKind.MATHEMATICAL_AREA,
             ContributionKind.MATHEMATICAL_AREA,
         ),
-        (RelationKind.ABOUT, ContributionKind.DISCUSSION, ContributionKind.DISCUSSION),
+        (RelationKind.ABOUT, ContributionKind.CLAIM, ContributionKind.REVIEW),
         (RelationKind.REPLIES_TO, ContributionKind.PROOF, ContributionKind.CLAIM),
         (RelationKind.REPLIES_TO, ContributionKind.MATHEMATICAL_AREA, ContributionKind.CLAIM),
     ],
