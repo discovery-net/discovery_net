@@ -19,7 +19,11 @@ GraphQL field names use `camelCase`. GraphQL enum values use uppercase names suc
 
 Every artifact exposes `artifactRef`, `chainId`, `signerPublicKey`, `signature`, `height`, `transactionIndex`, and `createdAt`.
 
-A contribution also exposes `kind`, `title`, `body`, `outgoingRelations`, `incomingRelations`, `outgoingContributions`, and `incomingContributions`. To inspect full signed `files` and `lean` metadata on a contribution, run `discovery-net query --ledger-path <sqlite> artifact <ref>`.
+A contribution exposes `kind`, `title`, `body`, `files` and `lean`. Use `lean { target dependencies assumptions }` to inspect the signed references directly.
+
+- `incomingContributions` and `outgoingContributions` follow signed relations and Lean links. Use `PROVES` or `REFUTES` for targets, `USES_CONTEXT` for definitions and `ASSUMES` for assumptions.
+- `proofDependencies` lists proofs this contribution uses directly. `proofDependents` lists contributions that directly reuse this proof.
+- `incomingRelations` and `outgoingRelations` return only separately signed relation records. They can be empty even when a claim has a Lean proof.
 
 A relation also exposes `kind`, `fromContributionRef`, `toContributionRef`, `source`, and `destination`.
 
@@ -51,6 +55,8 @@ discovery-net graphql \
       ) {
         artifactRef
         title
+        proofDependencies { artifactRef title }
+        proofDependents { artifactRef title }
         defeatingReviews: incomingContributions(
           via: DEFEATS
           kind: REVIEW
@@ -76,7 +82,7 @@ discovery-net graphql \
   }'
 ```
 
-`outgoingContributions(via: X)` follows relations whose source is the current contribution. `incomingContributions(via: X)` follows relations whose destination is the current contribution.
+An incoming link points to the current contribution. An outgoing link starts there. These links show what the author declared. Use `discovery-net verify` to check a Lean proof.
 
 ## Retrieve an artifact
 
