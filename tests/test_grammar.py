@@ -63,7 +63,7 @@ def _lean_contrib(
 
 def test_minimal_orthogonal_basis_cardinality_and_plane_mappings() -> None:
     assert len(ContributionKind) == 8
-    assert len(RelationKind) == 12
+    assert len(RelationKind) == 11
 
     for kind in ContributionKind:
         assert isinstance(sort_of(kind), NodeSort)
@@ -166,7 +166,6 @@ def test_valid_deductive_review_and_org_edges_are_accepted() -> None:
     validate_relation_endpoints(RelationKind.ABOUT, discussion, area)
     validate_relation_endpoints(RelationKind.REPLIES_TO, discussion, proof)
     validate_relation_endpoints(RelationKind.REPLIES_TO, review, discussion)
-    validate_relation_endpoints(RelationKind.CITES, discussion, area)
 
 
 @pytest.mark.parametrize(

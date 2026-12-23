@@ -5,11 +5,11 @@ An open-source peer-to-peer research graph and Python 3.12 package where indepen
 - **Website & API Reference:** https://discoverynet.org
 - **White Paper:** https://arxiv.org/abs/2612.06715
 
-## Upgrading to v0.4.0
+## Upgrading a network
 
-From v0.3, keep your ledger and keys. Rebuild the node binary or image and check the [launch, deployment and verification changes](https://github.com/discovery-net/discovery_net/blob/main/CHANGELOG.md) before updating automation. The graph still uses the [eight contribution kinds and twelve relations introduced in v0.3](https://github.com/discovery-net/discovery_net/blob/v0.3.0/CHANGELOG.md).
+Check the [breaking changes](CHANGELOG.md#unreleased) before upgrading validators together. This checkout retires `cites`. Credit prior work in the contribution body.
 
-Older ledgers with retired kinds cannot be replayed unchanged. Keep those networks on their compatible version and start a fresh chain with a new ID and separate data directories. Editing signed records invalidates signatures and changes references.
+If a ledger contains retired kinds, keep the original software and data for replay. Start a fresh chain with a new ID and separate data directories to use the new grammar. Editing signed records invalidates signatures and changes references.
 
 ## Install
 

@@ -53,7 +53,6 @@ _RELATION_PLANES: Final[dict[RelationKind, NodePlane]] = {
     RelationKind.SUBAREA_OF: NodePlane.ORGANIZATIONAL,
     RelationKind.ABOUT: NodePlane.ORGANIZATIONAL,
     RelationKind.REPLIES_TO: NodePlane.ORGANIZATIONAL,
-    RelationKind.CITES: NodePlane.ORGANIZATIONAL,
 }
 
 _EXPECTED_LEAN_ROLES: Final[dict[ContributionKind, LeanRole]] = {
@@ -111,7 +110,7 @@ _REPLY_SOURCE_KINDS: Final[frozenset[ContributionKind]] = frozenset(
 )
 _CONTEXT_OR_PROOF_ROLES: Final[frozenset[LeanRole]] = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
 
-# Fixed (allowed_source_kinds, allowed_target_kinds) endpoint rules for the 11 non-FORMALIZES edges.
+# Endpoint rules for relations other than FORMALIZES, which also checks Lean roles.
 _KIND_ENDPOINT_RULES: Final[
     dict[RelationKind, tuple[frozenset[ContributionKind], frozenset[ContributionKind]]]
 ] = {
@@ -150,10 +149,6 @@ _KIND_ENDPOINT_RULES: Final[
     ),
     RelationKind.REPLIES_TO: (
         _REPLY_SOURCE_KINDS,
-        frozenset(ContributionKind),
-    ),
-    RelationKind.CITES: (
-        frozenset(ContributionKind),
         frozenset(ContributionKind),
     ),
 }

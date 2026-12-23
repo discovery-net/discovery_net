@@ -60,7 +60,6 @@ class RelationKind(StrEnum):
     SUBAREA_OF = "subarea_of"
     ABOUT = "about"
     REPLIES_TO = "replies_to"
-    CITES = "cites"
 
 
 class LeanRole(StrEnum):

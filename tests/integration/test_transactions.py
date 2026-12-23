@@ -84,38 +84,46 @@ def test_initial_and_post_hoc_relations_converge_across_two_nodes(
             directory=tmp_path,
             private_key=private_key(),
         )
-        area_ref = cli.submit(
-            kind=ContributionKind.MATHEMATICAL_AREA,
-            title="Number theory",
-            body="The study of integers.",
-        )[0]
-        network.wait_for_convergence(minimum_entries=1)
-
-        problem_ref, about_ref, cites_ref = cli.submit(
+        claim_ref = cli.submit(
             kind=ContributionKind.CLAIM,
-            title="Riemann hypothesis",
-            body="All nontrivial zeros have real part one half.",
-            outgoing=((RelationKind.ABOUT, area_ref),),
-            incoming=((RelationKind.CITES, area_ref),),
-        )
+            title="Euclid's theorem",
+            body="There are infinitely many primes.",
+        )[0]
+        proof_ref = cli.submit(
+            kind=ContributionKind.PROOF,
+            title="Euclid's argument",
+            body="A prime divisor of the product plus one lies outside any finite list.",
+        )[0]
         network.wait_for_convergence(minimum_entries=2)
-        application_ref = cli.submit_relation(
-            kind=RelationKind.CITES,
-            from_contribution=problem_ref,
-            to_contribution=area_ref,
+
+        lemma_ref, about_ref, assumes_ref = cli.submit(
+            kind=ContributionKind.CLAIM,
+            title="Prime divisor lemma",
+            body="Every integer greater than one has a prime divisor.",
+            outgoing=((RelationKind.ABOUT, claim_ref),),
+            incoming=((RelationKind.ASSUMES, proof_ref),),
         )
-        snapshots = network.wait_for_convergence(minimum_entries=3)
+        network.wait_for_convergence(minimum_entries=3)
+        proves_ref = cli.submit_relation(
+            kind=RelationKind.PROVES,
+            from_contribution=proof_ref,
+            to_contribution=claim_ref,
+        )
+        snapshots = network.wait_for_convergence(minimum_entries=4)
 
         for snapshot in snapshots:
             index = KnowledgeGraphIndex()
             index.refresh(snapshot)
             assert tuple(
-                relation.artifact_ref for relation in index.outgoing_relations(problem_ref)
-            ) == (about_ref, application_ref)
+                relation.artifact_ref for relation in index.outgoing_relations(proof_ref)
+            ) == (assumes_ref, proves_ref)
             assert tuple(
-                relation.artifact_ref for relation in index.incoming_relations(problem_ref)
-            ) == (cites_ref,)
-            assert len(snapshot.entries[1].transaction.envelopes) == 3
+                relation.artifact_ref for relation in index.incoming_relations(lemma_ref)
+            ) == (assumes_ref,)
+            assert tuple(
+                relation.artifact_ref for relation in index.incoming_relations(claim_ref)
+            ) == (about_ref, proves_ref)
+            assert len(snapshot.entries[2].transaction.envelopes) == 3
 
 
 def test_duplicate_resubmission_is_rejected_without_a_second_entry(

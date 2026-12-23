@@ -1,6 +1,7 @@
 # RFC 0002: Stratified Graph Grammar, AND-OR Hypergraph Topology, and Truth Propagation
 
 - **Status:** Draft (Request for Comments)
+- **Amendment:** [RFC 0005](0005-organizational-grammar.md) revises the organizational vocabulary.
 - **Author:** Njall Skarphedinsson
 - **Date:** 2026-12-14
 - **Companion Analysis:** [Mathematical & Graph-Theoretic Analysis (PDF)](./0002-graph-grammar-and-truth-propagation/analysis.pdf) ([LaTeX source](./0002-graph-grammar-and-truth-propagation/analysis.tex))
