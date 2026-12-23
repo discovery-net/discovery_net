@@ -24,6 +24,7 @@ type _RPCMethod = Literal[
     "net_info",
     "num_unconfirmed_txs",
     "consensus_state",
+    "abci_info",
 ]
 type _NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 
@@ -149,6 +150,20 @@ class _StatusResult(_RPCModel):
     node_info: _NodeInfo
     sync_info: _SyncInfo
     validator_info: _ValidatorInfo
+
+
+class _ABCIInfoResponse(_RPCModel):
+    # CometBFT omits last_block_height at height zero.
+    last_block_height: _NonNegativeInt = 0
+
+    @field_validator("last_block_height", mode="before")
+    @classmethod
+    def decode_height(cls, value: JsonValue) -> int:
+        return _decimal_integer(value, "application height")
+
+
+class _ABCIInfoResult(_RPCModel):
+    response: _ABCIInfoResponse
 
 
 class _TransferMonitor(_RPCModel):
