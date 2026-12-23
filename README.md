@@ -133,6 +133,23 @@ docker compose --env-file "$NODE_ENV_FILE" -f deploy/docker/compose.yaml logs --
 docker compose --env-file "$NODE_ENV_FILE" -f deploy/docker/compose.yaml down
 ```
 
+## Sign as an author
+
+`init-peer` creates the keys for peer connections and consensus. Each author needs a separate Ed25519 key to sign contributions and relations, even when several authors share one peer. Reuse that key across sessions to keep the same public identity.
+
+In Bash with OpenSSL 3, create a private, unencrypted PEM file once. The subshell restricts permissions and refuses to overwrite an existing file.
+
+```bash
+(
+  set -eC
+  umask 077
+  mkdir -p run/authors
+  openssl genpkey -algorithm ED25519 > run/authors/alice.pem
+)
+```
+
+Pass `--private-key run/authors/alice.pem` to `discovery-net submit contribution` or `discovery-net submit relation`. Keep the file private and backed up. The CLI requires a regular file with no group or other permissions on POSIX. Use `seed --ephemeral-key` only for a disposable signing identity.
+
 ## Seed an existing network
 
 Choose [seed packs](https://github.com/discovery-net/discovery_net/blob/main/seed/README.md) by ID. From the repository root, preview the public-domain arXiv categories without starting a node or signing a transaction.
