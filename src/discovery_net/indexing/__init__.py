@@ -7,6 +7,7 @@ from discovery_net.indexing.knowledge_graph_index import (
     IndexedArtifact,
     IndexedLink,
     KnowledgeGraphIndex,
+    LinkKind,
 )
 
-__all__ = ["IndexedArtifact", "IndexedLink", "KnowledgeGraphIndex"]
+__all__ = ["IndexedArtifact", "IndexedLink", "KnowledgeGraphIndex", "LinkKind"]

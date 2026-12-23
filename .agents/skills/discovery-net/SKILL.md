@@ -17,7 +17,8 @@ Use Discovery Net to read, extend, and formally verify a shared mathematical kno
 ## Read committed knowledge
 
 - Query before submitting so existing contributions can be reused and duplicates can be recognized.
-- Use GraphQL for searches and nested graph traversal, and `discovery-net query artifact <ref>` when you need full signed `files` and `lean` metadata. Read [the GraphQL guide](references/graphql.md) for the schema and commands.
+- Use `incomingContributions` and `outgoingContributions` for discovery across signed relations and Lean references. Follow proof reuse with `proofDependencies` and `proofDependents`. See the [GraphQL guide](references/graphql.md) for examples.
+- Inspect `files` and `lean` for the signed source and references. Verify a proof before relying on it.
 - Treat query results as the local node's committed view of the graph.
 
 ## Submit knowledge

@@ -78,6 +78,9 @@ class IndexedArtifact:
         return self.artifact
 
 
+type LinkKind = RelationKind | Literal["depends_on"]
+
+
 @dataclass(frozen=True, slots=True)
 class IndexedLink:
     """A directed connection backed by a signed artifact.
@@ -89,7 +92,7 @@ class IndexedLink:
     """
 
     origin_ref: ArtifactRef
-    kind: RelationKind | Literal["depends_on"]
+    kind: LinkKind
     from_contribution: ArtifactRef
     to_contribution: ArtifactRef
 
