@@ -101,7 +101,7 @@ discovery-net start --home run/follower --peer "$VALIDATOR_ID@127.0.0.1:26656" \
   --p2p-listen 127.0.0.1:27656 --rpc-port 27657
 ```
 
-Use a separate author key for submissions. Each peer's ledger is at `HOME/artifact-ledger.sqlite`.
+Use a separate author key for submissions. Each peer's ledger is at `HOME/artifact-ledger.sqlite`. See how [two authors publish and verify a Lean claim and proof](https://github.com/discovery-net/discovery_net/blob/main/docs/two-author-lean-example.md).
 
 ### Low-level tools
 
