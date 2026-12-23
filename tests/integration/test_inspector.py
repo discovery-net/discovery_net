@@ -67,6 +67,8 @@ def test_inspector_observes_live_peers_and_newly_committed_knowledge(
 
             assert observed.node.chain_id == network.chain_id
             assert observed.node.latest_height >= committed.height
+            assert observed.node.application_height is not None
+            assert observed.node.application_height >= committed.height
             assert observed.node.peers[0].moniker == network.nodes[1].name
             assert observed.node.peers[0].observed_address == "127.0.x.x"
             assert observed.knowledge_graph.indexed_height == committed.height

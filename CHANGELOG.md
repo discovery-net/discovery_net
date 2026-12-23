@@ -23,6 +23,10 @@ All notable changes to Discovery Net are documented in this file.
 - **Deterministic transaction rejection diagnostics (`#107`):** `TransactionValidator` now attaches bounded, single-line, non-reflecting `TransactionResult.reason` strings (backed by `ValidationFailure.public_reason` and fail-closed `CodecError.public_reason`) for every rejected transaction while preserving stable `TransactionCode` (`0..7`) and `app_hash`. `CometBFTABCIAdapter` propagates `reason` into `ResponseCheckTx.log` and `ExecTxResult.log`, `ledger_from_snapshot` surfaces it on corrupt snapshot replay, `CometBFTRPCClient.broadcast_transaction` populates `TxOutcome.log`, `discovery-net submit` emits `check_tx_log` in its JSON output, and `CometBFTSeedTarget` surfaces CheckTx and FinalizeBlock logs on rejected seed transactions.
 - **Diff-scoped Python lint ratchet:** `python -m tools.lint` in diff mode now ratchets only newly introduced, touched, or worsened findings (preserving full whole-file auditing for `--all` and explicit paths).
 
+### Changed
+
+- The Inspector shows consensus and application heights separately. If CometBFT cannot report the committed application height, the Network view shows “Unavailable” and the API returns `null` for `application_height`.
+
 ### Fixed
 
 - `verify` and `verify-draft` now ignore apparent Lean imports after a bare carriage return inside a line comment. These could cause valid proofs to fail with `unsupported_import`.

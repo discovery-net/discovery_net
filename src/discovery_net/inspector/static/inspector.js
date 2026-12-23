@@ -517,7 +517,8 @@
       const reset =
         !last ||
         last.chain_id !== snapshot.node.chain_id ||
-        snapshot.node.application_height < (state.viewModel?.graph.indexed_height ?? 0);
+        (snapshot.node.application_height !== null &&
+          snapshot.node.application_height < (state.viewModel?.graph.indexed_height ?? 0));
       if (reset) {
         $("reader").close();
         $("searchDialog").close();
@@ -571,7 +572,7 @@
     const model = state.viewModel;
     $("chainValue").textContent = $("sourceChain").textContent = node.chain_id;
     $("syncValue").textContent = node.catching_up ? "Catching up" : "Synchronized";
-    $("heightValue").textContent = num(node.application_height);
+    $("heightValue").textContent = num(node.latest_height);
     $("consensusValue").textContent = "Round " + node.consensus_round + " · " + humanize(node.consensus_step);
     $("peerValue").textContent = num(node.peers.length);
     $("peerLabel").textContent = node.peers.length === 1 ? "peer" : "peers";
@@ -2901,7 +2902,8 @@
           ["Authenticated node ID", node.node_id, true],
           ["Chain", node.chain_id],
           ["CometBFT", node.version],
-          ["Application height", node.application_height.toLocaleString()],
+          ["Consensus height", node.latest_height.toLocaleString()],
+          ["Application height", node.application_height?.toLocaleString() ?? "Unavailable"],
           ["Validator power", node.validator_power.toLocaleString()],
           ["Latest block", new Date(node.latest_block_time).toLocaleString()],
         ]),

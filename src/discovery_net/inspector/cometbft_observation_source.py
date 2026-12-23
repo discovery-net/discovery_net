@@ -8,6 +8,7 @@ from urllib.request import urlopen
 from pydantic import BaseModel
 
 from discovery_net.inspector._cometbft_rpc_messages import (
+    _ABCIInfoResult,
     _ConsensusStateResult,
     _MempoolResult,
     _NetInfoResult,
@@ -58,7 +59,7 @@ class CometBFTObservationSource:
             chain_id=status.node_info.network,
             version=status.node_info.version,
             latest_height=status.sync_info.latest_block_height,
-            application_height=status.sync_info.latest_block_height,
+            application_height=None,
             latest_block_time=status.sync_info.latest_block_time,
             catching_up=status.sync_info.catching_up,
             validator_power=status.validator_info.voting_power,
@@ -72,9 +73,15 @@ class CometBFTObservationSource:
         mempool = self._rpc.fetch("num_unconfirmed_txs", _MempoolResult)
         consensus = self._rpc.fetch("consensus_state", _ConsensusStateResult)
         consensus_round, consensus_step = consensus.round_state.round_and_step()
+        try:
+            info = self._rpc.fetch("abci_info", _ABCIInfoResult)
+            application_height = info.response.last_block_height
+        except (OSError, ValueError):
+            application_height = None
 
         return NodeObservation(
-            **status.model_dump(exclude={"listening", "peers"}),
+            **status.model_dump(exclude={"listening", "peers", "application_height"}),
+            application_height=application_height,
             mempool_transactions=mempool.transaction_count,
             consensus_round=consensus_round,
             consensus_step=_consensus_step(consensus_step),

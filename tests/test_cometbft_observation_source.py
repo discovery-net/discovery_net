@@ -27,15 +27,18 @@ def test_status_needs_only_identity_and_network_rpcs(listening: bool) -> None:
     assert status.node_id == "a" * 40
     assert status.chain_id == "test-chain"
     assert status.latest_height == 12
+    assert status.application_height is None
     assert not status.catching_up
     assert status.listening is listening
     assert status.peers[0].node_id == "b" * 40
 
 
 def test_source_maps_typed_cometbft_observations() -> None:
-    # Four local RPC views become one node observation with explicit units and direction.
+    # The application can lag behind the latest consensus block.
+    responses = _responses()
+    responses["abci_info"] = {"response": {"last_block_height": "10"}}
     called_methods: list[str] = []
-    with _rpc_server(_responses(), called_methods) as url:
+    with _rpc_server(responses, called_methods) as url:
         observation = CometBFTObservationSource(url=url).observe()
 
     assert tuple(called_methods) == (
@@ -43,13 +46,14 @@ def test_source_maps_typed_cometbft_observations() -> None:
         "net_info",
         "num_unconfirmed_txs",
         "consensus_state",
+        "abci_info",
     )
     assert observation.node_id == "a" * 40
     assert observation.moniker == "local-node"
     assert observation.chain_id == "test-chain"
     assert observation.version == "0.40.0"
     assert observation.latest_height == 12
-    assert observation.application_height == 12
+    assert observation.application_height == 10
     assert observation.latest_block_time.isoformat() == "2026-08-27T01:02:03+00:00"
     assert not observation.catching_up
     assert observation.validator_power == 10
@@ -65,6 +69,28 @@ def test_source_maps_typed_cometbft_observations() -> None:
     assert peer.connected_seconds == 9
     assert peer.bytes_sent == 120
     assert peer.bytes_received == 130
+
+
+@pytest.mark.parametrize(
+    ("abci_info", "application_height"),
+    [
+        ({"response": {}}, 0),
+        ({"_rpc_error": "application unavailable"}, None),
+        ({}, None),
+        ({"response": {"last_block_height": "-1"}}, None),
+    ],
+)
+def test_source_distinguishes_zero_application_height_from_unavailable(
+    abci_info: JSONObject,
+    application_height: int | None,
+) -> None:
+    responses = _responses()
+    responses["abci_info"] = abci_info
+    with _rpc_server(responses, []) as url:
+        observation = CometBFTObservationSource(url=url).observe()
+
+    assert observation.latest_height == 12
+    assert observation.application_height == application_height
 
 
 def test_source_rejects_an_incomplete_peer_view() -> None:

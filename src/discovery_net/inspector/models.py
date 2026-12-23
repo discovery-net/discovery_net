@@ -64,7 +64,7 @@ class _NodeDetails(_InspectorModel):
     chain_id: StrictStr
     version: StrictStr
     latest_height: NonNegativeInt
-    application_height: NonNegativeInt
+    application_height: NonNegativeInt | None
     latest_block_time: AwareDatetime
     catching_up: StrictBool
     validator_power: NonNegativeInt
