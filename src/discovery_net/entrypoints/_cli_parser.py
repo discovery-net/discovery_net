@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 from typing import Final
 
+from discovery_net.entrypoints._peer_parser import add_peer_commands
 from discovery_net.knowledge_graph import ArtifactRef, ContributionKind, LeanRole, RelationKind
 from discovery_net.verification.lean import DEFAULT_MATHLIB_VERSION
 from discovery_net.wire import parse_artifact_ref
@@ -20,6 +21,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         description="Interact with a local Discovery Net node.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    add_peer_commands(commands)
     _add_submit_command(commands)
     _add_query_command(commands)
     _add_graphql_command(commands)

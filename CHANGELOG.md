@@ -15,6 +15,7 @@ All notable changes to Discovery Net are documented in this file.
 
 ### Added
 
+- `discovery-net init-peer`, `create-chain` and `install-genesis` prepare validators and ordinary peers offline with independent identities, local ledgers and pinned genesis details.
 - `verify` and `verify-draft` reuse the native Lean checker across commands. Pass `--no-checker-cache` to build it from scratch. Proof reuse across commands still requires `--cache-dir`.
 - `discovery-net verify-draft` checks a local Lean proof before submission. It runs the same sandboxed verifier as `verify` and can check the proof against a committed claim without signing, broadcasting, or changing the ledger.
 - The seed command checks license terms consistently with the pack loader. Both `seed` and `submit` use the same Ed25519 key loader to check the file type, permissions and size.
