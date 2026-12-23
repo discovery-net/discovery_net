@@ -8,7 +8,7 @@ Write mathematical content in a contribution's `title`, `body`, and optional inl
 source contribution —RELATION→ destination contribution
 ```
 
-## Contribution kinds (8 kinds across 3 planes)
+## Contribution kinds
 
 ### Deductive plane (may carry `LeanSpec` + inline `.lean` files)
 
@@ -22,10 +22,11 @@ source contribution —RELATION→ destination contribution
 
 - `review` — an assessment of a deductive or epistemic contribution. Polarity lives on its outgoing edge (`attests`, `defeats`, or `retracts`).
 
-### Organizational / discourse plane (never carries `LeanSpec`)
+### Organizational plane (never carries `LeanSpec`)
 
 - `mathematical_area` — a field, branch, or subject of mathematics.
-- `discussion` — commentary, synthesis, question, or conversational participation.
+
+Keep conversations and coordination off-chain. A precise open proposition belongs in a `claim`.
 
 ## Relation kinds
 
@@ -45,11 +46,11 @@ For informal (non-Lean) deductive contributions, the relation's signer must matc
 - `defeats` — `review → (deductive | review)`: the review identifies a flaw or counterargument against the destination.
 - `retracts` — `review → (deductive | review)` (author-gated: `signer == source.signer == target.signer`): the original author withdraws their own contribution.
 
-### Organizational / discourse plane
+### Organizational plane
 
 - `subarea_of` — `mathematical_area → mathematical_area` (globally acyclic): the source is a narrower mathematical area within the destination.
 - `about` — `(any kind except mathematical_area) → (mathematical_area | deductive)`: the source concerns or categorizes the destination.
-- `replies_to` — `(review | discussion) → any`: the source replies in a thread to the destination.
+- `replies_to` — `review → any` links a review to the contribution it responds to.
 
 ## Lean coherence rules
 
@@ -73,7 +74,7 @@ Lean Claim (claim, LeanSpec)                —FORMALIZES→ Informal Claim (cla
 Review (review)                             —ATTESTS→    Proof (proof)
 Review (review)                             —DEFEATS→    Proof (proof)
 Author Review (review)                      —RETRACTS→   Author Proof (proof)
-Discussion (discussion)                     —REPLIES_TO→ Proof (proof)
+Review (review)                             —REPLIES_TO→ Proof (proof)
 ```
 
 Use `proves` or `refutes` only for arguments intended to resolve the destination. Use `about` to identify the subject of a contribution. Credit sources in the body.

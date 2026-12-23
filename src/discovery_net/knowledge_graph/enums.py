@@ -8,7 +8,7 @@ class NodePlane(StrEnum):
 
     DEDUCTIVE = "deductive"  # Plane M: object-language mathematical terms
     EPISTEMIC = "epistemic"  # Plane E: meta-level judgments, defeaters, alignment
-    ORGANIZATIONAL = "organizational"  # Plane O: taxonomy and discourse
+    ORGANIZATIONAL = "organizational"  # Plane O: taxonomy and navigation
 
 
 class NodeSort(StrEnum):
@@ -20,7 +20,7 @@ class NodeSort(StrEnum):
     PROOF = "proof"  # M_Wit+: positive derivation witness (AND-node)
     COUNTEREXAMPLE = "counterexample"  # M_Wit-: negative refutation witness (AND-node)
     META = "meta"  # Plane E: epistemic/meta judgments
-    ORG = "org"  # Plane O: organizational and discourse nodes
+    ORG = "org"  # Plane O: mathematical areas
 
 
 class ContributionKind(StrEnum):
@@ -36,9 +36,8 @@ class ContributionKind(StrEnum):
     # Plane E: Epistemic / Structured Peer Review (1 sort; polarity lives on edges)
     REVIEW = "review"
 
-    # Plane O: Organizational / Discourse (2 sorts)
+    # Plane O: Organizational
     MATHEMATICAL_AREA = "mathematical_area"
-    DISCUSSION = "discussion"
 
 
 class RelationKind(StrEnum):
@@ -56,7 +55,7 @@ class RelationKind(StrEnum):
     DEFEATS = "defeats"
     RETRACTS = "retracts"
 
-    # Plane O: Organizational / Discourse
+    # Plane O: Organizational
     SUBAREA_OF = "subarea_of"
     ABOUT = "about"
     REPLIES_TO = "replies_to"

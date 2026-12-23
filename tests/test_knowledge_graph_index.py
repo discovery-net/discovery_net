@@ -99,7 +99,7 @@ def test_directed_queries_share_one_incident_adjacency_map() -> None:
     problem = _entry(_contribution(ContributionKind.CLAIM, "A problem"))
     problem_ref = _ref(problem)
     reply = _entry(
-        _contribution(ContributionKind.DISCUSSION, "A reply"),
+        _contribution(ContributionKind.REVIEW, "A review reply"),
         transaction_index=1,
     )
     reply_ref = _ref(reply)

@@ -28,13 +28,13 @@ def test_seeded_service_projects_a_valid_committed_graph() -> None:
 
     snapshot = seeded_inspector_service().snapshot()
 
-    assert ledger.height == 8
+    assert ledger.height == 7
     assert all(verify_transaction(entry.transaction) for entry in ledger.entries)
     assert snapshot.node.chain_id == "discovery-net-demo"
     assert snapshot.node.application_height == ledger.height
     assert snapshot.knowledge_graph.indexed_height == ledger.height
-    assert len(snapshot.knowledge_graph.contributions) == 8
-    assert len(snapshot.knowledge_graph.relations) == 8
+    assert len(snapshot.knowledge_graph.contributions) == 7
+    assert len(snapshot.knowledge_graph.relations) == 7
     contribution_refs = {
         contribution.artifact_ref for contribution in snapshot.knowledge_graph.contributions
     }
@@ -88,32 +88,34 @@ def test_service_rejects_node_and_ledger_chain_disagreement() -> None:
 
 def test_service_reuses_the_graph_projection_at_an_unchanged_height() -> None:
     # Frequent browser polling does not repeatedly decode an unchanged committed ledger.
-    reader = _MutableLedgerReader(seed_ledger_snapshot())
+    ledger = seed_ledger_snapshot()
+    reader = _MutableLedgerReader(ledger)
     service = InspectorService(
         node_source=SeedNodeObservationSource(
-            observation=_node(chain_id="discovery-net-demo", height=8)
+            observation=_node(chain_id="discovery-net-demo", height=ledger.height)
         ),
         ledger_reader=reader,
     )
     first = service.snapshot()
-    reader.snapshot = ArtifactLedgerSnapshot(height=8, entries=())
+    reader.snapshot = ArtifactLedgerSnapshot(height=ledger.height, entries=())
 
     second = service.snapshot()
 
     assert second.knowledge_graph == first.knowledge_graph
-    assert len(second.knowledge_graph.contributions) == 8
-    assert reader.requested_heights == [0, 8]
+    assert len(second.knowledge_graph.contributions) == len(ledger.entries)
+    assert reader.requested_heights == [0, ledger.height]
 
 
 def test_service_checks_the_node_chain_when_the_ledger_height_is_unchanged() -> None:
     # Cached graph data must not be combined with observations from another chain.
-    node_source = _MutableNodeSource(_node(chain_id="discovery-net-demo", height=8))
+    ledger = seed_ledger_snapshot()
+    node_source = _MutableNodeSource(_node(chain_id="discovery-net-demo", height=ledger.height))
     service = InspectorService(
         node_source=node_source,
-        ledger_reader=_MutableLedgerReader(seed_ledger_snapshot()),
+        ledger_reader=_MutableLedgerReader(ledger),
     )
     service.snapshot()
-    node_source.observation = _node(chain_id="another-chain", height=8)
+    node_source.observation = _node(chain_id="another-chain", height=ledger.height)
 
     with pytest.raises(ValueError, match="node chain does not match the indexed artifact ledger"):
         service.snapshot()
@@ -121,10 +123,11 @@ def test_service_checks_the_node_chain_when_the_ledger_height_is_unchanged() -> 
 
 def test_service_rejects_removal_of_previously_committed_state() -> None:
     # A replaced or truncated ledger cannot silently leave a stale graph marked as current.
-    reader = _MutableLedgerReader(seed_ledger_snapshot())
+    ledger = seed_ledger_snapshot()
+    reader = _MutableLedgerReader(ledger)
     service = InspectorService(
         node_source=SeedNodeObservationSource(
-            observation=_node(chain_id="discovery-net-demo", height=8)
+            observation=_node(chain_id="discovery-net-demo", height=ledger.height)
         ),
         ledger_reader=reader,
     )
@@ -137,15 +140,16 @@ def test_service_rejects_removal_of_previously_committed_state() -> None:
 
 def test_service_rejects_regression_of_the_committed_height() -> None:
     # A replaced ledger cannot make the locally presented consensus history move backward.
-    reader = _MutableLedgerReader(seed_ledger_snapshot())
+    ledger = seed_ledger_snapshot()
+    reader = _MutableLedgerReader(ledger)
     service = InspectorService(
         node_source=SeedNodeObservationSource(
-            observation=_node(chain_id="discovery-net-demo", height=8)
+            observation=_node(chain_id="discovery-net-demo", height=ledger.height)
         ),
         ledger_reader=reader,
     )
     service.snapshot()
-    reader.snapshot = ArtifactLedgerSnapshot(height=7, entries=())
+    reader.snapshot = ArtifactLedgerSnapshot(height=ledger.height - 1, entries=())
 
     with pytest.raises(ValueError, match="artifact ledger moved behind the indexed height"):
         service.snapshot()
@@ -153,17 +157,18 @@ def test_service_rejects_regression_of_the_committed_height() -> None:
 
 def test_node_snapshot_does_not_read_the_artifact_ledger() -> None:
     # Status polling remains fast and independent from graph synchronization.
-    reader = _MutableLedgerReader(seed_ledger_snapshot())
+    ledger = seed_ledger_snapshot()
+    reader = _MutableLedgerReader(ledger)
     service = InspectorService(
         node_source=SeedNodeObservationSource(
-            observation=_node(chain_id="discovery-net-demo", height=8)
+            observation=_node(chain_id="discovery-net-demo", height=ledger.height)
         ),
         ledger_reader=reader,
     )
 
     snapshot = service.node_snapshot()
 
-    assert snapshot.node.application_height == 8
+    assert snapshot.node.application_height == ledger.height
     assert reader.requested_heights == []
 
 

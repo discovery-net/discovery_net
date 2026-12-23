@@ -826,9 +826,6 @@ body[data-view="graph"] .sidebar {
 .kind-work {
   --tone: var(--green);
 }
-.kind-discourse {
-  --tone: var(--violet);
-}
 .kind-proof {
   --tone: var(--violet);
 }

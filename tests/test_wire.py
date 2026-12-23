@@ -113,6 +113,12 @@ def test_retired_cites_relation_is_rejected_on_the_wire() -> None:
         decode_payload(payload_type, payload.replace(b'"about"', b'"cites"'))
 
 
+def test_retired_discussion_is_rejected_on_the_wire() -> None:
+    payload_type, payload = encode_payload(sample_contribution())
+    with pytest.raises(CodecError, match="payload fields are invalid"):
+        decode_payload(payload_type, payload.replace(b'"claim"', b'"discussion"'))
+
+
 def test_datetimes_are_normalized_to_utc() -> None:
     offset_time = CREATED_AT.astimezone(timezone(timedelta(hours=-4)))
     shifted = replace(sample_contribution(), created_at=offset_time)

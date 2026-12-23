@@ -28,7 +28,6 @@ _CONTRIBUTION_SORTS: Final[dict[ContributionKind, NodeSort]] = {
     ContributionKind.COUNTEREXAMPLE: NodeSort.COUNTEREXAMPLE,
     ContributionKind.REVIEW: NodeSort.META,
     ContributionKind.MATHEMATICAL_AREA: NodeSort.ORG,
-    ContributionKind.DISCUSSION: NodeSort.ORG,
 }
 
 _SORT_PLANES: Final[dict[NodeSort, NodePlane]] = {
@@ -105,9 +104,6 @@ _ABOUT_SOURCE_KINDS: Final[frozenset[ContributionKind]] = frozenset(Contribution
 _ABOUT_TARGET_KINDS: Final[frozenset[ContributionKind]] = _DEDUCTIVE_KINDS | frozenset(
     {ContributionKind.MATHEMATICAL_AREA}
 )
-_REPLY_SOURCE_KINDS: Final[frozenset[ContributionKind]] = frozenset(
-    {ContributionKind.REVIEW, ContributionKind.DISCUSSION}
-)
 _CONTEXT_OR_PROOF_ROLES: Final[frozenset[LeanRole]] = frozenset({LeanRole.CONTEXT, LeanRole.PROOF})
 
 # Endpoint rules for relations other than FORMALIZES, which also checks Lean roles.
@@ -138,7 +134,7 @@ _KIND_ENDPOINT_RULES: Final[
         frozenset({ContributionKind.REVIEW}),
         _DEDUCTIVE_OR_EPISTEMIC_KINDS,
     ),
-    # Plane O: Organizational / Discourse
+    # Plane O: Organizational
     RelationKind.SUBAREA_OF: (
         frozenset({ContributionKind.MATHEMATICAL_AREA}),
         frozenset({ContributionKind.MATHEMATICAL_AREA}),
@@ -148,7 +144,7 @@ _KIND_ENDPOINT_RULES: Final[
         _ABOUT_TARGET_KINDS,
     ),
     RelationKind.REPLIES_TO: (
-        _REPLY_SOURCE_KINDS,
+        frozenset({ContributionKind.REVIEW}),
         frozenset(ContributionKind),
     ),
 }

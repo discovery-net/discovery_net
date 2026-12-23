@@ -350,7 +350,7 @@ def test_cli_maps_explicit_query_commands_to_the_knowledge_graph(
     assert q("outgoing-contributions", refs["finding"], "--via", "attests") == (refs["problem"],)
     assert q("incoming-contributions", refs["problem"], "--via", "attests") == (refs["finding"],)
     assert (
-        q("outgoing-contributions", refs["finding"], "--via", "attests", "--kind", "discussion")
+        q("outgoing-contributions", refs["finding"], "--via", "attests", "--kind", "definition")
         == ()
     )
     assert q("outgoing-relations", refs["finding"], "--kind", "about") == ()

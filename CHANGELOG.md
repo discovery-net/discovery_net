@@ -7,6 +7,7 @@ All notable changes to Discovery Net are documented in this file.
 ### Breaking Changes
 
 - Retired the `cites` relation from the wire format, CLI and GraphQL. Credit prior work in the contribution body. See [RFC 0005](docs/rfcs/0005-organizational-grammar.md) for the upgrade policy.
+- Retired the `discussion` contribution kind. Keep conversations off-chain. Open claims and structured reviews remain available. Only reviews can now use `replies_to`. The [same replay policy](docs/rfcs/0005-organizational-grammar.md#consensus-and-replay) applies.
 
 ## [0.4.0] - Unreleased
 

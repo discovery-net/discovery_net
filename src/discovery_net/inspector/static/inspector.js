@@ -10,13 +10,6 @@
     "formalizes",
   ]);
   const PROBLEM_KINDS = new Set(["claim"]);
-  const WORK_KINDS = new Set([
-    "definition",
-    "axiom",
-    "proof",
-    "counterexample",
-    "review",
-  ]);
   const PRESENTATION_PRIORITY = new Map([
     ["subarea_of", 0],
     ["proves", 1],
@@ -699,7 +692,6 @@
       review: "#ffabde",
       proof: "#c0a4ff",
       counter: "#fb8294",
-      discussion: "#f5e5a2",
     };
     const dayColors = {
       area: "#2757cc",
@@ -708,7 +700,6 @@
       review: "#ad307e",
       proof: "#7244cd",
       counter: "#c7324f",
-      discussion: "#9b6e15",
     };
     let colors = dayColors;
     const labels = {
@@ -718,7 +709,6 @@
       review: "Review",
       proof: "Proof",
       counter: "Counterexample",
-      discussion: "Discussion",
     };
     const categoriesByKind = {
       mathematical_area: "area",
@@ -729,7 +719,7 @@
       counterexample: "counter",
       review: "review",
     };
-    const category = (n) => categoriesByKind[n.kind] ?? "discussion";
+    const category = (n) => categoriesByKind[n.kind];
     let model,
       scope = "areas",
       positions = [],
@@ -2955,7 +2945,7 @@
     const section = document.createElement("section");
     section.className = "thread-section";
     const heading = document.createElement("h3");
-    heading.textContent = "Discussion thread";
+    heading.textContent = "Responses";
     const tree = document.createElement("div");
     tree.className = "thread-tree";
     const seen = new Set([rootRef]);
@@ -3056,7 +3046,6 @@
       { selector: ".kind-area", style: { "border-color": "#7650bd", "border-width": 3 } },
       { selector: ".kind-problem", style: { "border-color": "#b36b14", "border-width": 3 } },
       { selector: ".kind-work", style: { "border-color": "#4169d8", "border-width": 3 } },
-      { selector: ".kind-discourse", style: { "border-color": "#2c9464", "border-width": 3 } },
       {
         selector: ".layout-edge",
         style: {
@@ -3179,8 +3168,7 @@
     if (kind === "proof") return "kind-proof";
     if (kind === "mathematical_area") return "kind-area";
     if (PROBLEM_KINDS.has(kind)) return "kind-problem";
-    if (WORK_KINDS.has(kind)) return "kind-work";
-    return "kind-discourse";
+    return "kind-work";
   }
 
   function linkButton(label, onClick) {

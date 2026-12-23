@@ -59,13 +59,13 @@ AREA_REF = artifact_ref(
         private_key=PRIVATE_KEY,
     )
 )
-QUESTION_REF = artifact_ref(
+RELATED_CLAIM_REF = artifact_ref(
     sign_artifact(
         chain_id=CHAIN_ID,
         artifact=Contribution(
-            kind=ContributionKind.DISCUSSION,
-            title="What is known?",
-            body="Collect the known results.",
+            kind=ContributionKind.CLAIM,
+            title="Equivalent formulation",
+            body="The Riemann hypothesis is equivalent to the Li criterion.",
             created_at=ARTIFACT.created_at,
         ),
         private_key=PRIVATE_KEY,
@@ -98,7 +98,7 @@ def test_submitter_atomically_broadcasts_a_contribution_and_both_relation_direct
             ARTIFACT,
             relations=(
                 OutgoingRelation(kind=RelationKind.ABOUT, to_contribution=AREA_REF),
-                IncomingRelation(from_contribution=QUESTION_REF, kind=RelationKind.ABOUT),
+                IncomingRelation(from_contribution=RELATED_CLAIM_REF, kind=RelationKind.ABOUT),
             ),
         )
 
@@ -121,7 +121,7 @@ def test_submitter_atomically_broadcasts_a_contribution_and_both_relation_direct
     )
     assert decode_payload(incoming_envelope.payload_type, incoming_envelope.payload) == (
         ContributionRelation(
-            from_contribution=QUESTION_REF,
+            from_contribution=RELATED_CLAIM_REF,
             to_contribution=contribution_ref,
             kind=RelationKind.ABOUT,
             created_at=ARTIFACT.created_at,
@@ -148,7 +148,7 @@ def test_submitter_broadcasts_a_post_hoc_relation_as_one_artifact_transaction() 
         return _response(transaction)
 
     relation = ContributionRelation(
-        from_contribution=QUESTION_REF,
+        from_contribution=RELATED_CLAIM_REF,
         to_contribution=AREA_REF,
         kind=RelationKind.ABOUT,
         created_at=ARTIFACT.created_at,

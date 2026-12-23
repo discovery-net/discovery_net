@@ -249,19 +249,15 @@ def test_prepare_and_process_proposal_enforce_sequential_grammar_and_cycle_rules
     area = Contribution(
         kind=ContributionKind.MATHEMATICAL_AREA, title="NT", body="", created_at=now
     )
-    discussion = Contribution(
-        kind=ContributionKind.DISCUSSION, title="Chat", body="", created_at=now
-    )
 
     env_a = sign_artifact(chain_id=CHAIN_ID, artifact=def_a, private_key=PRIVATE_KEY)
     env_b = sign_artifact(chain_id=CHAIN_ID, artifact=def_b, private_key=PRIVATE_KEY)
     env_area = sign_artifact(chain_id=CHAIN_ID, artifact=area, private_key=PRIVATE_KEY)
-    env_disc = sign_artifact(chain_id=CHAIN_ID, artifact=discussion, private_key=PRIVATE_KEY)
     ref_a, ref_b = artifact_ref(env_a), artifact_ref(env_b)
-    ref_area, ref_disc = artifact_ref(env_area), artifact_ref(env_disc)
+    ref_area = artifact_ref(env_area)
 
     tx_nodes = encode_transaction(
-        sign_transaction(envelopes=(env_a, env_b, env_area, env_disc), private_key=PRIVATE_KEY)
+        sign_transaction(envelopes=(env_a, env_b, env_area), private_key=PRIVATE_KEY)
     )
     tx_valid_edge = _encode_artifacts(
         ContributionRelation(
@@ -281,8 +277,8 @@ def test_prepare_and_process_proposal_enforce_sequential_grammar_and_cycle_rules
     )
     tx_bad_grammar = _encode_artifacts(
         ContributionRelation(
-            from_contribution=ref_disc,
-            to_contribution=ref_area,
+            from_contribution=ref_area,
+            to_contribution=ref_a,
             kind=RelationKind.PROVES,
             created_at=now,
         )
