@@ -20,6 +20,7 @@ from discovery_net.inspector._cometbft_rpc_messages import (
 from discovery_net.inspector.models import (
     ConnectionDirection,
     NodeObservation,
+    NodeStatus,
     PeerObservation,
 )
 
@@ -47,15 +48,11 @@ class CometBFTObservationSource:
     def __init__(self, *, url: str) -> None:
         self._rpc = _CometBFTObservationClient(url=url)
 
-    def observe(self) -> NodeObservation:
-        """Return one current observation assembled from CometBFT's local RPC views."""
+    def status(self) -> NodeStatus:
+        """Read identity, sync progress and connections without polling mempool or consensus."""
         status = self._rpc.fetch("status", _StatusResult)
         network = self._rpc.fetch("net_info", _NetInfoResult)
-        mempool = self._rpc.fetch("num_unconfirmed_txs", _MempoolResult)
-        consensus = self._rpc.fetch("consensus_state", _ConsensusStateResult)
-        consensus_round, consensus_step = consensus.round_state.round_and_step()
-
-        return NodeObservation(
+        return NodeStatus(
             node_id=status.node_info.node_id,
             moniker=status.node_info.moniker,
             chain_id=status.node_info.network,
@@ -65,10 +62,23 @@ class CometBFTObservationSource:
             latest_block_time=status.sync_info.latest_block_time,
             catching_up=status.sync_info.catching_up,
             validator_power=status.validator_info.voting_power,
+            listening=network.listening,
+            peers=tuple(_peer_observation(peer) for peer in network.peers),
+        )
+
+    def observe(self) -> NodeObservation:
+        """Return one current observation assembled from CometBFT's local RPC views."""
+        status = self.status()
+        mempool = self._rpc.fetch("num_unconfirmed_txs", _MempoolResult)
+        consensus = self._rpc.fetch("consensus_state", _ConsensusStateResult)
+        consensus_round, consensus_step = consensus.round_state.round_and_step()
+
+        return NodeObservation(
+            **status.model_dump(exclude={"listening", "peers"}),
             mempool_transactions=mempool.transaction_count,
             consensus_round=consensus_round,
             consensus_step=_consensus_step(consensus_step),
-            peers=tuple(_peer_observation(peer) for peer in network.peers),
+            peers=status.peers,
         )
 
 

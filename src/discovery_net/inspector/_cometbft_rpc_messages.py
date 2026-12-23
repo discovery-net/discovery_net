@@ -186,6 +186,7 @@ class _PeerResult(_RPCModel):
 
 
 class _NetInfoResult(_RPCModel):
+    listening: StrictBool
     peer_count: _NonNegativeInt = Field(alias="n_peers")
     peers: tuple[_PeerResult, ...]
 

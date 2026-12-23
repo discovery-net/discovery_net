@@ -58,9 +58,7 @@ class PeerObservation(_InspectorModel):
         return value
 
 
-class NodeObservation(_InspectorModel):
-    """The latest local observation of one CometBFT node."""
-
+class _NodeDetails(_InspectorModel):
     node_id: StrictStr
     moniker: StrictStr
     chain_id: StrictStr
@@ -70,6 +68,18 @@ class NodeObservation(_InspectorModel):
     latest_block_time: AwareDatetime
     catching_up: StrictBool
     validator_power: NonNegativeInt
+
+
+class NodeStatus(_NodeDetails):
+    """Identity, sync progress and peer connectivity from status and net_info."""
+
+    listening: StrictBool
+    peers: tuple[PeerObservation, ...]
+
+
+class NodeObservation(_NodeDetails):
+    """The latest local observation of one CometBFT node."""
+
     mempool_transactions: NonNegativeInt
     consensus_round: NonNegativeInt
     consensus_step: StrictStr
@@ -95,18 +105,9 @@ class InspectorPeer(_InspectorModel):
     bytes_received: NonNegativeInt
 
 
-class InspectorNode(_InspectorModel):
+class InspectorNode(_NodeDetails):
     """Local node status and its direct peer observations."""
 
-    node_id: StrictStr
-    moniker: StrictStr
-    chain_id: StrictStr
-    version: StrictStr
-    latest_height: NonNegativeInt
-    application_height: NonNegativeInt
-    latest_block_time: AwareDatetime
-    catching_up: StrictBool
-    validator_power: NonNegativeInt
     mempool_transactions: NonNegativeInt
     consensus_round: NonNegativeInt
     consensus_step: StrictStr

@@ -15,6 +15,23 @@ from discovery_net.inspector.models import ConnectionDirection
 type JSONObject = dict[str, object]
 
 
+@pytest.mark.parametrize("listening", [False, True])
+def test_status_needs_only_identity_and_network_rpcs(listening: bool) -> None:
+    responses = _responses()
+    responses["net_info"]["listening"] = listening
+    called_methods: list[str] = []
+    with _rpc_server(responses, called_methods) as url:
+        status = CometBFTObservationSource(url=url).status()
+
+    assert called_methods == ["status", "net_info"]
+    assert status.node_id == "a" * 40
+    assert status.chain_id == "test-chain"
+    assert status.latest_height == 12
+    assert not status.catching_up
+    assert status.listening is listening
+    assert status.peers[0].node_id == "b" * 40
+
+
 def test_source_maps_typed_cometbft_observations() -> None:
     # Four local RPC views become one node observation with explicit units and direction.
     called_methods: list[str] = []
@@ -155,6 +172,7 @@ def _responses() -> dict[str, JSONObject]:
             "validator_info": {"voting_power": "10"},
         },
         "net_info": {
+            "listening": True,
             "n_peers": "1",
             "peers": [
                 {
