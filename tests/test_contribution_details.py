@@ -67,8 +67,8 @@ def _signed_graph() -> tuple[ArtifactLedgerSnapshot, dict[str, ArtifactRef]]:
     add(
         "plain",
         Contribution(
-            kind=ContributionKind.DISCUSSION,
-            title="Discussion",
+            kind=ContributionKind.PROOF,
+            title="Informal proof",
             body="Plain text",
             created_at=NOW,
         ),
@@ -112,7 +112,7 @@ def _signed_graph() -> tuple[ArtifactLedgerSnapshot, dict[str, ArtifactRef]]:
         ContributionRelation(
             from_contribution=refs["proof"],
             to_contribution=refs["plain"],
-            kind=RelationKind.CITES,
+            kind=RelationKind.FORMALIZES,
             created_at=NOW,
         ),
     )

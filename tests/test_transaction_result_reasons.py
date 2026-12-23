@@ -194,12 +194,12 @@ def test_relation_missing_grammar_authorship_and_cycle_reasons() -> None:
     committed_rel = _rel(artifact_ref(proof), artifact_ref(claim), RelationKind.PROVES)
     ledger_rel = _commit(ledger, committed_rel)
     rel_as_target = _validate(
-        _tx(_rel(artifact_ref(proof), artifact_ref(committed_rel), RelationKind.CITES)),
+        _tx(_rel(artifact_ref(proof), artifact_ref(committed_rel), RelationKind.ABOUT)),
         ledger_rel,
     )
     assert rel_as_target.code is TransactionCode.MISSING_REFERENCE
     assert rel_as_target.reason == (
-        f"relation 'cites' target {artifact_ref(committed_rel)} is a relation, not a contribution"
+        f"relation 'about' target {artifact_ref(committed_rel)} is a relation, not a contribution"
     )
 
     res_gram = _validate(
@@ -272,20 +272,20 @@ def test_lean_missing_and_endpoint_mismatch_reasons() -> None:
     assert res_missing_tgt.code is TransactionCode.MISSING_REFERENCE
     assert res_missing_tgt.reason == f"Lean target {missing_ref} not found"
 
-    cites_rel = _env(
+    about_rel = _env(
         ContributionRelation(
             from_contribution=artifact_ref(lean_claim),
             to_contribution=artifact_ref(lean_axiom),
-            kind=RelationKind.CITES,
+            kind=RelationKind.ABOUT,
             created_at=NOW,
         )
     )
-    ledger_with_rel = _commit(ledger, cites_rel)
-    res_rel_dep = _validate(_proof(deps=(artifact_ref(cites_rel),)), ledger_with_rel)
+    ledger_with_rel = _commit(ledger, about_rel)
+    res_rel_dep = _validate(_proof(deps=(artifact_ref(about_rel),)), ledger_with_rel)
     assert res_rel_dep.code is TransactionCode.MISSING_REFERENCE
     assert (
         res_rel_dep.reason
-        == f"Lean dependency {artifact_ref(cites_rel)} is a relation, not a contribution"
+        == f"Lean dependency {artifact_ref(about_rel)} is a relation, not a contribution"
     )
 
     res_role = _validate(_proof(deps=(artifact_ref(lean_claim),)), ledger)

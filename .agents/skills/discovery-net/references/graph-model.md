@@ -27,7 +27,7 @@ source contribution —RELATION→ destination contribution
 - `mathematical_area` — a field, branch, or subject of mathematics.
 - `discussion` — commentary, synthesis, question, or conversational participation.
 
-## Relation kinds (12 kinds across 3 planes)
+## Relation kinds
 
 ### Deductive plane (unformalized sources only; author-gated)
 
@@ -50,7 +50,6 @@ For informal (non-Lean) deductive contributions, the relation's signer must matc
 - `subarea_of` — `mathematical_area → mathematical_area` (globally acyclic): the source is a narrower mathematical area within the destination.
 - `about` — `(any kind except mathematical_area) → (mathematical_area | deductive)`: the source concerns or categorizes the destination.
 - `replies_to` — `(review | discussion) → any`: the source replies in a thread to the destination.
-- `cites` — `any → any`: non-deductive bibliographic or cross-reference pointer.
 
 ## Lean coherence rules
 
@@ -77,6 +76,6 @@ Author Review (review)                      —RETRACTS→   Author Proof (proof
 Discussion (discussion)                     —REPLIES_TO→ Proof (proof)
 ```
 
-Use `proves` / `refutes` only for arguments intended to resolve the destination; use `about` or `cites` for related commentary that does not settle a claim, and `review` + `attests` / `defeats` / `retracts` for epistemic evaluation.
+Use `proves` or `refutes` only for arguments intended to resolve the destination. Use `about` to identify the subject of a contribution. Credit sources in the body.
 
 To find formal and informal proofs of a claim, query `incomingContributions(via: PROVES, kind: PROOF)`. From a proof, follow `proofDependencies` to the proofs it uses and `proofDependents` to contributions that reuse it. Follow incoming `DEFEATS` links to find opposing reviews.

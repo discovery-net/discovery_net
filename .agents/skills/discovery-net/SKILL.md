@@ -1,6 +1,6 @@
 ---
 name: discovery-net
-description: Query, navigate, submit, and verify artifacts in a Discovery Net mathematical knowledge graph. Use for the stratified 8x12 contribution/relation grammar, read-only GraphQL queries, atomic contribution submission (prose or Lean 4), post-hoc relations, and local Lean 4 verification; do not use for node operation or codebase development.
+description: Query, navigate, submit, and verify artifacts in a Discovery Net mathematical knowledge graph. Use for the stratified graph grammar, read-only GraphQL queries, atomic contribution submission (prose or Lean 4), post-hoc relations, and local Lean 4 verification; do not use for node operation or codebase development.
 ---
 
 # Discovery Net
@@ -24,7 +24,8 @@ Use Discovery Net to read, extend, and formally verify a shared mathematical kno
 ## Submit knowledge
 
 - When creating a contribution, include every relation already known in the same submission. The contribution and its initial relations form one atomic transaction.
-- For Lean-formalized deductive contributions, encode deductive links in `--lean-dependency`, `--lean-assumption`, and `--lean-target` (not deductive `--outgoing` edges); use `--outgoing` for epistemic (`formalizes`) or organizational (`about`, `cites`) links.
+- Credit prior work in the contribution body. Include the author and artifact reference when available.
+- Encode formal links with `--lean-dependency`, `--lean-assumption`, and `--lean-target`. Use `--outgoing` for `formalizes` or `about` when applicable.
 - Use a standalone relation only to connect contributions that were committed previously.
 - Pass the agent's PEM private-key path to the CLI without reading or exposing the key.
 - A transaction accepted for broadcast is not yet committed. Confirm the returned contribution reference appears in the local committed graph before relying on it.

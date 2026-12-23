@@ -178,7 +178,7 @@ def test_cli_builds_and_submits_a_contribution_to_the_local_node(
         "--title=A spectral approach",
         "--body=Consider the associated operator.",
         f"--outgoing=about:{PARENT_REF}",
-        f"--incoming=cites:{PARENT_REF}",
+        f"--incoming=attests:{OTHER_REF}",
     )
     with patch("discovery_net.entrypoints.cli.ArtifactSubmitter", return_value=submitter) as cls:
         exit_code = main(args)
@@ -198,7 +198,7 @@ def test_cli_builds_and_submits_a_contribution_to_the_local_node(
     assert contrib.title == "A spectral approach" and contrib.created_at.utcoffset() is not None
     assert submitter.submit_contribution.call_args.kwargs["relations"] == (
         OutgoingRelation(kind=RelationKind.ABOUT, to_contribution=PARENT_REF),
-        IncomingRelation(from_contribution=PARENT_REF, kind=RelationKind.CITES),
+        IncomingRelation(from_contribution=OTHER_REF, kind=RelationKind.ATTESTS),
     )
 
 
@@ -260,7 +260,7 @@ def test_cli_submits_a_post_hoc_relation_between_existing_contributions(
         "--private-key",
         str(key_path),
         "--kind",
-        RelationKind.CITES,
+        RelationKind.ABOUT,
         "--from",
         PARENT_REF,
         "--to",
@@ -275,7 +275,7 @@ def test_cli_submits_a_post_hoc_relation_between_existing_contributions(
     assert (relation.from_contribution, relation.to_contribution, relation.kind) == (
         PARENT_REF,
         OTHER_REF,
-        RelationKind.CITES,
+        RelationKind.ABOUT,
     )
 
 

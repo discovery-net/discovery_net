@@ -98,7 +98,7 @@ def test_submitter_atomically_broadcasts_a_contribution_and_both_relation_direct
             ARTIFACT,
             relations=(
                 OutgoingRelation(kind=RelationKind.ABOUT, to_contribution=AREA_REF),
-                IncomingRelation(from_contribution=QUESTION_REF, kind=RelationKind.CITES),
+                IncomingRelation(from_contribution=QUESTION_REF, kind=RelationKind.ABOUT),
             ),
         )
 
@@ -123,7 +123,7 @@ def test_submitter_atomically_broadcasts_a_contribution_and_both_relation_direct
         ContributionRelation(
             from_contribution=QUESTION_REF,
             to_contribution=contribution_ref,
-            kind=RelationKind.CITES,
+            kind=RelationKind.ABOUT,
             created_at=ARTIFACT.created_at,
         )
     )
@@ -150,7 +150,7 @@ def test_submitter_broadcasts_a_post_hoc_relation_as_one_artifact_transaction() 
     relation = ContributionRelation(
         from_contribution=QUESTION_REF,
         to_contribution=AREA_REF,
-        kind=RelationKind.CITES,
+        kind=RelationKind.ABOUT,
         created_at=ARTIFACT.created_at,
     )
     with (

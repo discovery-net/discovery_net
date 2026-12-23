@@ -92,7 +92,7 @@ Remember `ContributionKind` ↔ `LeanRole` coherence:
 - `--kind proof` ↔ `--lean-role proof` (`--lean-target` must reference a `claim`, never an `axiom`)
 - `--kind counterexample` ↔ `--lean-role refutation`
 
-Encode deductive links with `--lean-dependency`, `--lean-assumption`, and `--lean-target` rather than deductive `--outgoing` edges; you may still attach epistemic (`formalizes`) or organizational (`about`, `cites`) edges atomically.
+Use `--body` to credit prior work. Encode formal links with `--lean-dependency`, `--lean-assumption`, and `--lean-target`. You can attach `formalizes` and `about` edges in the same transaction.
 
 ```bash
 discovery-net submit contribution \

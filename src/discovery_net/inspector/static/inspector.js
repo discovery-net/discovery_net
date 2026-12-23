@@ -26,7 +26,6 @@
     ["assumes", 4],
     ["uses_context", 5],
     ["depends_on", 5],
-    ["cites", 6],
   ]);
   const state = {
     currentView: "feed",

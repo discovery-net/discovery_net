@@ -192,7 +192,7 @@ def test_accepts_a_post_hoc_relation_between_committed_contributions() -> None:
     relation = ContributionRelation(
         from_contribution=artifact_ref(source.envelopes[0]),
         to_contribution=artifact_ref(target.envelopes[0]),
-        kind=RelationKind.CITES,
+        kind=RelationKind.ABOUT,
         created_at=CREATED_AT,
     )
 
@@ -265,7 +265,7 @@ def test_rejects_the_whole_transaction_when_a_relation_endpoint_is_missing() -> 
         ContributionRelation(
             from_contribution=artifact_ref(source_envelope),
             to_contribution=missing_target,
-            kind=RelationKind.CITES,
+            kind=RelationKind.ABOUT,
             created_at=CREATED_AT,
         )
     )
@@ -287,7 +287,7 @@ def test_relation_endpoints_must_be_contributions_not_other_relation_artifacts()
             ContributionRelation(
                 from_contribution=artifact_ref(source.envelopes[0]),
                 to_contribution=artifact_ref(target.envelopes[0]),
-                kind=RelationKind.CITES,
+                kind=RelationKind.ABOUT,
                 created_at=CREATED_AT,
             ),
         )

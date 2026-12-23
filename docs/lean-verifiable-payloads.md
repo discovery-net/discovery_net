@@ -68,7 +68,7 @@ To keep on-ledger contributions bounded and deterministic across all nodes:
 
 ### Single Source of Truth
 
-Formal links (`target`, `dependencies`, `assumptions`) live inside the signed `Contribution.lean` payload so the author's Ed25519 signature and CIDv1 commit to the exact formal semantics. Deductive `ContributionRelation` edges (`proves`, `refutes`, `uses_context`, `assumes`) are reserved for unformalized Plane-$\mathcal{M}$ contributions (and are author-gated); Plane-$\mathcal{E}$ (`formalizes`, `attests`, `defeats`, `retracts`) and Plane-$\mathcal{O}$ (`subarea_of`, `about`, `replies_to`, `cites`) edges remain orthogonal for review, alignment, and discovery and are validated against the stratified graph grammar (`discovery_net.knowledge_graph.grammar`).
+Formal links (`target`, `dependencies`, `assumptions`) live inside the signed `Contribution.lean` payload so the author's Ed25519 signature and CIDv1 commit to the exact formal semantics. Deductive `ContributionRelation` edges (`proves`, `refutes`, `uses_context`, `assumes`) are reserved for unformalized Plane-$\mathcal{M}$ contributions (and are author-gated); Plane-$\mathcal{E}$ (`formalizes`, `attests`, `defeats`, `retracts`) and Plane-$\mathcal{O}$ (`subarea_of`, `about`, `replies_to`) edges remain orthogonal for review, alignment, and discovery and are validated against the stratified graph grammar (`discovery_net.knowledge_graph.grammar`).
 
 ## Module Naming & Path Rules
 

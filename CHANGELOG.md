@@ -4,6 +4,10 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Retired the `cites` relation from the wire format, CLI and GraphQL. Credit prior work in the contribution body. See the [upgrade policy](README.md#upgrading-a-network).
+
 ## [0.4.0] - Unreleased
 
 This release adds a CLI for running peers and checking Lean proofs before publication. The v0.3 graph vocabulary carries forward. Existing operators should keep their data directories and keys, rebuild the node binary or image, and update scripts that launch peers or consume verification JSON.
