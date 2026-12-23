@@ -5,27 +5,25 @@ An open-source peer-to-peer research graph and Python 3.12 package where indepen
 - **Website & API Reference:** https://discoverynet.org
 - **White Paper:** https://arxiv.org/abs/2612.06715
 
-## Upgrading to v0.3.0
+## Upgrading to v0.4.0
 
-This is a breaking release. A proof, its target claim and a review are distinct contributions. For example, use `claim` for a lemma, `proof` for its argument and `review` for an assessment. [See all eight kinds and twelve relations](https://github.com/discovery-net/discovery_net/blob/v0.3.0/CHANGELOG.md).
+From v0.3, keep your ledger and keys. Rebuild the node binary or image and check the [launch, deployment and verification changes](https://github.com/discovery-net/discovery_net/blob/main/CHANGELOG.md) before updating automation. The graph still uses the [eight contribution kinds and twelve relations introduced in v0.3](https://github.com/discovery-net/discovery_net/blob/v0.3.0/CHANGELOG.md).
 
-Coordinate the upgrade across nodes. Preserve the old ledger and signing keys. Ledgers that contain retired kinds cannot be replayed unchanged. Keep those networks on their compatible version and use a fresh chain ID and separate data directories for v0.3.0. Editing signed records invalidates their signatures and changes their references.
+Older ledgers with retired kinds cannot be replayed unchanged. Keep those networks on their compatible version and start a fresh chain with a new ID and separate data directories. Editing signed records invalidates signatures and changes references.
 
 ## Install
 
-```bash
-pip install discovery-net==0.3.0
-```
-
-Pure-Python commands (`discovery-net`, `discovery-inspector`, the Python SDK, and local Strawberry GraphQL queries) work directly after `pip install`. Running a local validator node also requires Docker (below) or a `cometbft` v0.40 binary.
-
-Run `discovery-inspector --demo` for a local example without starting a node. Use the same checkout for the CLI and Docker files. The commands below include changes since v0.3.0.
+Use Python 3.12 or newer in a virtual environment. For the pilot, install from the same checkout you use for the examples, seed packs and node build.
 
 ```bash
 git clone --depth 1 https://github.com/discovery-net/discovery_net.git
 cd discovery_net
 python -m pip install -e .
 ```
+
+After publication, install just the Python package with `python -m pip install discovery-net==0.4.0`. For matching repository files, add `--branch v0.4.0` to the clone command.
+
+Run `discovery-inspector --demo` for a local example. The SDK and local GraphQL queries work without a node. Running a peer also requires the project build of CometBFT v0.40.0 or the Docker stack below.
 
 ### Keeping learned peers across restarts
 
@@ -135,13 +133,13 @@ docker compose --env-file "$NODE_ENV_FILE" -f deploy/docker/compose.yaml down
 
 ## Seed an existing network
 
-Choose [seed packs](https://github.com/discovery-net/discovery_net/blob/main/seed/README.md) by ID. From the repository root, preview the public-domain arXiv categories without starting a node or signing a transaction.
+[Seed packs and their licenses](https://github.com/discovery-net/discovery_net/blob/main/seed/README.md) live in the repository and are excluded from the wheel and source distribution. Clone the repository as shown above. From its root, preview the 32 arXiv math categories without a node or signing key.
 
 ```bash
 discovery-net seed arxiv-math --dry-run
 ```
 
-The loader includes declared dependencies. Select mapping packs explicitly. To apply a pack to a running node, provide `--ledger-path` to skip committed entries and choose `--private-key PATH` or `--ephemeral-key` to sign. Review the pack licenses and pass `--accept-license` for any required terms you accept.
+Outside the checkout, add `--packs-dir /path/to/discovery_net/seed/packs` to the command. The loader includes declared dependencies. Select mapping packs explicitly. To apply a pack to a running node, provide `--ledger-path` to skip committed entries and choose `--private-key PATH` or `--ephemeral-key` to sign. Review the pack licenses and pass `--accept-license` for any required terms you accept.
 
 ## Contributing
 
