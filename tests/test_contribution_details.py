@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from discovery_net.entrypoints.graphql import GraphQLQueryExecutor
 from discovery_net.indexing import KnowledgeGraphIndex
 from discovery_net.inspector import InspectorService
-from discovery_net.inspector.models import NodeObservation
+from discovery_net.inspector.models import InspectorKnowledgeGraph, NodeObservation
 from discovery_net.inspector.seed import SeedArtifactLedgerReader, SeedNodeObservationSource
 from discovery_net.inspector.server import InspectorServer
 from discovery_net.knowledge_graph import (
@@ -203,7 +203,7 @@ def test_graphql_projects_signed_files_and_lean_links_separately_from_relations(
     }
 
 
-def test_inspector_serves_signed_files_and_lean_links_only_on_detail_requests() -> None:
+def test_inspector_serves_signed_files_and_full_lean_spec_only_on_detail_requests() -> None:
     snapshot, refs = _signed_graph()
     with InspectorServer(
         service=_inspector(snapshot), listen_host="127.0.0.1", listen_port=0
@@ -239,3 +239,41 @@ def test_inspector_serves_signed_files_and_lean_links_only_on_detail_requests() 
     }
     for item in [*graph["contributions"], *feed["transactions"][0]["contributions"]]:
         assert "files" not in item and "lean" not in item
+
+
+def test_inspector_graph_update_includes_both_links_declared_by_a_new_proof() -> None:
+    snapshot, refs = _signed_graph()
+    source = SourceFile(
+        path="Reuse.lean", content="import Example.Proof\ntheorem reuse : n = 1 := proofOfOne\n"
+    )
+    proof = Contribution(
+        kind=ContributionKind.PROOF,
+        title="Reuse the earlier proof",
+        body="",
+        created_at=NOW,
+        files=(source,),
+        lean=LeanSpec(
+            toolchain=TOOLCHAIN,
+            role=LeanRole.PROOF,
+            entrypoint=source.path,
+            declaration="reuse",
+            target=refs["target"],
+            dependencies=(refs["proof"],),
+        ),
+    )
+    signer = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    envelope = sign_artifact(chain_id=CHAIN_ID, artifact=proof, private_key=signer)
+    transaction = sign_transaction(envelopes=(envelope,), private_key=signer)
+    entry = ArtifactLedgerEntry(transaction=transaction, height=2, transaction_index=0)
+    service = _inspector(ArtifactLedgerSnapshot(height=2, entries=(*snapshot.entries, entry)))
+
+    update = service.knowledge_graph(after_height=snapshot.height)
+    (summary,) = InspectorKnowledgeGraph.model_validate_json(update.model_dump_json()).contributions
+    assert summary == service.knowledge_graph().contributions[-1]
+    assert [(link.kind, link.to_contribution) for link in summary.lean_links] == [
+        ("proves", refs["target"]),
+        ("depends_on", refs["proof"]),
+    ]
+    assert all(link.origin_ref == artifact_ref(envelope) for link in summary.lean_links)
+    assert update.relations == ()
+    assert service.feed_page().transactions[0].relations == ()
