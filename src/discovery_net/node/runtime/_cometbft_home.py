@@ -115,10 +115,8 @@ def _require_complete_home(home: Path) -> None:
 
 
 def _require_unstarted_home(home: Path) -> None:
-    data_paths = tuple(
-        sorted(path.relative_to(home / "data") for path in (home / "data").rglob("*"))
-    )
-    if data_paths != (Path("priv_validator_state.json"),):
+    data = home / "data"
+    if set(data.iterdir()) != {data / "priv_validator_state.json"}:
         raise ValueError("CometBFT home has already created runtime state")
 
 
