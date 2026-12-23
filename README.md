@@ -65,7 +65,9 @@ discovery-net start --home run/bob
 
 `status` reports `unbound` before genesis installation, `stopped` after installation with no active owner, or `running` with a live RPC snapshot. For a running peer, check `peer_count`, `height` and `catching_up`. If Bob stays at height zero with no connections, compare `disconnected_peers` with Alice's node ID and listen address. Stop Bob and use `start --home run/bob --peer ID@HOST:PORT` to correct the address. A solo validator can advance with zero peers.
 
-Use Ctrl+C in each foreground terminal or `discovery-net stop --home PATH` for graceful shutdown. Each quick command requires a fresh home. If a genesis check fails after initialization, correct the trusted inputs with `install-genesis`, then run `start` with the desired peer and ports.
+Use Ctrl+C in each foreground terminal or `discovery-net stop --home PATH` for graceful shutdown. Each quick command requires a fresh home.
+
+If `quick-join` rejects genesis, correct the trusted inputs and retry the same command. Once it prints a node ID, the keys and trusted genesis are installed. If launch fails, use `discovery-net start --home run/bob` with the corrected `--peer` and network flags. Keep the existing home.
 
 RPC and ABCI stay on loopback. To accept connections from another host, use a reachable `--p2p-listen HOST:PORT` and `--p2p-advertise HOST:PORT`. Exchange only public genesis information and P2P addresses. Repeat `--peer ID@HOST:PORT` to replace the saved peer list.
 

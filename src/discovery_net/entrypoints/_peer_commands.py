@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
+import sys
 from pathlib import Path
 
-from discovery_net.entrypoints._formation import create_chain, initialize_peer, install_genesis
+from discovery_net.entrypoints._formation import (
+    create_chain,
+    initialize_peer,
+    install_genesis,
+    staged_peer,
+)
 from discovery_net.entrypoints._lifecycle import live_status, peer_is_running, run_peer, stop_peer
 from discovery_net.entrypoints._peer import Network, Peer
 from discovery_net.node.runtime import Endpoint, GenesisTrustAnchor, PeerAddress
@@ -15,21 +22,12 @@ from discovery_net.node.runtime.peer_address import require_distinct_peers
 
 def run_peer_command(arguments: argparse.Namespace) -> int:
     """Convert CLI flags at the boundary and compose the same typed peer operations."""
-    if arguments.command in ("start", "quick-start", "quick-join"):
-        home: Path = arguments.home
-        binary: Path = arguments.cometbft_binary
-        network = _network(arguments)
-        match arguments.command:
-            case "quick-start":
-                _quick_start(home, chain_id=arguments.chain_id, binary=binary)
-            case "quick-join":
-                _quick_join(home, genesis=arguments.genesis, trust=_trust(arguments), binary=binary)
-        return run_peer(home, network=network, binary=binary)
-
     result: dict[str, object]
     match arguments.command:
+        case "start" | "quick-start" | "quick-join":
+            return _run_foreground(arguments)
         case "init-peer":
-            home = arguments.home
+            home: Path = arguments.home
             validator: bool = arguments.validator
             node_id = initialize_peer(home, validator=validator, binary=arguments.cometbft_binary)
             result = {"home": str(home), "node_id": node_id}
@@ -99,6 +97,24 @@ def _status(home: Path) -> dict[str, object]:
     }
 
 
+def _run_foreground(arguments: argparse.Namespace) -> int:
+    home: Path = arguments.home
+    binary: Path = arguments.cometbft_binary
+    network = _network(arguments)
+    match arguments.command:
+        case "quick-start":
+            _quick_start(home, chain_id=arguments.chain_id, binary=binary)
+        case "quick-join":
+            return _quick_join(
+                home,
+                genesis=arguments.genesis,
+                trust=_trust(arguments),
+                network=network,
+                binary=binary,
+            )
+    return run_peer(home, network=network, binary=binary)
+
+
 def _quick_start(home: Path, *, chain_id: str, binary: Path) -> None:
     node_id = initialize_peer(home, validator=True, binary=binary)
     genesis = home / "genesis.json"
@@ -109,10 +125,24 @@ def _quick_start(home: Path, *, chain_id: str, binary: Path) -> None:
     print(json.dumps({"node_id": node_id, **_chain_details(genesis, trust)}), flush=True)
 
 
-def _quick_join(home: Path, *, genesis: Path, trust: GenesisTrustAnchor, binary: Path) -> None:
-    node_id = initialize_peer(home, validator=False, binary=binary)
-    install_genesis(home, genesis=genesis, trust=trust)
+def _quick_join(
+    home: Path, *, genesis: Path, trust: GenesisTrustAnchor, network: Network, binary: Path
+) -> int:
+    with staged_peer(home, validator=False, binary=binary) as (staging, node_id):
+        install_genesis(staging, genesis=genesis, trust=trust)
     print(json.dumps({"node_id": node_id, "chain_id": trust.expected_chain_id}), flush=True)
+    result = 1
+    try:
+        result = run_peer(home, network=network, binary=binary)
+        return result
+    finally:
+        if result:
+            print(
+                "Genesis installed. Resume with "
+                f"discovery-net start --home {shlex.quote(str(home))} "
+                "with corrected --peer and network flags. Repeat --cometbft-binary if used.",
+                file=sys.stderr,
+            )
 
 
 def _network(arguments: argparse.Namespace) -> Network:

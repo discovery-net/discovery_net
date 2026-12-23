@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import fcntl
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,10 +28,17 @@ from discovery_net.node.runtime import (
 
 
 def initialize_peer(home: Path, *, validator: bool, binary: Path) -> str:
-    """Publish a fresh peer directory and return its public P2P node ID.
+    """Publish a fresh peer directory and return its public P2P node ID."""
+    with staged_peer(home, validator=validator, binary=binary) as (_, node_id):
+        return node_id
 
-    Build in a private sibling directory so interrupted initialization never
-    leaves a partially usable home. Existing peer directories are preserved.
+
+@contextmanager
+def staged_peer(home: Path, *, validator: bool, binary: Path) -> Iterator[tuple[Path, str]]:
+    """Yield the private staging directory and node ID before publishing the home.
+
+    A caller can install genesis here. Only a successful exit makes the new
+    peer visible at the requested path.
     """
     if home.exists() or home.is_symlink():
         raise FileExistsError(f"peer home already exists: {home}")
@@ -44,8 +53,8 @@ def initialize_peer(home: Path, *, validator: bool, binary: Path) -> str:
             (staging / "validator.json").write_text(descriptor.model_dump_json(indent=2))
         SQLiteArtifactLedgerStore(path=staging / "artifact-ledger.sqlite")
         peer.save(staging)
+        yield staging, peer.node_id
         staging.rename(home)
-    return peer.node_id
 
 
 def create_chain(
