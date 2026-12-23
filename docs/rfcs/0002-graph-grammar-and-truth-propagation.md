@@ -1,7 +1,6 @@
 # RFC 0002: Stratified Graph Grammar, AND-OR Hypergraph Topology, and Truth Propagation
 
 - **Status:** Draft (Request for Comments)
-- **Amendment:** [RFC 0005](0005-organizational-grammar.md) revises the organizational vocabulary.
 - **Author:** Njall Skarphedinsson
 - **Date:** 2026-12-14
 - **Companion Analysis:** [Mathematical & Graph-Theoretic Analysis (PDF)](./0002-graph-grammar-and-truth-propagation/analysis.pdf) ([LaTeX source](./0002-graph-grammar-and-truth-propagation/analysis.tex))
@@ -31,7 +30,7 @@ This RFC defines the minimal stratified grammar, hypergraph topology, and linear
 
 ### Goals
 
-- **Strict object/meta/organizational isolation:** Enforce typed edge validation so organizational and discussion nodes can never enter deductive premises.
+- **Strict object/meta/organizational isolation:** Enforce typed edge validation so organizational nodes can never enter deductive premises.
 - **Exact formal–informal soundness firewall:** Preserve Lean 4 kernel certainty (`v0.2.0` `LeanVerifier`) alongside unformalized conjectures and peer-reviewed prose with zero cross-tier soundness leakage.
 - **Linear-time, append-only status propagation:** Evaluate global claim status in $O(|V| + |E|)$ time and incremental updates (proofs, bridges, refutations, defeaters) in $O(|E(C_{\mathrm{aff}}(u))|)$ time via Delete-and-Rederive (DRed), handling diamonds and equivalence cycles cleanly.
 - **Clean migration path from `v0.2.0`:** Show both how to enforce these typing rules immediately over the existing 21 `ContributionKind`s / 22 `RelationKind`s and how to simplify the core schema in a future protocol revision.
@@ -61,7 +60,7 @@ $$V \;=\; \mathcal{M} \;\sqcup\; \mathcal{E} \;\sqcup\; \mathcal{O}$$
 
 1. **Object-Language Plane ($\mathcal{M} = \mathcal{M}_{\mathrm{Def}} \sqcup \mathcal{M}_{\mathrm{Ax}} \sqcup \mathcal{M}_{\mathrm{Prop}} \sqcup \mathcal{M}_{\mathrm{Wit}}^\pm$):** Truth-bearing mathematical objects only—conservative *definitions* (`Def`), non-conservative *axioms* (`Ax`), propositional *claims* (`Claim`), and positive/negative *witnesses* (`Wit+` proofs and `Wit-` counterexamples).
 2. **Epistemic / Meta Plane ($\mathcal{E}$):** Second-order judgments about $\mathcal{M}$ (`review`, `review_assignment`, `objection`, `retraction`, `erratum`, `reproduction`) and `formalizes` alignment edges.
-3. **Organizational / Discourse Plane ($\mathcal{O}$):** Taxonomic areas and human conversation (`mathematical_area`, `discussion`, `summary`, `question`).
+3. **Organizational Plane ($\mathcal{O}$):** Taxonomic areas (`mathematical_area`).
 
 ### Theorem 1 (Stratified Non-Interference)
 
@@ -87,12 +86,19 @@ Meta / Epistemic edges (plane E):
   defeats      : E    -> Wit_R | E       (objection, retraction, erratum on informal tier)
   attests      : E    -> Wit | Claim     (review, verifies, reproduces, endorses)
 
-Organizational / Discourse edges (plane O):
+Organizational edges (plane O):
   subarea_of   : Area -> Area            (taxonomic DAG)
   about        : V    -> Area | M        (indexing)
-  replies_to   : V    -> V               (discourse multigraph; cycles benign)
-  cites        : V    -> V               (bibliographic; cycles benign)
+  replies_to   : Review -> V             (response without a verdict)
 ```
+
+### Organizational grammar update
+
+Retire `cites` ([#228](https://github.com/discovery-net/discovery_net/issues/228)). Credit authors and sources in the signed body. Lean proofs still declare dependencies in `LeanSpec`.
+
+Retire `discussion` ([#229](https://github.com/discovery-net/discovery_net/issues/229)). Keep coordination and conversation off-chain. Publish open propositions as claims. Only a review may use `replies_to` to identify the contribution it addresses.
+
+A retired kind invalidates the whole transaction, including bundled edges. Validators must upgrade together. Replay affected ledgers with the original software and data. Use a fresh chain ID and separate data directories for the new grammar. Rewriting signed history invalidates signatures and changes artifact references.
 
 ### Axiom Footprints & Conservativity
 
@@ -104,11 +110,11 @@ mirroring Lean's `#print axioms`, so any query layer immediately surfaces whethe
 
 ---
 
-## 4. Audit of Discovery Net's Current Enums (21 Kinds, 22 Relations)
+## 4. Historical Enum Audit (21 Kinds, 22 Relations)
 
 Mapping `src/discovery_net/knowledge_graph/enums.py` onto the stratified grammar exposes five concrete schema issues:
 
-| Mathematical Sort | Current `ContributionKind`s (21) | Valid `RelationKind`s (22) | Audit Findings & Recommended Fix |
+| Mathematical Sort | Original `ContributionKind`s (21) | Valid `RelationKind`s (22) | Audit Findings & Recommended Fix |
 | :--- | :--- | :--- | :--- |
 | **$\mathcal{M}_{\mathrm{Def}}, \mathcal{M}_{\mathrm{Ax}}$ (`Context`)** | `definition`, `axiom` | `uses_context` ($\mathcal{M} \to \mathrm{Def}$), `assumes` ($\mathrm{Wit} \to \mathrm{Ax}$) | Split overloaded `depends_on` into definitional `uses_context` vs. logical `assumes`; track `Ax(w)` footprints explicitly. |
 | **$\mathcal{M}_{\mathrm{Prop}}$ (`Claim`)** | `conjecture`, `lemma`, `theorem`, `corollary`, `problem_statement`*, `finding`* | Incoming `proves`, `refutes`; outgoing `uses_context` | Immutable CIDs cannot mutate `kind`; treat `conjecture`/`lemma`/`theorem`/`corollary` as optional display tags on one logical `Claim` sort whose truth status is derived. |

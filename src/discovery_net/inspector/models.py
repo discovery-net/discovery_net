@@ -16,6 +16,7 @@ from pydantic import (
     field_validator,
 )
 
+from discovery_net.indexing import IndexedLink
 from discovery_net.knowledge_graph import (
     ContributionKind,
     LeanRole,
@@ -142,6 +143,7 @@ class InspectorContributionSummary(_InspectorModel):
     artifact_ref: StrictStr
     kind: ContributionKind
     lean_role: LeanRole | None = None
+    lean_links: tuple[IndexedLink, ...] = Field(default=(), exclude_if=lambda links: not links)
     title: StrictStr
     created_at: AwareDatetime
     height: PositiveInt

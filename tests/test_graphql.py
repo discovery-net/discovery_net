@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -11,7 +11,10 @@ from discovery_net.knowledge_graph import (
     Contribution,
     ContributionKind,
     ContributionRelation,
+    LeanRole,
+    LeanSpec,
     RelationKind,
+    SourceFile,
 )
 from discovery_net.node import ArtifactLedgerEntry, ArtifactLedgerSnapshot
 from discovery_net.query import KnowledgeGraphQueries
@@ -108,6 +111,40 @@ def test_graphql_composes_filtered_search_and_nested_graph_traversal() -> None:
                 ],
             }
         ],
+    }
+
+
+def test_graphql_finds_both_proofs_and_traverses_lean_reuse_in_both_directions() -> None:
+    graph = _proof_graph()
+    refs = graph.references
+    result = graph.graphql.execute(
+        """
+        query Proofs($claim: ID!, $via: RelationKind!) {
+          artifact(ref: $claim) {
+            ... on Contribution {
+              incomingRelations(kind: $via) { artifactRef }
+              proofs: incomingContributions(via: $via, kind: PROOF) {
+                artifactRef
+                targets: outgoingContributions(via: $via) { artifactRef }
+                proofDependencies { artifactRef proofDependents { artifactRef } }
+              }
+            }
+          }
+        }
+        """,
+        variables={"claim": refs["target"], "via": "PROVES"},
+    )
+    assert result.errors == ()
+    target = [{"artifactRef": refs["target"]}]
+    lemma = {"artifactRef": refs["lemma"], "proofDependents": [{"artifactRef": refs["proof"]}]}
+    assert result.data == {
+        "artifact": {
+            "incomingRelations": [{"artifactRef": refs["relation"]}],
+            "proofs": [
+                {"artifactRef": refs["proof"], "targets": target, "proofDependencies": [lemma]},
+                {"artifactRef": refs["informal"], "targets": target, "proofDependencies": []},
+            ],
+        }
     }
 
 
@@ -256,6 +293,46 @@ def _graph_fixture() -> _GraphFixture:
     return _GraphFixture(
         graphql=GraphQLQueryExecutor(queries=KnowledgeGraphQueries(index=index)),
         references=references,
+    )
+
+
+def _proof_graph() -> _GraphFixture:
+    entries: list[ArtifactLedgerEntry] = []
+    toolchain = "leanprover/lean4:v4.36.0"
+
+    def formal(kind: ContributionKind, spec: LeanSpec, source: str) -> ArtifactRef:
+        file = SourceFile(path=spec.entrypoint, content=source)
+        return _append(
+            entries, replace(_contribution(kind, spec.entrypoint), lean=spec, files=(file,))
+        )
+
+    target = formal(
+        ContributionKind.CLAIM,
+        LeanSpec(
+            toolchain=toolchain, role=LeanRole.STATEMENT, entrypoint="C.lean", declaration="c"
+        ),
+        "theorem c : True := by sorry",
+    )
+    lemma_spec = LeanSpec(
+        toolchain=toolchain, role=LeanRole.PROOF, entrypoint="Q.lean", declaration="q"
+    )
+    lemma = formal(ContributionKind.PROOF, lemma_spec, "theorem q : True := trivial")
+    proof = formal(
+        ContributionKind.PROOF,
+        replace(
+            lemma_spec, entrypoint="P.lean", declaration="p", target=target, dependencies=(lemma,)
+        ),
+        "import Q\ntheorem p : True := q",
+    )
+    informal = _append(entries, _contribution(ContributionKind.PROOF, "Informal proof"))
+    relation = _append(entries, _relation(informal, target, RelationKind.PROVES))
+    index = KnowledgeGraphIndex()
+    index.refresh(ArtifactLedgerSnapshot(height=1, entries=tuple(entries)))
+    return _GraphFixture(
+        graphql=GraphQLQueryExecutor(queries=KnowledgeGraphQueries(index=index)),
+        references=dict(
+            target=target, lemma=lemma, proof=proof, informal=informal, relation=relation
+        ),
     )
 
 
