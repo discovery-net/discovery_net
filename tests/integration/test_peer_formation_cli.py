@@ -2,6 +2,10 @@
 
 import hashlib
 import json
+import shlex
+import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -67,3 +71,37 @@ def test_install_retry_reverifies_genesis_without_replacing_peer_record(
     genesis.write_bytes(genesis.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="SHA-256"):
         install_genesis(home, genesis=genesis, trust=trust)
+
+
+def test_quick_join_retries_bad_genesis_and_preserves_home_on_launch_failure(
+    tmp_path: Path, cometbft_binary: Path
+) -> None:
+    alice, bob = tmp_path / "alice", tmp_path / "bob"
+    node_id = initialize_peer(alice, validator=True, binary=cometbft_binary)
+    genesis = tmp_path / "genesis.json"
+    trust = create_chain(
+        genesis, chain_id="pilot", validators=(alice / "validator.json",), binary=cometbft_binary
+    )
+    follower = ("--home", str(bob), "--cometbft-binary", str(cometbft_binary))
+    source = ("--chain-id", "pilot", "--peer", f"{node_id}@127.0.0.1:26656")
+    join = ("quick-join", *follower, *source, "--genesis", str(genesis), "--sha256")
+    assert main((*join, "0" * 64)) == 1
+    assert not bob.exists()
+
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        launch = (*join, trust.expected_sha256, "--rpc-port", str(occupied.getsockname()[1]))
+        failed = subprocess.run(
+            (sys.executable, "-m", "discovery_net.entrypoints.cli", *launch),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    assert failed.returncode == 1
+    assert f"discovery-net start --home {shlex.quote(str(bob))}" in failed.stderr
+    peer = Peer.load(bob)
+    assert peer.trust == trust
+    assert peer.node_id == json.loads(failed.stdout.splitlines()[0])["node_id"]
+    assert main((*join, trust.expected_sha256)) == 1
+    assert Peer.load(bob) == peer
