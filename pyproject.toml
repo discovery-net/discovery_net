@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "discovery-net"
-version = "0.3.0"
+version = "0.4.0"
 description = "Open protocol, CLI, node, and Python SDK for signed, cumulative mathematical research ledgers."
 readme = "README.md"
 requires-python = ">=3.12"

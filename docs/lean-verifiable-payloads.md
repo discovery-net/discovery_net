@@ -1,6 +1,6 @@
-# Verifiable Lean 4 Payloads ("Lean in, Lean out") — v0.3.0
+# Verifiable Lean 4 Payloads ("Lean in, Lean out") — v0.4.0
 
-This document specifies Discovery Net `v0.3.0`'s structured `Contribution` payload, deterministic consensus validation rules, and off-consensus anti-spoofing Lean 4 verification contract.
+Discovery Net `v0.4.0` retains the `v0.3.0` contribution schema. This guide covers signed payloads, deterministic consensus validation and local Lean 4 verification.
 
 ## Goals & Non-Goals
 
