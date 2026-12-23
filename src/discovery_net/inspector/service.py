@@ -248,7 +248,7 @@ def _knowledge_graph_view(
         )
     return InspectorKnowledgeGraph(
         indexed_height=index.indexed_height,
-        contributions=tuple(_contribution_summary(indexed) for indexed in contributions),
+        contributions=tuple(_contribution_summary(index, indexed) for indexed in contributions),
         relations=tuple(_relation_summary(indexed) for indexed in relations),
     )
 
@@ -304,12 +304,19 @@ def _feed_transaction(
     )
 
 
-def _contribution_summary(indexed: IndexedArtifact) -> InspectorContributionSummary:
+def _contribution_summary(
+    index: KnowledgeGraphIndex, indexed: IndexedArtifact
+) -> InspectorContributionSummary:
     artifact = indexed.contribution_detail
     return InspectorContributionSummary(
         artifact_ref=indexed.artifact_ref,
         kind=artifact.kind,
         lean_role=artifact.lean.role if artifact.lean is not None else None,
+        lean_links=tuple(
+            link
+            for link in index.outgoing_links(indexed.artifact_ref)
+            if link.origin_ref == indexed.artifact_ref
+        ),
         title=artifact.title,
         created_at=artifact.created_at,
         height=indexed.ledger_entry.height,
