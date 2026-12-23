@@ -38,6 +38,8 @@ def test_form_chain_and_bind_both_roles(
     assert main((*install, "0" * 64, "--home", str(bob))) == 1
     assert "SHA-256" in capsys.readouterr().err
     assert Peer.load(bob).trust is None
+    assert main(("status", "--home", str(bob))) == 0
+    assert json.loads(capsys.readouterr().out) == {"state": "unbound"}
 
     for home in (alice, bob):
         assert main((*install, digest, "--home", str(home))) == 0

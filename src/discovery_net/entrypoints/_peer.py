@@ -14,10 +14,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Self
 
-from pydantic import AfterValidator, BaseModel
+from pydantic import AfterValidator, BaseModel, Field
 
-from discovery_net.node.runtime import GenesisTrustAnchor, replace_file
+from discovery_net.node.runtime import Endpoint, GenesisTrustAnchor, PeerAddress, replace_file
 from discovery_net.node.runtime.peer_address import normalize_node_id
+
+
+class Network(BaseModel, extra="forbid", frozen=True):
+    """Network choices for one peer. Unspecified CLI flags retain their saved values."""
+
+    rpc_port: int = Field(default=26657, ge=1, le=65535)
+    p2p_listen: Endpoint = Endpoint(host="127.0.0.1", port=26656)
+    p2p_advertised: Endpoint | None = None
+    peers: tuple[PeerAddress, ...] = ()
 
 
 class Peer(BaseModel, extra="forbid", strict=True, frozen=True, hide_input_in_errors=True):
@@ -26,6 +35,7 @@ class Peer(BaseModel, extra="forbid", strict=True, frozen=True, hide_input_in_er
     node_id: Annotated[str, AfterValidator(normalize_node_id)]
     validator: bool
     trust: GenesisTrustAnchor | None = None
+    network: Network = Network()
 
     @classmethod
     def load(cls, home: Path) -> Self:
@@ -34,6 +44,17 @@ class Peer(BaseModel, extra="forbid", strict=True, frozen=True, hide_input_in_er
             return cls.model_validate_json((home / "peer.json").read_bytes())
         except FileNotFoundError as error:
             raise ValueError(f"peer is not initialized: {home}") from error
+
+    def for_launch(self, home: Path, overrides: Network) -> Self:
+        """Check local prerequisites and combine saved settings with explicit flags."""
+        if not (home / "artifact-ledger.sqlite").is_file():
+            raise ValueError(f"peer ledger is missing: {home}")
+        if not (home / "cometbft/config/genesis.json").is_file():
+            raise ValueError(f"installed genesis is missing: {home}")
+        network = Network.model_validate(
+            self.network.model_dump() | overrides.model_dump(exclude_unset=True)
+        )
+        return self.model_copy(update={"network": network})
 
     def save(self, home: Path) -> None:
         """Publish a complete peer record in the private home directory."""
