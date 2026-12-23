@@ -765,6 +765,23 @@ def test_cli_checker_cache_is_independent_of_proof_store(
 
 
 @requires_lean_436
+def test_cli_verify_draft_ignores_import_after_bare_cr_in_line_comment(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "proof.lean"
+    source.write_bytes(b"-- note\rimport Missing\ntheorem result : True := trivial\n")
+    args = (
+        "verify-draft",
+        f"--lean-binary={_LEAN_436_BIN}",
+        f"--file=Demo/Proof.lean={source}",
+        "--lean-declaration=result",
+        "--require-verified",
+    )
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "verified"
+
+
+@requires_lean_436
 def test_cli_verify_draft_checks_the_exact_claim_without_changing_the_ledger(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
