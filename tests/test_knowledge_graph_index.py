@@ -188,11 +188,11 @@ def test_lean_proof_and_signed_relation_share_traversal_but_keep_their_origins()
 
     proves, assumes = index.outgoing_links(_ref(proof))
     assert proves.kind is RelationKind.PROVES
-    assert proves.origin is index.get(_ref(proof))
+    assert proves.origin_ref == _ref(proof)
     assert assumes.kind is RelationKind.ASSUMES
     assert index.incoming_links(_ref(premise)) == (assumes,)
     signed, derived = index.incoming_links(_ref(goal))
-    assert signed.origin is index.get(_ref(relation))
+    assert signed.origin_ref == _ref(relation)
     assert derived == proves
     assert _refs(index.incoming_relations(_ref(goal))) == (_ref(relation),)
     assert index.outgoing_relations(_ref(proof)) == ()

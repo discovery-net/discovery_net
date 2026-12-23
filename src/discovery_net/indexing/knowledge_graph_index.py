@@ -83,17 +83,19 @@ class IndexedLink:
     """A directed connection backed by a signed artifact.
 
     Attributes:
-        origin: The signed relation or the Lean contribution declaring the link.
-            Several links can share one contribution's artifact reference.
+        origin_ref: Reference to the signed relation or Lean contribution declaring
+            the link. Several links can share one origin.
         kind: The relation label, or ``depends_on`` for a Lean proof dependency.
     """
 
-    origin: IndexedArtifact
+    origin_ref: ArtifactRef
     kind: RelationKind | Literal["depends_on"]
     from_contribution: ArtifactRef
     to_contribution: ArtifactRef
 
 
+# TODO(#106): Keep link projection independent of ledger storage when unifying
+# graph reads. Consumers should resolve provenance through the origin reference.
 def _links(
     indexed: IndexedArtifact, nodes: dict[ArtifactRef, IndexedArtifact]
 ) -> Iterator[IndexedLink]:
@@ -101,7 +103,10 @@ def _links(
     match indexed.artifact:
         case ContributionRelation() as relation:
             yield IndexedLink(
-                indexed, relation.kind, relation.from_contribution, relation.to_contribution
+                indexed.artifact_ref,
+                relation.kind,
+                relation.from_contribution,
+                relation.to_contribution,
             )
             return
         case Contribution(lean=spec):
@@ -113,15 +118,15 @@ def _links(
 
     if spec.target is not None:
         kind = RelationKind.REFUTES if spec.role is LeanRole.REFUTATION else RelationKind.PROVES
-        yield IndexedLink(indexed, kind, source, spec.target)
+        yield IndexedLink(source, kind, source, spec.target)
     for dependency in spec.dependencies:
         match nodes.get(dependency):
             case IndexedArtifact(artifact=Contribution(kind=ContributionKind.DEFINITION)):
-                yield IndexedLink(indexed, RelationKind.USES_CONTEXT, source, dependency)
+                yield IndexedLink(source, RelationKind.USES_CONTEXT, source, dependency)
             case IndexedArtifact(artifact=Contribution(kind=ContributionKind.PROOF)):
-                yield IndexedLink(indexed, "depends_on", source, dependency)
+                yield IndexedLink(source, "depends_on", source, dependency)
     for assumption in spec.assumptions:
-        yield IndexedLink(indexed, RelationKind.ASSUMES, source, assumption)
+        yield IndexedLink(source, RelationKind.ASSUMES, source, assumption)
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +210,24 @@ class _GraphState:
         for ref, links in additions.items():
             incident[ref] = incident.get(ref, ()) + tuple(links)
         return incident
+
+    def incoming_links(self, ref: ArtifactRef) -> tuple[IndexedLink, ...]:
+        return tuple(link for link in self.incident.get(ref, ()) if link.to_contribution == ref)
+
+    def outgoing_links(self, ref: ArtifactRef) -> tuple[IndexedLink, ...]:
+        return tuple(link for link in self.incident.get(ref, ()) if link.from_contribution == ref)
+
+    def signed_relations(
+        self, links: tuple[IndexedLink, ...], kind: RelationKind | None
+    ) -> tuple[IndexedArtifact, ...]:
+        """Resolves signed origins in the same snapshot as the links."""
+        _require_relation_kind(kind)
+        origins = (
+            self.nodes[link.origin_ref] for link in links if kind is None or link.kind is kind
+        )
+        return tuple(
+            origin for origin in origins if isinstance(origin.artifact, ContributionRelation)
+        )
 
 
 @final
@@ -298,11 +321,7 @@ class KnowledgeGraphIndex:
 
     def incoming_links(self, artifact_ref: ArtifactRef) -> tuple[IndexedLink, ...]:
         """Returns signed and Lean links pointing to the contribution in ledger order."""
-        return tuple(
-            link
-            for link in self._state.incident.get(artifact_ref, ())
-            if link.to_contribution == artifact_ref
-        )
+        return self._state.incoming_links(artifact_ref)
 
     def outgoing_links(self, artifact_ref: ArtifactRef) -> tuple[IndexedLink, ...]:
         """Returns links from the contribution in ledger order.
@@ -310,11 +329,7 @@ class KnowledgeGraphIndex:
         A Lean contribution lists its target, dependencies and assumptions in
         that order. Dependencies require an indexed endpoint to determine their kind.
         """
-        return tuple(
-            link
-            for link in self._state.incident.get(artifact_ref, ())
-            if link.from_contribution == artifact_ref
-        )
+        return self._state.outgoing_links(artifact_ref)
 
     def incoming_relations(
         self,
@@ -322,7 +337,8 @@ class KnowledgeGraphIndex:
         kind: RelationKind | None = None,
     ) -> tuple[IndexedArtifact, ...]:
         """Returns signed relations pointing to the referenced contribution."""
-        return _signed_relations(self.incoming_links(artifact_ref), kind)
+        state = self._state
+        return state.signed_relations(state.incoming_links(artifact_ref), kind)
 
     def outgoing_relations(
         self,
@@ -330,19 +346,8 @@ class KnowledgeGraphIndex:
         kind: RelationKind | None = None,
     ) -> tuple[IndexedArtifact, ...]:
         """Returns signed relations originating from the referenced contribution."""
-        return _signed_relations(self.outgoing_links(artifact_ref), kind)
-
-
-def _signed_relations(
-    links: tuple[IndexedLink, ...], kind: RelationKind | None
-) -> tuple[IndexedArtifact, ...]:
-    _require_relation_kind(kind)
-    return tuple(
-        link.origin
-        for link in links
-        if isinstance(link.origin.artifact, ContributionRelation)
-        and (kind is None or link.kind is kind)
-    )
+        state = self._state
+        return state.signed_relations(state.outgoing_links(artifact_ref), kind)
 
 
 def _require_relation_kind(kind: RelationKind | None) -> None:
