@@ -60,14 +60,7 @@ def run_peer(home: Path, *, network: Network, binary: Path) -> int:
             peer.save(home)
             return True
 
-        client = _supervise(owner, command, control, directory, save_when_ready)
-        if client is None:
-            return 0
-        with client:
-            # Acknowledge only after releasing the peer lock, so restart can be immediate.
-            owner.close()
-            client.sendall(b"1")
-    return 0
+        return _supervise(owner, command, control, directory, save_when_ready)
 
 
 def peer_is_running(home: Path) -> bool:
@@ -170,7 +163,7 @@ def _supervise(
     control: socket.socket,
     directory: int,
     save_when_ready: Callable[[subprocess.Popen[bytes]], bool],
-) -> socket.socket | None:
+) -> int:
     stopping = False
 
     def request_stop(_signal: int, _frame: FrameType | None) -> None:
@@ -181,25 +174,29 @@ def _supervise(
         previous = signal.signal(sig, request_stop)
         owner.callback(signal.signal, sig, previous)
 
-    # Keep the peer locked if the parent dies while CometBFT is still running.
+    # Inherit the peer lock across parent death and reserve stdout for quick-command JSON.
     child = owner.enter_context(
-        subprocess.Popen(command, start_new_session=True, pass_fds=(directory,))
+        subprocess.Popen(command, start_new_session=True, pass_fds=(directory,), stdout=2)
     )
     owner.callback(_shutdown, child)
     ready = False
     while child.poll() is None:
         if stopping:
-            return None
+            return 0
         if not ready:
             ready = save_when_ready(child)
         try:
             client, _ = control.accept()
         except TimeoutError:
             continue
-        return client
-    if child.returncode:
-        raise RuntimeError(f"CometBFT exited with code {child.returncode}")
-    return None
+        with client:
+            owner.close()  # Release the peer lock before acknowledging, for immediate restart.
+            client.sendall(b"1")
+        return 0
+    # Both the launcher and CometBFT report their own errors on inherited stderr.
+    if child.returncode < 0:
+        raise RuntimeError(f"CometBFT terminated by signal {-child.returncode}")
+    return 1 if child.returncode else 0
 
 
 def _shutdown(child: subprocess.Popen[bytes]) -> None:

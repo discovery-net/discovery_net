@@ -1,4 +1,4 @@
-# Defines the authenticated address used to dial one persistent CometBFT peer.
+"""Define the authenticated address used to dial one persistent CometBFT peer."""
 
 from __future__ import annotations
 
@@ -39,6 +39,12 @@ class PeerAddress:
 
     def __str__(self) -> str:
         return f"{self.node_id}@{self.endpoint}"
+
+
+def require_distinct_peers(peers: tuple[PeerAddress, ...]) -> None:
+    """A node ID identifies a peer even when it has several addresses."""
+    if len({peer.node_id for peer in peers}) != len(peers):
+        raise ValueError("persistent peers must not contain duplicate node identities")
 
 
 def normalize_node_id(node_id: str) -> str:

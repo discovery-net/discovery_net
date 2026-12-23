@@ -1,4 +1,4 @@
-# Owns shell-free invocation of the supported CometBFT command surface.
+"""Own shell-free invocation of the supported CometBFT command surface."""
 
 from __future__ import annotations
 
@@ -22,6 +22,10 @@ _REQUIRED_START_FLAGS = (
 )
 
 
+class CometBFTCommandError(RuntimeError):
+    """An expected binary failure safe to report without disclosing command output."""
+
+
 @final
 class _CometBFTProcess:
     """Initializes and replaces the current process with a compatible CometBFT binary."""
@@ -38,7 +42,7 @@ class _CometBFTProcess:
         help_text = self._run((str(self._binary), "start", "--help"), "CometBFT inspection")
         missing = tuple(flag for flag in _REQUIRED_START_FLAGS if flag not in help_text)
         if missing:
-            raise RuntimeError(
+            raise CometBFTCommandError(
                 "CometBFT does not expose the required startup flags: " + ", ".join(missing)
             )
 
@@ -54,7 +58,6 @@ class _CometBFTProcess:
         output = self._run(
             (str(self._binary), "show-node-id", "--home", str(home)),
             "CometBFT node ID lookup",
-            include_output_on_error=False,
         )
         return normalize_node_id(output.strip())
 
@@ -71,9 +74,7 @@ class _CometBFTProcess:
         os.execvp(command[0], command)
 
     @staticmethod
-    def _run(
-        command: tuple[str, ...], description: str, *, include_output_on_error: bool = True
-    ) -> str:
+    def _run(command: tuple[str, ...], description: str) -> str:
         try:
             completed = subprocess.run(
                 command,
@@ -82,11 +83,10 @@ class _CometBFTProcess:
                 text=True,
                 timeout=_COMMAND_TIMEOUT_SECONDS,
             )
+        except subprocess.TimeoutExpired as error:
+            raise CometBFTCommandError(f"{description} timed out") from error
         except OSError as error:
-            raise RuntimeError(f"{description} could not start") from error
+            raise CometBFTCommandError(f"cannot run CometBFT: {error}") from error
         if completed.returncode != 0:
-            message = f"{description} failed with code {completed.returncode}"
-            if include_output_on_error:
-                message += f"\n{completed.stdout}{completed.stderr}"
-            raise RuntimeError(message)
+            raise CometBFTCommandError(f"{description} failed with code {completed.returncode}")
         return completed.stdout

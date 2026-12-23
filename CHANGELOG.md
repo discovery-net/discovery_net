@@ -26,6 +26,7 @@ All notable changes to Discovery Net are documented in this file.
 ### Fixed
 
 - Discovery Net’s CometBFT build waits for the peer address book to finish saving on graceful shutdown. A restarted node can reconnect to peers it learned before its original bootstrap peer went offline. Rebuild the node image to pick up the fix.
+- Peer commands and their CometBFT launcher now report expected startup failures once on stderr without a traceback or a second generic error.
 
 ## [0.3.0] - 2026-12-16
 
