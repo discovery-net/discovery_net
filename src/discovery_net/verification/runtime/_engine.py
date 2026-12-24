@@ -162,24 +162,26 @@ class _AdmissionDeniedVerifier:
 
     def verify(
         self,
-        request: VerificationRequest,  # noqa: ARG002
+        request: VerificationRequest,
         *,
         mode: Mode = "reuse",
-        limits: Limits | None = None,  # noqa: ARG002
+        limits: Limits | None = None,
     ) -> VerificationOutcome:
         """Returns the admission deadline failure while the scope remains open."""
+        del request, limits
         self._check_and_validate(mode)
         return LimitExceeded(stage="admission", scope="operation", cause="deadline")
 
     def verify_derivation(
         self,
-        request: VerificationRequest,  # noqa: ARG002
-        derivation: Derivation,  # noqa: ARG002
+        request: VerificationRequest,
+        derivation: Derivation,
         *,
         mode: Mode = "reuse",
-        limits: Limits | None = None,  # noqa: ARG002
+        limits: Limits | None = None,
     ) -> DerivationOutcome:
         """Returns the admission deadline failure while the scope remains open."""
+        del request, derivation, limits
         self._check_and_validate(mode)
         return LimitExceeded(stage="admission", scope="operation", cause="deadline")
 

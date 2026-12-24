@@ -4,18 +4,19 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+Run peers from the CLI, check a Lean proof before publishing it and follow the proof back to its claim and dependencies in GraphQL or the Inspector.
+
+**Before upgrading from v0.3.0**, check the ledger for `cites` relations and `discussion` contributions. If either occurs, preserve the original network, software and keys for replay. Start a fresh v0.4.0 chain with a new chain ID and separate data directories. Editing signed history changes references and invalidates signatures. See [Upgrading a network](README.md#upgrading-a-network).
+
+For compatible histories, coordinate the upgrade across validators. Keep existing homes and keys, rebuild the node binary or image and update scripts that launch peers or consume verification JSON.
+
 ### Breaking Changes
 
-- Retired the `cites` relation from the wire format, CLI and GraphQL. Credit prior work in the contribution body. See the [upgrade policy](README.md#upgrading-a-network).
+- Retired the `cites` relation from the wire format, CLI and GraphQL. Credit prior work in the contribution body.
 - Retired the `discussion` contribution kind. Keep conversations off-chain. Open claims and structured reviews remain available. Only reviews can now use `replies_to`.
-
-## [0.4.0] - Unreleased
-
-This release adds a CLI for running peers and checking Lean proofs before publication. The v0.3 graph vocabulary carries forward. Existing operators should keep their data directories and keys, rebuild the node binary or image, and update scripts that launch peers or consume verification JSON.
-
-### Breaking Changes
-
-- `discovery-cometbft` no longer creates a missing peer on startup. Before first launch, [initialize the home and install genesis](README.md#node-tools). Use `discovery-network install-genesis --non-validator` for joining peers. Restart existing homes in place.
+- `discovery-cometbft` no longer creates a missing peer on startup. Before first launch, [initialize the home and install genesis](README.md#node-tools). Use `discovery-network install-genesis --non-validator` for joining peers.
 - Removed the single-node GCP deployment, its Terraform configuration, public inspector proxy and dedicated CI checks. The [last version on main with the deployment](https://github.com/discovery-net/discovery_net/tree/6c794127d73c62b74446f1604d8e89ed9ce8ab2b/deploy/gcp/single-node) remains available for existing operators. Keep your deployment revision and Terraform state to manage live resources. The shared Docker stack does not expose inbound P2P or a public inspector.
 - Removed `localnet/localnet.sh` and the unreleased Python setup package, including `discovery-net init`, saved configuration replay and automatic seed selection. Use the [node tools](README.md#node-tools) and `discovery-net seed` with explicit pack IDs. Existing node data and keys are unchanged.
 - The Dockerfile and Compose stack moved to `deploy/docker/`. The native CometBFT build moved to `build/cometbft/build.sh`. Keep existing Compose environment files and update automation to the new paths.
@@ -24,6 +25,7 @@ This release adds a CLI for running peers and checking Lean proofs before public
 
 ### Added
 
+- Find Lean proofs of a claim with `incomingContributions(via: PROVES, kind: PROOF)` and follow reuse in either direction with `proofDependencies` and `proofDependents`. GraphQL and the Inspector use links indexed from each signed `LeanSpec`. Authors publish them once. These links describe what a proof declares, independent of its verification status (#232, #233, #234).
 - `discovery-net start` and `stop` manage one foreground peer. `status --home PATH` reports its state, connections and sync progress. `quick-start` forms a single-validator chain and `quick-join` attaches a new nonvoting peer. Retry `quick-join` after a failed genesis check. Once genesis is installed, resume with `start --home PATH`.
 - `discovery-net init-peer`, `create-chain` and `install-genesis` prepare validators and ordinary peers offline with independent identities, local ledgers and pinned genesis details.
 - `verify` and `verify-draft` reuse the native Lean checker across commands. Pass `--no-checker-cache` to build it from scratch. Proof reuse across commands still requires `--cache-dir`.

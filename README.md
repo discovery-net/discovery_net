@@ -7,21 +7,19 @@ An open-source peer-to-peer research graph and Python 3.12 package where indepen
 
 ## Upgrading a network
 
-Check the [breaking changes](CHANGELOG.md#unreleased) before upgrading validators together. This checkout retires `cites` and `discussion`. Credit prior work in the contribution body and keep conversations off-chain.
+Check the [v0.4.0 breaking changes](https://github.com/discovery-net/discovery_net/blob/v0.4.0/CHANGELOG.md#040---2026-12-24) before upgrading validators together. Version 0.4.0 retires `cites` relations and `discussion` contributions. Credit prior work in the contribution body and keep conversations off-chain.
 
 If a ledger contains retired kinds, keep the original software and data for replay. Start a fresh chain with a new ID and separate data directories to use the new grammar. Editing signed records invalidates signatures and changes references.
 
 ## Install
 
-Use Python 3.12 or newer in a virtual environment. For the pilot, install from the same checkout you use for the examples, seed packs and node build.
+Use Python 3.12 or newer in a virtual environment. Install the Python package with `python -m pip install discovery-net==0.4.0`. For the examples, seed packs and node build, install from the matching checkout instead.
 
 ```bash
-git clone --depth 1 https://github.com/discovery-net/discovery_net.git
+git clone --depth 1 --branch v0.4.0 https://github.com/discovery-net/discovery_net.git
 cd discovery_net
 python -m pip install -e .
 ```
-
-After publication, install just the Python package with `python -m pip install discovery-net==0.4.0`. For matching repository files, add `--branch v0.4.0` to the clone command.
 
 Run `discovery-inspector --demo` for a local example. The SDK and local GraphQL queries work without a node. Running a peer also requires the project build of CometBFT v0.40.0 or the Docker stack below.
 
@@ -125,7 +123,7 @@ For a genesis validator, omit `--non-validator` and use a key whose public descr
 
 The [Docker Compose stack](https://github.com/discovery-net/discovery_net/blob/main/deploy/docker/compose.yaml) runs the application, CometBFT and a loopback RPC proxy. It expects a provisioned node, a trusted genesis file and an existing P2P network. It publishes no inbound P2P port.
 
-For an existing deployment, keep the original data directories, project name, environment file and network. Stop the old stack from its original checkout before switching Compose files. Unset exported Compose settings that would override the saved values. Set `NODE_ENV_FILE` to the path of the node’s environment file.
+For an existing deployment with [compatible history](#upgrading-a-network), keep the original data directories, project name, environment file and network. Stop the old stack from its original checkout before switching Compose files. Unset exported Compose settings that would override the saved values. Set `NODE_ENV_FILE` to the path of the node’s environment file.
 
 ```bash
 docker compose --env-file "$NODE_ENV_FILE" -f deploy/docker/compose.yaml up -d
