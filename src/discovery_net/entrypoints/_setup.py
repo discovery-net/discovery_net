@@ -22,9 +22,9 @@ def run_setup(*, binary: Path) -> int:
     try:
         _menu(binary)
     except (EOFError, KeyboardInterrupt):
-        print("└  Setup interrupted.")
+        print("\n└  Setup interrupted.")
         return 130
-    print("└  Setup complete.")
+    print("\n└  Setup complete.")
     return 0
 
 
@@ -80,16 +80,14 @@ def _create_node(binary: Path) -> None:
     home = _RUN / ui.name("Node name", used)
     role = ui.select("Node role", "Genesis validator", "Follower")
     validator = role == "Genesis validator"
-    ui.note(role, str(home), "This creates private keys and an empty local ledger.")
+    ui.note(role, f"Home  {home}")
     if ui.select("Initialize this node?", "Create node", "Back") == "Back":
         return
     node_id = initialize_peer(home, validator=validator, binary=binary)
-    next_step = (
-        f"Public validator file  {home / 'validator.json'}"
-        if validator
-        else "Bind this follower to a chain before starting it."
-    )
-    ui.note("Node created", f"Node ID  {node_id}", next_step, "Keep private keys in this home.")
+    details = [f"Node ID  {node_id}"]
+    if validator:
+        details.append(f"Public descriptor  {home / 'validator.json'}")
+    ui.note("Node created", *details)
 
 
 def _bound_nodes(path: Path, nodes: dict[Path, Peer]) -> list[str]:
@@ -131,10 +129,6 @@ def _validator_files() -> tuple[Path, ...]:
         for home, peer in _nodes().items()
         if peer.validator and peer.trust is None
     }
-    if not available:
-        ui.note(
-            "Genesis validators", "Create a validator in My Nodes or use a public validator.json."
-        )
     validators = []
     while True:
         selected = ui.select(
@@ -199,7 +193,6 @@ def _choose_genesis(home: Path) -> None:
 
 
 def _trusted_genesis(chain_id: str) -> GenesisTrustAnchor:
-    ui.note("Verify genesis", "Use the original SHA-256 from the chain creator.")
     return GenesisTrustAnchor(
         expected_chain_id=chain_id, expected_sha256=ui.field("Trusted SHA-256")
     )
@@ -216,8 +209,4 @@ def _bind(home: Path, path: Path, trust: GenesisTrustAnchor) -> None:
     if ui.select("Bind this node to the chain?", "Bind node", "Back") == "Back":
         return
     install_genesis(home, genesis=path, trust=trust)
-    ui.note(
-        "Node bound",
-        f"{home} is ready to start on {trust.expected_chain_id}.",
-        "Run discovery-net start with this home. Supply --peer to connect to another node.",
-    )
+    ui.note("Node bound", f"{home}  →  {trust.expected_chain_id}")

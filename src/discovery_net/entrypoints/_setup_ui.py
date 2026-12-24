@@ -41,21 +41,20 @@ _NOUNS = ("cedar", "comet", "falcon", "fjord", "lark", "orbit", "otter", "panda"
 def intro() -> None:
     """Show the wordmark only when it fits on one line per row."""
     if shutil.get_terminal_size().columns > len(_BANNER.splitlines()[0]):
-        questionary.print(_BANNER, style=_BLUE)
+        questionary.print(_BANNER + "\n", style=_BLUE)
     questionary.print("┌  Discovery Net setup", style=f"{_BLUE} bold")
-    print("│  ↑ ↓  Move    Enter  Choose    Ctrl+C  Exit")
-    print("│  Prepare a node offline. Start it separately when ready.")
 
 
 def note(title: str, *lines: str) -> None:
     """Keep public paths, identifiers and fingerprints easy to copy."""
-    questionary.print(f"│\n◇  {title}", style=f"{_BLUE} bold")
+    questionary.print(f"\n◇  {title}", style=f"{_BLUE} bold")
     for line in lines:
         print(f"│  {line}")
 
 
 def select(message: str, *choices: str) -> str:
     """Offer keyboard navigation and propagate cancellation to the setup entrypoint."""
+    print()
     return str(
         questionary.select(
             message, choices, qmark="◆ ", pointer="●", style=_STYLE, instruction=" "
@@ -65,6 +64,7 @@ def select(message: str, *choices: str) -> str:
 
 def field(message: str, default: str = "") -> str:
     """Accept the displayed default on Enter, or replace it with a typed or pasted value."""
+    print()
     value = questionary.text(
         message,
         instruction=f"[{default}]" if default else "",
@@ -92,8 +92,8 @@ def name(message: str, used: set[str]) -> str:
     while True:
         value = field(message, f"{prefix}-{number}")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value):
-            note("Invalid name", "Start with a letter or digit. Use letters, digits, . _ or -.")
+            note("Invalid name", "Letters and digits, plus . _ - after the first character")
         elif value.casefold() in used:
-            note("Name unavailable", "Choose a different name.")
+            note("Name unavailable")
         else:
             return value
