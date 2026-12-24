@@ -42,7 +42,7 @@ def intro() -> None:
     """Show the wordmark only when it fits on one line per row."""
     if shutil.get_terminal_size().columns > len(_BANNER.splitlines()[0]):
         questionary.print(_BANNER + "\n", style=_BLUE)
-    questionary.print("┌  Discovery Net setup", style=f"{_BLUE} bold")
+    questionary.print("┌  Discovery Net Wizard", style=f"{_BLUE} bold")
 
 
 def note(title: str, *lines: str) -> None:
@@ -53,11 +53,18 @@ def note(title: str, *lines: str) -> None:
 
 
 def select(message: str, *choices: str) -> str:
-    """Offer keyboard navigation and propagate cancellation to the setup entrypoint."""
-    print()
+    """Show choices, clearing an untitled menu before the next screen repeats its selection."""
+    if message:
+        print()
     return str(
         questionary.select(
-            message, choices, qmark="◆ ", pointer="●", style=_STYLE, instruction=" "
+            message,
+            choices,
+            qmark="◆ " if message else "",
+            pointer="●",
+            style=_STYLE,
+            instruction=" ",
+            erase_when_done=not message,
         ).unsafe_ask()
     )
 

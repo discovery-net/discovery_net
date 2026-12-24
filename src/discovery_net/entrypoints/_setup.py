@@ -30,7 +30,7 @@ def run_setup(*, binary: Path) -> int:
 
 def _menu(binary: Path) -> None:
     while True:
-        match ui.select("Discovery Net", "My Nodes", "My Chains", "Exit"):
+        match ui.select("", "My Nodes", "My Chains", "Exit"):
             case "My Nodes":
                 _nodes_menu(binary)
             case "My Chains":
