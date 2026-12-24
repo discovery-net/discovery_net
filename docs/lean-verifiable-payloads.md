@@ -1,6 +1,6 @@
 # Verifiable Lean 4 Payloads ("Lean in, Lean out") — v0.4.0
 
-Discovery Net `v0.4.0` retains the `v0.3.0` contribution schema. This guide covers signed payloads, deterministic consensus validation and local Lean 4 verification.
+This guide covers signed payloads, deterministic consensus validation and local Lean 4 verification in Discovery Net `v0.4.0`.
 
 ## Goals & Non-Goals
 
@@ -9,7 +9,7 @@ Discovery Net `v0.4.0` retains the `v0.3.0` contribution schema. This guide cove
 - **Source-code unity without arbitrary primitives:** The exact same inline `SourceFile(path, content)` representation carries single-file Lean, multi-file Lean, and general source code (Python, Rust, etc.) inside the signed Ed25519/CIDv1 envelope. External URLs stay non-normative prose in `body`.
 - **Import policy** permits `Init`, `Std`, and on-ledger dependencies by default. The verifier can also enable [pinned Mathlib imports](#pinned-mathlib-imports).
 
-## Payload Schema (`v0.3.0`)
+## Payload Schema (`v0.4.0`)
 
 ```python
 class LeanRole(StrEnum):
@@ -51,7 +51,7 @@ class Contribution:
 ### Canonical wire format and upgrades
 
 - Canonical JSON omits `"files"` when `files == ()` and omits `"lean"` when `lean is None`. Explicit `"files": []` or `"lean": null` is rejected as non-canonical.
-- Version 0.3.0 replaces the contribution and relation vocabulary. Envelopes that use retired kinds are incompatible, even if they contain only prose. Retain the original signed records on a compatible network. Renaming a kind changes the signed payload and its CID.
+- Version 0.4.0 retires `cites` relations and `discussion` contributions. Only reviews may use `replies_to`. Keep histories containing retired kinds on compatible software and [start a separate chain](../README.md#upgrading-a-network). Renaming a kind changes the signed payload and its CID.
 - When `lean` is present, all seven `LeanSpec` keys are emitted in canonical sorted-key JSON.
 
 ### Inline File & Reference Limits
