@@ -79,19 +79,21 @@ class _CometBFTHome:
                     shutil.rmtree(staging)
         return ValidatorIdentity(directory=self._path)
 
+    def is_genesis_validator(self, genesis: _VerifiedGenesis) -> bool:
+        """Match this home's verified signing key against the initial validator set."""
+        identity = _VerifiedValidatorIdentity.from_identity(ValidatorIdentity(directory=self._path))
+        encoded_public_key = base64.b64encode(identity.public_key).decode("ascii")
+        return (
+            "tendermint/PubKeyEd25519",
+            encoded_public_key,
+        ) in genesis.document.validator_public_keys
+
     def install_genesis(self, *, genesis: _VerifiedGenesis, as_validator: bool) -> None:
         """Bind a pristine home only if the key has the requested genesis role."""
         with _exclusive_lock(self._lock_path):
             _require_complete_home(self._path)
             _require_unstarted_home(self._path)
-            identity = _VerifiedValidatorIdentity.from_identity(
-                ValidatorIdentity(directory=self._path)
-            )
-            encoded_public_key = base64.b64encode(identity.public_key).decode("ascii")
-            member = (
-                "tendermint/PubKeyEd25519",
-                encoded_public_key,
-            ) in genesis.document.validator_public_keys
+            member = self.is_genesis_validator(genesis)
             if as_validator and not member:
                 raise ValueError("validator identity is not a member of the genesis validator set")
             if not as_validator and member:

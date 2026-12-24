@@ -8,6 +8,9 @@ from pathlib import Path
 
 def add_peer_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Add offline formation, lifecycle and convenience commands."""
+    setup = commands.add_parser("setup", help="prepare nodes and genesis interactively")
+    setup.add_argument("--cometbft-binary", type=_binary, default=Path("cometbft"))
+
     initialize = commands.add_parser("init-peer", help="create keys and an empty local ledger")
     initialize.add_argument("--home", required=True, type=Path)
     initialize.add_argument(

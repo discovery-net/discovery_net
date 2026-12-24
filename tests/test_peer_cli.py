@@ -79,3 +79,8 @@ def test_uninitialized_start_does_not_create_a_home_or_unlink_unrelated_sockets(
         assert main(("start", "--home", ".")) == 1
         assert main(("stop", "--home", ".")) == 1
         assert Path(".stop.sock").is_socket()
+
+
+def test_setup_rejects_redirected_input(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(("setup",)) == 1
+    assert capsys.readouterr() == ("", "error: setup requires an interactive terminal\n")
