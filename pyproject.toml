@@ -43,7 +43,7 @@ discovery-network = "discovery_net.node.runtime.formation_process:main"
 discovery-node = "discovery_net.node.process:main"
 
 [project.optional-dependencies]
-setup = ["questionary>=2.1,<3"]
+setup = ["questionary>=2.1,<3", "prompt-toolkit>=3,<4"]
 dev = [
   "discovery-net[setup]",
   "mypy>=1.15",

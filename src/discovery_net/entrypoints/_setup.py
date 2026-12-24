@@ -18,7 +18,7 @@ _CHAINS = _RUN / "chains"
 
 def run_setup(*, binary: Path) -> int:
     """Run the offline menu until the operator exits or interrupts a prompt."""
-    ui.intro()
+    ui.header()
     try:
         _menu(binary)
     except (EOFError, KeyboardInterrupt):
@@ -30,7 +30,7 @@ def run_setup(*, binary: Path) -> int:
 
 def _menu(binary: Path) -> None:
     while True:
-        match ui.select("", "My Nodes", "My Chains", "Exit"):
+        match ui.navigate("", "My Nodes", "My Chains", "Exit"):
             case "My Nodes":
                 _nodes_menu(binary)
             case "My Chains":
@@ -62,7 +62,7 @@ def _nodes_menu(binary: Path) -> None:
             role = "Validator" if peer.validator else "Follower"
             chain = peer.trust.expected_chain_id if peer.trust else "Unbound"
             entries[f"{home.name}  ·  {role}  ·  {chain}"] = (home, peer)
-        selected = ui.select("My Nodes", "Create a node", *entries, "Back")
+        selected = ui.navigate("My Nodes", "Create a node", *entries, "Back")
         if selected == "Back":
             return
         if selected == "Create a node":
@@ -75,7 +75,7 @@ def _nodes_menu(binary: Path) -> None:
             f"Node ID  {peer.node_id}",
             *([f"Public descriptor  {home / 'validator.json'}"] if peer.validator else []),
         )
-        if peer.trust is None and ui.select("Node actions", "Bind to a chain", "Back") != "Back":
+        if peer.trust is None and ui.navigate("Node actions", "Bind to a chain", "Back") != "Back":
             _choose_genesis(home)
 
 
@@ -84,10 +84,11 @@ def _create_node(binary: Path) -> None:
     home = _RUN / ui.name("Node name", used)
     role = ui.select("Node role", "Genesis validator", "Follower", "Back")
     if role == "Back":
+        ui.header()
         return
     validator = role == "Genesis validator"
     ui.note(role, f"Home  {home}")
-    if ui.select("Initialize this node?", "Create node", "Back") == "Back":
+    if ui.navigate("Initialize this node?", "Create node", "Back") == "Back":
         return
     node_id = initialize_peer(home, validator=validator, binary=binary)
     details = [f"Node ID  {node_id}"]
@@ -121,7 +122,7 @@ def _chains_menu(binary: Path) -> None:
             bound = _bound_nodes(path, nodes)
             count = f"{len(bound)} node" + ("" if len(bound) == 1 else "s")
             entries[f"{path.stem}  ·  {count}"] = (path, bound)
-        selected = ui.select("My Chains", "Create a chain", *entries, "Back")
+        selected = ui.navigate("My Chains", "Create a chain", *entries, "Back")
         if selected == "Back":
             return
         if selected == "Create a chain":
@@ -129,7 +130,7 @@ def _chains_menu(binary: Path) -> None:
             continue
         path, bound = entries[selected]
         ui.note(path.stem, f"Genesis  {path}", "Local nodes  " + (", ".join(bound) or "None"))
-        if ui.select("Chain actions", "Bind a node", "Back") != "Back":
+        if ui.navigate("Chain actions", "Bind a node", "Back") != "Back":
             _choose_home(path, _trusted_genesis(path.stem))
 
 
@@ -159,9 +160,10 @@ def _create_chain(binary: Path) -> None:
     path = _CHAINS / f"{chain_id}.json"
     validators = _validator_files()
     if not validators:
+        ui.header()
         return
     ui.note(f"Chain  {chain_id}", *(str(v) for v in validators), f"Output  {path}")
-    if ui.select("Write genesis?", "Create chain", "Back") == "Back":
+    if ui.navigate("Write genesis?", "Create chain", "Back") == "Back":
         return
     trust = create_chain(path, chain_id=chain_id, validators=validators, binary=binary)
     ui.note(
@@ -183,6 +185,7 @@ def _choose_home(path: Path, trust: GenesisTrustAnchor) -> None:
     }
     selected = ui.select("Unbound node", *homes, "Enter a node home", "Back")
     if selected == "Back":
+        ui.header()
         return
     home = homes[selected] if selected in homes else ui.path("Initialized node home")
     _bind(home, path, trust)
@@ -192,6 +195,7 @@ def _choose_genesis(home: Path) -> None:
     files = {path.stem: path for path in _chains()}
     selected = ui.select("Chain", *files, "Use a genesis file", "Back to node")
     if selected == "Back to node":
+        ui.header()
         return
     if selected in files:
         path = files[selected]
@@ -216,7 +220,7 @@ def _bind(home: Path, path: Path, trust: GenesisTrustAnchor) -> None:
         str(path),
         trust.expected_sha256,
     )
-    if ui.select("Bind this node to the chain?", "Bind node", "Back") == "Back":
+    if ui.navigate("Bind this node to the chain?", "Bind node", "Back") == "Back":
         return
     install_genesis(home, genesis=path, trust=trust)
-    ui.note("Node bound", f"{home}  →  {trust.expected_chain_id}")
+    ui.note("Node bound", f"{home}  →  {trust.expected_chain_id}", "SHA-256", trust.expected_sha256)
