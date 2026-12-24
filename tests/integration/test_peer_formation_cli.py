@@ -12,7 +12,14 @@ from pathlib import Path
 import pytest
 
 from discovery_net.entrypoints import _setup_ui
-from discovery_net.entrypoints._formation import create_chain, initialize_peer, install_genesis
+from discovery_net.entrypoints._formation import (
+    create_chain,
+    initialize_peer,
+    install_genesis,
+    is_genesis_validator,
+    local_validator,
+    read_validator,
+)
 from discovery_net.entrypoints._peer import Peer
 from discovery_net.entrypoints._setup import run_setup
 from discovery_net.entrypoints.cli import main
@@ -63,7 +70,10 @@ def test_install_retry_reverifies_genesis_without_replacing_peer_record(
     genesis = tmp_path / "genesis.json"
     initialize_peer(home, validator=True, binary=cometbft_binary)
     trust = create_chain(
-        genesis, chain_id="pilot", validators=(home / "validator.json",), binary=cometbft_binary
+        genesis,
+        chain_id="pilot",
+        validators=(read_validator(home / "validator.json"),),
+        binary=cometbft_binary,
     )
     install_genesis(home, genesis=genesis, trust=trust)
     record = home / "peer.json"
@@ -83,7 +93,10 @@ def test_quick_join_retries_bad_genesis_and_preserves_home_on_launch_failure(
     node_id = initialize_peer(alice, validator=True, binary=cometbft_binary)
     genesis = tmp_path / "genesis.json"
     trust = create_chain(
-        genesis, chain_id="pilot", validators=(alice / "validator.json",), binary=cometbft_binary
+        genesis,
+        chain_id="pilot",
+        validators=(read_validator(alice / "validator.json"),),
+        binary=cometbft_binary,
     )
     follower = ("--home", str(bob), "--cometbft-binary", str(cometbft_binary))
     source = ("--chain-id", "pilot", "--peer", f"{node_id}@127.0.0.1:26656")
@@ -110,6 +123,29 @@ def test_quick_join_retries_bad_genesis_and_preserves_home_on_launch_failure(
     assert Peer.load(bob) == peer
 
 
+def test_binding_uses_the_signing_key_and_rechecks_the_confirmed_role(
+    tmp_path: Path, cometbft_binary: Path
+) -> None:
+    alice, bob = tmp_path / "alice", tmp_path / "bob"
+    for home in (alice, bob):
+        initialize_peer(home, binary=cometbft_binary)
+    genesis = tmp_path / "pilot.json"
+    trust = create_chain(
+        genesis,
+        chain_id="pilot",
+        validators=(local_validator(alice, name="bob"),),
+        binary=cometbft_binary,
+    )
+    assert is_genesis_validator(alice, genesis=genesis, trust=trust)
+    assert not is_genesis_validator(bob, genesis=genesis, trust=trust)
+    with pytest.raises(ValueError, match="not a member"):
+        install_genesis(bob, genesis=genesis, trust=trust, confirmed_validator=True)
+    assert Peer.load(bob).trust is None
+    install_genesis(bob, genesis=genesis, trust=trust, confirmed_validator=False)
+    peer = Peer.load(bob)
+    assert peer.trust == trust and not peer.validator
+
+
 def test_setup_binds_a_named_node_to_the_suggested_chain(
     tmp_path: Path, cometbft_binary: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -117,7 +153,6 @@ def test_setup_binds_a_named_node_to_the_suggested_chain(
     selections = iter(
         [
             "My Nodes",
-            "Genesis validator",
             "Create node",
             "My Nodes",
             "Back",
@@ -126,15 +161,15 @@ def test_setup_binds_a_named_node_to_the_suggested_chain(
             "Continue",
             "Create chain",
             "Bind now",
-            "alice  ·  Validator",
+            "alice",
             "Bind node",
-            "My Chains",
-            "Back",
             "Exit",
         ]
     )
 
-    def select(_message: str, *choices: str) -> str:
+    def select(message: str, *choices: str) -> str:
+        if message == "My Nodes":
+            assert "alice  ·  Unbound" in choices
         answer = next(selections)
         assert answer in choices
         return answer
@@ -147,6 +182,7 @@ def test_setup_binds_a_named_node_to_the_suggested_chain(
     monkeypatch.setattr(_setup_ui, "field", field)
     assert run_setup(binary=cometbft_binary) == 0
     peer = Peer.load(tmp_path / "run/alice")
-    assert peer.trust is not None
+    assert peer.trust is not None and peer.validator
+    assert not (tmp_path / "run/alice/validator.json").exists()
     genesis = tmp_path / "run/chains" / f"{peer.trust.expected_chain_id}.json"
     assert peer.trust.expected_sha256 == hashlib.sha256(genesis.read_bytes()).hexdigest()

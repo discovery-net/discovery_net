@@ -1,8 +1,8 @@
 """Persist peer identity and operator choices separately from CometBFT-managed files.
 
-The role is fixed when the peer is created. Only successful installation
-supplies a trust anchor. A restart must never derive trust from the local
-genesis file it is about to verify.
+An unbound peer has no voting role. Its validator flag records the expected
+role for scripted installation. Once bound, the flag records membership in
+the trusted genesis. A restart must never derive trust from the local file.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ class Network(BaseModel, extra="forbid", frozen=True):
 
 
 class Peer(BaseModel, extra="forbid", strict=True, frozen=True, hide_input_in_errors=True):
-    """Public node identity, role and any trust established during installation."""
+    """Public node identity, installation settings and established trust."""
 
     node_id: Annotated[str, AfterValidator(normalize_node_id)]
     validator: bool

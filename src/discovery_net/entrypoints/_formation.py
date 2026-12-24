@@ -27,7 +27,7 @@ from discovery_net.node.runtime import (
 )
 
 
-def initialize_peer(home: Path, *, validator: bool, binary: Path) -> str:
+def initialize_peer(home: Path, *, binary: Path, validator: bool = False) -> str:
     """Publish a fresh peer directory and return its public P2P node ID."""
     with staged_peer(home, validator=validator, binary=binary) as (_, node_id):
         return node_id
@@ -49,7 +49,7 @@ def staged_peer(home: Path, *, validator: bool, binary: Path) -> Iterator[tuple[
         identity = provisioner.initialize_home(home=staging / "cometbft")
         peer = Peer(validator=validator, node_id=provisioner.node_id(identity))
         if validator:
-            descriptor = provisioner.genesis_validator(identity, name=home.name, voting_power=10)
+            descriptor = local_validator(staging, name=home.name)
             (staging / "validator.json").write_text(descriptor.model_dump_json(indent=2))
         SQLiteArtifactLedgerStore(path=staging / "artifact-ledger.sqlite")
         peer.save(staging)
@@ -57,37 +57,61 @@ def staged_peer(home: Path, *, validator: bool, binary: Path) -> Iterator[tuple[
         staging.rename(home)
 
 
+def local_validator(home: Path, *, name: str) -> GenesisValidator:
+    """Build a public descriptor from the selected node without changing its home."""
+    return CometBFTValidatorProvisioner().genesis_validator(
+        ValidatorIdentity(directory=home / "cometbft"), name=name, voting_power=10
+    )
+
+
+def read_validator(path: Path) -> GenesisValidator:
+    """Load an externally supplied descriptor without echoing invalid key material."""
+    try:
+        return GenesisValidator.model_validate_json(path.read_bytes())
+    except ValidationError as error:
+        raise ValueError("invalid public validator descriptor") from error
+
+
 def create_chain(
-    output: Path, *, chain_id: str, validators: tuple[Path, ...], binary: Path
+    output: Path, *, chain_id: str, validators: tuple[GenesisValidator, ...], binary: Path
 ) -> GenesisTrustAnchor:
     """Write one genesis using only public descriptors and return its trust anchor."""
-    try:
-        descriptors = tuple(
-            GenesisValidator.model_validate_json(p.read_bytes()) for p in validators
-        )
-    except ValidationError as error:
-        # A mistaken input may be a private key file. Never echo its contents.
-        raise ValueError("invalid public validator descriptor") from error
     return CometBFTGenesisWriter(binary=binary).write(
         path=output,
         chain_id=chain_id,
         genesis_time=datetime.now(UTC),
-        validators=descriptors,
+        validators=validators,
     )
 
 
-def install_genesis(home: Path, *, genesis: Path, trust: GenesisTrustAnchor) -> None:
-    """Bind the peer with its original role and retain the verified trust inputs."""
+def is_genesis_validator(home: Path, *, genesis: Path, trust: GenesisTrustAnchor) -> bool:
+    """Preview the node's role in this exact genesis before asking for confirmation."""
+    return CometBFTValidatorProvisioner().is_genesis_validator(
+        identity=ValidatorIdentity(directory=home / "cometbft"),
+        genesis_path=genesis,
+        genesis_trust_anchor=trust,
+    )
+
+
+def install_genesis(
+    home: Path,
+    *,
+    genesis: Path,
+    trust: GenesisTrustAnchor,
+    confirmed_validator: bool | None = None,
+) -> None:
+    """Require the role confirmed by the operator or the scripted setup expectation."""
     with locked_directory(home, fcntl.LOCK_EX):
         peer = Peer.load(home)
         if peer.trust is not None and peer.trust != trust:
             raise ValueError("peer is already bound to another genesis")
+        validator = peer.validator if confirmed_validator is None else confirmed_validator
         # Recheck the supplied bytes and installed home even on an identical retry.
         CometBFTValidatorProvisioner().install_genesis(
             identity=ValidatorIdentity(directory=home / "cometbft"),
             genesis_path=genesis,
             genesis_trust_anchor=trust,
-            as_validator=peer.validator,
+            as_validator=validator,
         )
         if peer.trust is None:
-            peer.model_copy(update={"trust": trust}).save(home)
+            peer.model_copy(update={"trust": trust, "validator": validator}).save(home)

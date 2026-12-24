@@ -12,6 +12,7 @@ from discovery_net.entrypoints._formation import (
     create_chain,
     initialize_peer,
     install_genesis,
+    read_validator,
     staged_peer,
 )
 from discovery_net.entrypoints._lifecycle import live_status, peer_is_running, run_peer, stop_peer
@@ -40,7 +41,7 @@ def run_peer_command(arguments: argparse.Namespace) -> int:
             trust = create_chain(
                 output,
                 chain_id=arguments.chain_id,
-                validators=tuple(arguments.validator),
+                validators=tuple(read_validator(path) for path in arguments.validator),
                 binary=arguments.cometbft_binary,
             )
             result = _chain_details(output, trust)
@@ -136,7 +137,10 @@ def _quick_start(home: Path, *, chain_id: str, binary: Path) -> None:
     node_id = initialize_peer(home, validator=True, binary=binary)
     genesis = home / "genesis.json"
     trust = create_chain(
-        genesis, chain_id=chain_id, validators=(home / "validator.json",), binary=binary
+        genesis,
+        chain_id=chain_id,
+        validators=(read_validator(home / "validator.json"),),
+        binary=binary,
     )
     install_genesis(home, genesis=genesis, trust=trust)
     print(json.dumps({"node_id": node_id, **_chain_details(genesis, trust)}), flush=True)

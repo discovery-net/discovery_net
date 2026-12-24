@@ -6,7 +6,7 @@ All notable changes to Discovery Net are documented in this file.
 
 ### Added
 
-- `discovery-net setup` lists local nodes and chains, suggests names and guides operators through creation and binding. Install the optional `setup` extra to use it.
+- `discovery-net setup` creates unbound nodes, lets operators choose initial validators when creating a chain and shows each node's role from the trusted genesis before binding. Install the optional `setup` extra to use it.
 
 ## [0.4.0] - 2026-12-24
 

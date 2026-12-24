@@ -45,7 +45,15 @@ discovery-net setup --cometbft-binary ./cometbft
 
 **My Nodes** lists peer homes in `run/<name>/peer.json`. **My Chains** lists local genesis files in `run/chains/<chain-id>.json`. When a list is empty, the wizard goes straight to the name prompt. Press Enter to accept a suggested name such as `quiet-otter-42` or type your own. The chain name becomes its chain ID.
 
-Create a validator under **My Nodes**, then open **My Chains**. If you already have a chain, choose **Create a chain**. Select one or more local validators or supply public validator files. You can bind a node immediately. To bind an existing node later, select it under **My Nodes** and use the original SHA-256 from the chain creator.
+Create a node under **My Nodes**. It stays **Unbound** until you bind it to a chain. In **My Chains**, create a chain and choose one or more unbound nodes as its initial validators. You can also supply public validator files from other operators.
+
+Bind a node immediately or select it later under **My Nodes** and enter the original SHA-256 from the chain creator. The wizard checks the node's signing key against the trusted genesis and shows **Validator** or **Regular node** before you confirm. Creating a chain alone leaves the selected nodes unbound.
+
+If someone else is creating the chain, export the public descriptor for your unbound node and share only the output file. Replace `quiet-otter-42` with your node's name.
+
+```bash
+discovery-network export-validator --home run/quiet-otter-42/cometbft --name quiet-otter-42 --output quiet-otter-42.json
+```
 
 Setup runs offline. Use `discovery-net start` to run the prepared node. For scripts, use the [noninteractive formation commands](#prepare-a-chain-offline).
 

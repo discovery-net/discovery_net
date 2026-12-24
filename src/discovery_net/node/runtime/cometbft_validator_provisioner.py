@@ -52,6 +52,20 @@ class CometBFTValidatorProvisioner:
             voting_power=voting_power,
         )
 
+    def is_genesis_validator(
+        self,
+        *,
+        identity: ValidatorIdentity,
+        genesis_path: Path,
+        genesis_trust_anchor: GenesisTrustAnchor,
+    ) -> bool:
+        """Preview a pristine identity's membership without installing genesis.
+
+        Installation checks the trusted bytes and the confirmed role again under lock.
+        """
+        genesis = _VerifiedGenesis.from_path(path=genesis_path, trust_anchor=genesis_trust_anchor)
+        return _CometBFTHome(path=identity.directory).is_genesis_validator(genesis)
+
     def install_genesis(
         self,
         *,
