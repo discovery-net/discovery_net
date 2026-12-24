@@ -117,18 +117,18 @@ def test_setup_binds_a_named_node_to_the_suggested_chain(
     selections = iter(
         [
             "My Nodes",
-            "Create a node",
             "Genesis validator",
             "Create node",
+            "My Nodes",
             "Back",
             "My Chains",
-            "Create a chain",
             "alice",
             "Continue",
             "Create chain",
             "Bind now",
             "alice  ·  Validator",
             "Bind node",
+            "My Chains",
             "Back",
             "Exit",
         ]

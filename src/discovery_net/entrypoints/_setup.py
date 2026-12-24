@@ -53,8 +53,12 @@ def _chains() -> list[Path]:
 
 def _nodes_menu(binary: Path) -> None:
     while True:
+        nodes = _nodes()
+        if not nodes:
+            _create_node(binary)
+            return
         entries = {}
-        for home, peer in _nodes().items():
+        for home, peer in nodes.items():
             role = "Validator" if peer.validator else "Follower"
             chain = peer.trust.expected_chain_id if peer.trust else "Unbound"
             entries[f"{home.name}  ·  {role}  ·  {chain}"] = (home, peer)
@@ -78,7 +82,9 @@ def _nodes_menu(binary: Path) -> None:
 def _create_node(binary: Path) -> None:
     used = {path.name for path in _RUN.glob("*")} | {_CHAINS.name}
     home = _RUN / ui.name("Node name", used)
-    role = ui.select("Node role", "Genesis validator", "Follower")
+    role = ui.select("Node role", "Genesis validator", "Follower", "Back")
+    if role == "Back":
+        return
     validator = role == "Genesis validator"
     ui.note(role, f"Home  {home}")
     if ui.select("Initialize this node?", "Create node", "Back") == "Back":
@@ -105,9 +111,13 @@ def _bound_nodes(path: Path, nodes: dict[Path, Peer]) -> list[str]:
 
 def _chains_menu(binary: Path) -> None:
     while True:
+        chains = _chains()
+        if not chains:
+            _create_chain(binary)
+            return
         nodes = _nodes()
         entries = {}
-        for path in _chains():
+        for path in chains:
             bound = _bound_nodes(path, nodes)
             count = f"{len(bound)} node" + ("" if len(bound) == 1 else "s")
             entries[f"{path.stem}  ·  {count}"] = (path, bound)
@@ -132,9 +142,9 @@ def _validator_files() -> tuple[Path, ...]:
     validators = []
     while True:
         selected = ui.select(
-            "Genesis validator", *available, "Use a public validator file", "Back to chains"
+            "Genesis validator", *available, "Use a public validator file", "Back to menu"
         )
-        if selected == "Back to chains":
+        if selected == "Back to menu":
             return ()
         if selected in available:
             validators.append(available.pop(selected))
