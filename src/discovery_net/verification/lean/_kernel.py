@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 from typing import Literal, assert_never
 
-from ..budget import Budget, BudgetExceeded
+from ..budget import BudgetExceeded
 from ..models import Incomplete, Rejected
 from ._closure import _StagedClosure
 from ._mathlib import MathlibInstallation, missing_cached_mathlib_in_reason
@@ -169,20 +169,19 @@ def _run_checker_command(
     command: _CheckerCommand,
     req_path: Path,
     runner: _ProcessRunner,
-    budget: Budget,
 ) -> _CheckerAccepted | Rejected | Incomplete:
     write_new_file(req_path, json.dumps(build_checker_request(command)).encode("utf-8"))
     spec = _checker_spec(
         ctx.toolchain, req_path, ctx, is_statement=isinstance(command, _StatementRequest)
     )
     failed = map_process_outcome(
-        runner.run(spec, budget=budget),
+        runner.run(spec, budget=ctx.budget),
         non_zero=Incomplete("checker_crashed"),
     )
     if failed is not None:
         return failed
     parsed = parse_checker_response(
-        command.io.response_path, root_dir=ctx.ws.checker_work, budget=budget
+        command.io.response_path, root_dir=ctx.ws.checker_work, budget=ctx.budget
     )
     return _translate_checker_response(parsed, ctx.toolchain.mathlib)
 
@@ -192,13 +191,10 @@ def run_kernel_checker(
     closure: _StagedClosure,
     self_oleans: tuple[tuple[str, Path], ...],
     runner: _ProcessRunner,
-    budget: Budget,
 ) -> tuple[_CheckerCommand, _CheckerAccepted] | Rejected | Incomplete:
     """Invokes the trusted Lean kernel checker and strictly translates its response."""
     command = _build_command(ctx, closure, self_oleans)
-    result = _run_checker_command(
-        ctx, command, ctx.ws.checker_work / "request.json", runner, budget
-    )
+    result = _run_checker_command(ctx, command, ctx.ws.checker_work / "request.json", runner)
     return result if isinstance(result, Rejected | Incomplete) else (command, result)
 
 
@@ -206,7 +202,6 @@ def probe_dep_mathlib_availability(
     ctx: _ExecutionContext,
     closure: _StagedClosure,
     runner: _ProcessRunner,
-    budget: Budget,
 ) -> Incomplete | None:
     """Probes ``closure.dep_oleans`` via ``verify_context`` after ``compile_failed``.
 
@@ -215,7 +210,7 @@ def probe_dep_mathlib_availability(
     ``.olean`` that is absent locally, returns ``Incomplete('mathlib_unavailable')``;
     otherwise returns ``None`` so the caller preserves ``Rejected('compile_failed')``.
     """
-    if budget.seconds_remaining <= 0.0:
+    if ctx.budget.seconds_remaining <= 0.0:
         return None
     io = _CheckerIO(
         sysroot=ctx.toolchain.lean.sysroot,
@@ -228,7 +223,7 @@ def probe_dep_mathlib_availability(
     command = _ContextRequest(io, closure.dep_oleans, (), closure.allowed_assumptions)
     try:
         result = _run_checker_command(
-            ctx, command, ctx.ws.checker_work / "dep_probe_request.json", runner, budget
+            ctx, command, ctx.ws.checker_work / "dep_probe_request.json", runner
         )
     except BudgetExceeded:
         return None

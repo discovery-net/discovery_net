@@ -10,7 +10,7 @@ import re
 from enum import StrEnum
 from typing import Final, Literal
 
-from .budget import Budget
+from .budget import Budget, WorkTracker
 from .models import Source
 
 type HeaderCause = Literal["invalid_artifact", "unsupported_import"]
@@ -31,7 +31,6 @@ _HEADER_KEYWORDS: Final[frozenset[str]] = frozenset(
     {"module", "prelude", "public", "private", "meta", "import", "all"}
 )
 _BAD_IMPORT_SEGMENTS: Final[frozenset[str]] = DISALLOWED_SEGMENTS | {"import"}
-_CHARGE_BATCH: Final[int] = 32
 
 
 class HeaderError(Exception):
@@ -97,20 +96,18 @@ def _is_boundary(text: str, pos: int) -> bool:
 def _skip_block_comment(text: str, pos: int, budget: Budget) -> int:
     pos += 2
     depth = 1
-    pending = 1
+    meter = WorkTracker(budget)
+    meter.tick()
     while depth > 0:
         match = _COMMENT_RE.search(text, pos)
         if match is None:
-            budget.charge(pending)
+            # A deadline during the final search takes precedence over the syntax error.
+            meter.flush(check_if_empty=True)
             raise HeaderError("unsupported_import")
         depth += 1 if match.group(0) == "/-" else -1
         pos = match.end()
-        pending += 1
-        if pending >= _CHARGE_BATCH:
-            budget.charge(pending)
-            pending = 0
-    if pending:
-        budget.charge(pending)
+        meter.tick()
+    meter.flush()
     return pos
 
 
@@ -191,7 +188,7 @@ def _scan_header(text: str, budget: Budget) -> tuple[str, ...]:
     pos = 0
     limit = len(text)
     imports: dict[str, None] = {}
-    pending = 0
+    meter = WorkTracker(budget)
     while True:
         pos = _skip_trivia(text, pos, budget)
         if pos >= limit:
@@ -200,12 +197,8 @@ def _scan_header(text: str, budget: Budget) -> tuple[str, ...]:
         if step is None:
             break
         phase, pos = step
-        pending += 1
-        if pending >= _CHARGE_BATCH:
-            budget.charge(pending)
-            pending = 0
-    if pending:
-        budget.charge(pending)
+        meter.tick()
+    meter.flush()
     if phase in (_Phase.IMPORT_TARGET, _Phase.IMPORT_ALL_TARGET):
         raise HeaderError("unsupported_import")
     return tuple(imports)

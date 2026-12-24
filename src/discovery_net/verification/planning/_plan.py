@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Literal, assert_never
 
-from ..budget import Budget
+from ..budget import Budget, WorkTracker
 from ..models import (
     Artifact,
     Checked,
@@ -43,7 +43,6 @@ from ._modules import MAX_REF_LEN, ModuleLayout
 
 type FailureKind = Literal["missing", "invalid"]
 
-_COMMITTED_CHARGE_BATCH: Final[int] = 32
 _CLOSURE_NODE_BYTES: Final[int] = 128
 
 
@@ -166,19 +165,15 @@ def _emit_committed_from(
     seen.add(start)
     work: list[tuple[Ref, CommittedNode, int]] = [(start, committed[start], 0)]
     emitted: list[PlannedJob] = []
-    pending_charge = 0
+    meter = WorkTracker(budget)
     while work:
         if _push_committed_child(work, committed, seen):
             continue
         curr, node, _idx = work.pop()
-        pending_charge += 1
-        if pending_charge >= _COMMITTED_CHARGE_BATCH:
-            budget.charge(pending_charge)
-            pending_charge = 0
+        meter.tick()
         if not isinstance(obs_index.lookup(curr), Checked):
             emitted.append(node.job)
-    if pending_charge:
-        budget.charge(pending_charge)
+    meter.flush()
     return emitted
 
 
@@ -233,17 +228,13 @@ def _walk_missing_observations(
     by_ref = caches.by_ref
     seen: set[Ref] = {root}
     work: list[Ref] = [root]
-    pending_charge = 0
+    meter = WorkTracker(budget)
     while work:
         curr = work.pop()
-        pending_charge += 1
-        if pending_charge >= _COMMITTED_CHARGE_BATCH:
-            budget.charge(pending_charge)
-            pending_charge = 0
+        meter.tick()
         obs_index.lookup(curr)
         _enqueue_present(_present_children(curr, caches, delta), by_ref, seen, work)
-    if pending_charge:
-        budget.charge(pending_charge)
+    meter.flush()
 
 
 def _collect_closure_neighbors(

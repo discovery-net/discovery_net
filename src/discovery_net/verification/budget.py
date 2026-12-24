@@ -33,6 +33,7 @@ type Cause = Literal["work", "transient_bytes", "deadline"]
 
 __all__ = ["Budget", "BudgetExceeded", "Limits"]
 
+_WORK_BATCH: Final[int] = 32
 _SCOPE_RANK: Final[dict[Scope, int]] = {
     "operation": 0,
     "call": 1,
@@ -326,3 +327,35 @@ class Budget:
             return
         for scope in scopes:
             scope.live_bytes -= transient_bytes
+
+
+class WorkTracker:
+    """Accumulate work locally and charge the shared budget in batches.
+
+    Use one tracker per traversal. Flush any remaining units before returning
+    a result or committing changes.
+    """
+
+    __slots__ = ("_budget", "_pending")
+
+    def __init__(self, budget: Budget) -> None:
+        self._budget: Budget = budget
+        self._pending: int = 0
+
+    @property
+    def budget(self) -> Budget:
+        """Underlying budget receiving debited work units."""
+        return self._budget
+
+    def tick(self, units: int = 1) -> None:
+        """Accumulates ``units`` of work and flushes once a full batch is ready."""
+        self._pending += units
+        if self._pending >= _WORK_BATCH:
+            self.flush()
+
+    def flush(self, *, check_if_empty: bool = False) -> None:
+        """Charge pending work and optionally check the deadline even at a batch boundary."""
+        pending = self._pending
+        if pending > 0 or check_if_empty:
+            self._pending = 0
+            self._budget.charge(pending)

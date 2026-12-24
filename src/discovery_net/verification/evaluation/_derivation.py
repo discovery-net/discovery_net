@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from typing import Final
 
-from ..budget import Budget
+from ..budget import Budget, WorkTracker
 from ..models import (
     Artifact,
     Axiom,
@@ -32,7 +32,7 @@ from ._compiler import (
     known_premises,
     snapshot_reserve_bytes,
 )
-from ._solver import Analysis, Truth, WorkTracker, solve
+from ._solver import Analysis, Truth, solve
 
 _DISCHARGE_BYTES: Final[int] = 160
 

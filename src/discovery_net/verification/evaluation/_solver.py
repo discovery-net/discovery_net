@@ -13,9 +13,8 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Final
 
-from ..budget import Budget
+from ..budget import Budget, WorkTracker
 
-_WORK_BATCH: Final[int] = 32
 _ATOM_BYTES: Final[int] = 64
 _RULE_BYTES: Final[int] = 64
 _PREMISE_BYTES: Final[int] = 16
@@ -28,34 +27,6 @@ class Truth(IntEnum):
     FALSE = 0
     UNDEFINED = 1
     TRUE = 2
-
-
-class WorkTracker:
-    """Batched cooperative work-unit meter backed by a shared ``Budget``."""
-
-    __slots__ = ("_budget", "_pending")
-
-    def __init__(self, budget: Budget) -> None:
-        self._budget: Budget = budget
-        self._pending: int = 0
-
-    @property
-    def budget(self) -> Budget:
-        """Underlying budget receiving debited work units."""
-        return self._budget
-
-    def tick(self, units: int = 1) -> None:
-        """Accumulates ``units`` of work and flushes once a full batch is ready."""
-        self._pending += units
-        if self._pending >= _WORK_BATCH:
-            self.flush()
-
-    def flush(self) -> None:
-        """Charges all accumulated work units to the underlying budget immediately."""
-        pending = self._pending
-        if pending > 0:
-            self._pending = 0
-            self._budget.charge(pending)
 
 
 @dataclass(frozen=True, slots=True)

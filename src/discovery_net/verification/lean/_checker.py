@@ -209,9 +209,7 @@ class LeanArtifactChecker:
             return Incomplete("toolchain_mismatch")
         return toolchain
 
-    def _stage_closure(
-        self, ctx: _ExecutionContext, budget: Budget
-    ) -> _StagedClosure | Rejected | Incomplete:
+    def _stage_closure(self, ctx: _ExecutionContext) -> _StagedClosure | Rejected | Incomplete:
         policy = _ClosurePolicy(
             policy_fingerprint=self._policy_fingerprint,
             expected_toolchain=ctx.request.artifact.toolchain,
@@ -220,7 +218,7 @@ class LeanArtifactChecker:
             reserved_roots=ctx.toolchain.reserved_roots,
         )
         try:
-            return _ClosureBuilder(policy, ctx.ws, budget).build(
+            return _ClosureBuilder(policy, ctx.ws, ctx.budget).build(
                 ctx.request, ctx.validated.self_order
             )
         except _ClosureError as err:
@@ -239,31 +237,31 @@ class LeanArtifactChecker:
             return preflight
         with _Workspace(self._workspace_base) as ws:
             ctx = _ExecutionContext(
-                request, validated, toolchain, ws, self._config, self._policy_fingerprint
+                request, validated, toolchain, ws, self._config, self._policy_fingerprint, budget
             )
-            closure = self._stage_closure(ctx, budget)
+            closure = self._stage_closure(ctx)
             if isinstance(closure, Rejected | Incomplete):
                 return closure
-            compiled = compile_sources(ctx, self._runner, budget)
+            compiled = compile_sources(ctx, self._runner)
             if (
                 compiled == Rejected("compile_failed")
                 and closure.dep_oleans
                 and toolchain.mathlib is not None
             ):
-                probed = probe_dep_mathlib_availability(ctx, closure, self._runner, budget)
+                probed = probe_dep_mathlib_availability(ctx, closure, self._runner)
                 _warn_if_mathlib_unavailable(
                     probed, f"dependency requires uncached Mathlib under {toolchain.mathlib.root}"
                 )
                 return probed or compiled
             if isinstance(compiled, Rejected | Incomplete):
                 return compiled
-            checked = run_kernel_checker(ctx, closure, compiled.self_oleans, self._runner, budget)
+            checked = run_kernel_checker(ctx, closure, compiled.self_oleans, self._runner)
             if isinstance(checked, Rejected | Incomplete):
                 _warn_if_mathlib_unavailable(
                     checked, "kernel checker could not load cached Mathlib module(s)"
                 )
                 return checked
-            return finalize_compile(ctx, closure, compiled, checked[0], budget)
+            return finalize_compile(ctx, closure, compiled, checked[0])
 
     def _decode_for_replay(
         self, bundle: Bundle, budget: Budget
@@ -306,16 +304,16 @@ class LeanArtifactChecker:
             return preflight
         with _Workspace(self._workspace_base) as ws:
             ctx = _ExecutionContext(
-                request, validated, toolchain, ws, self._config, self._policy_fingerprint
+                request, validated, toolchain, ws, self._config, self._policy_fingerprint, budget
             )
-            closure = self._stage_closure(ctx, budget)
+            closure = self._stage_closure(ctx)
             if isinstance(closure, Rejected | Incomplete):
                 return closure
             self_oleans = stage_decoded_self(decoded, ws)
-            checked = run_kernel_checker(ctx, closure, self_oleans, self._runner, budget)
+            checked = run_kernel_checker(ctx, closure, self_oleans, self._runner)
             if isinstance(checked, Rejected | Incomplete):
                 _warn_if_mathlib_unavailable(
                     checked, "kernel checker could not load cached Mathlib module(s) during replay"
                 )
                 return checked
-            return finalize_replay(ctx, decoded, checked[0], bundle, budget)
+            return finalize_replay(ctx, decoded, checked[0], bundle)

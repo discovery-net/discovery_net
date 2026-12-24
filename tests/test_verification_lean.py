@@ -93,6 +93,7 @@ from discovery_net.verification.lean._toolchain import (
     _ToolchainError,
     _ToolchainInfo,
     _ToolchainManager,
+    load_checker_source,
     normalize_toolchain_version,
 )
 from discovery_net.verification.lean._workspace import (
@@ -186,7 +187,7 @@ def _budget(
     return Budget(Limits(work=work, transient_bytes=transient, seconds=seconds))
 
 
-def _make_bundle(opts: _BundleOpts = _BundleOpts()) -> Bundle:
+def _make_bundle(opts: _BundleOpts = _BundleOpts(), *, budget: Budget | None = None) -> Bundle:
     files: list[BundleFileInput] = [BundleFileInput("self_olean", opts.module, _FAKE_OLEAN)]
     if opts.role in {"claim", "axiom"}:
         files.append(BundleFileInput("sealed_olean", opts.module, _FAKE_SEALED))
@@ -212,7 +213,7 @@ def _make_bundle(opts: _BundleOpts = _BundleOpts()) -> Bundle:
         tuple(files),
         max_bundle_bytes=16 * 1024 * 1024,
         max_olean_bytes=8 * 1024 * 1024,
-        budget=_budget(),
+        budget=budget if budget is not None else _budget(),
     )
 
 
@@ -291,6 +292,20 @@ def test_bundle_roundtrip_all_roles_and_sidecars(role: ArtifactRole, has_target:
     assert (decoded.entry_for("sealed_olean", "Main") is not None) == (role in {"claim", "axiom"})
     srv = decoded.entry_for("self_server", "Main")
     assert srv is not None and bytes(decoded.payload_view(srv)) == _FAKE_SERVER
+
+
+def test_bundle_encoder_preserves_v1_bytes_and_reservation_boundary() -> None:
+    first, second = "00" * 32, "11" * 32
+    opts = _BundleOpts(dep_instances=(second, first, second))
+    manifest = _valid_manifest_dict()
+    manifest["dep_instances"] = [first, second]
+    expected = _raw_frame(manifest, _FAKE_OLEAN, magic=b"DNLEAN\x01\x00")
+    reservation = 2 * len(expected)
+
+    assert _make_bundle(opts, budget=_budget(transient=reservation)) == expected
+    with pytest.raises(BudgetExceeded) as exc:
+        _make_bundle(opts, budget=_budget(transient=reservation - 1))
+    assert exc.value.cause == "transient_bytes"
 
 
 def test_bundle_sealed_sidecars_validation() -> None:
@@ -1603,6 +1618,16 @@ def test_open_session_reuse_replay_and_rebuild_with_mock_checker(tmp_path: Path)
 # ---------------------------------------------------------------------------
 # Group 6: Live Lean 4.36.0 end-to-end & soundness red-team
 # ---------------------------------------------------------------------------
+
+
+@requires_lean_436
+def test_live_bundled_checker_compiles_without_warnings(tmp_path: Path) -> None:
+    assert _LEAN_436_BIN is not None
+    source = tmp_path / "DiscoveryVerify.lean"
+    source.write_bytes(load_checker_source())
+    subprocess.run(
+        [_LEAN_436_BIN, "-DwarningAsError=true", source.name], cwd=tmp_path, check=True, timeout=60
+    )
 
 
 @pytest.fixture(scope="module")

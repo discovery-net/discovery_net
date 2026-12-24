@@ -55,12 +55,15 @@ class _CompileArtifactState:
 
 @dataclass(frozen=True, slots=True)
 class _ExecutionContext:
+    """Workspace and active budget for a single compile or replay attempt."""
+
     request: CheckRequest
     validated: _ValidatedRequest
     toolchain: _ToolchainInfo
     ws: _WorkspaceDirs
     config: LeanCheckerConfig
     policy_fingerprint: bytes
+    budget: Budget
 
 
 def stage_decoded_self(decoded: DecodedBundle, ws: _WorkspaceDirs) -> tuple[tuple[str, Path], ...]:
@@ -107,7 +110,7 @@ def _read_optional_sidecars(
 
 
 def _collect_compiled_module(
-    mod: str, ctx: _ExecutionContext, rem: int, budget: Budget
+    mod: str, ctx: _ExecutionContext, rem: int
 ) -> tuple[list[BundleFileInput], Path, int] | Rejected | Incomplete:
     out_olean = ctx.ws.out / module_to_rel_path(mod, ".olean")
     try:
@@ -116,7 +119,7 @@ def _collect_compiled_module(
             root_dir=ctx.ws.out,
             max_bytes=min(ctx.config.max_olean_bytes, rem),
             require_olean_magic=True,
-            budget=budget,
+            budget=ctx.budget,
         )
     except _UntrustedFileError as err:
         return Incomplete(err.cause) if err.is_limit else Rejected(err.cause)
@@ -125,7 +128,7 @@ def _collect_compiled_module(
     collected = [BundleFileInput("self_olean", mod, olean_bytes)]
     rem -= len(olean_bytes)
     sidecars = _read_optional_sidecars(
-        out_olean, ctx.ws.out, SELF_SIDECAR_SPECS, min(ctx.config.max_olean_bytes, rem), budget
+        out_olean, ctx.ws.out, SELF_SIDECAR_SPECS, min(ctx.config.max_olean_bytes, rem), ctx.budget
     )
     if isinstance(sidecars, _UntrustedFileError):
         return Incomplete(sidecars.cause) if sidecars.is_limit else Rejected(sidecars.cause)
@@ -171,7 +174,7 @@ def _compile_args(
 
 
 def _compile_one_source(
-    mod: str, src: Source, ctx: _ExecutionContext, runner: _ProcessRunner, budget: Budget
+    mod: str, src: Source, ctx: _ExecutionContext, runner: _ProcessRunner
 ) -> Rejected | Incomplete | None:
     out_olean = ctx.ws.out / module_to_rel_path(mod, ".olean")
     make_private_dir(out_olean.parent)
@@ -203,11 +206,13 @@ def _compile_one_source(
         tmpfs_paths=(ctx.ws.home, ctx.ws.tmp),
     )
     spec = _ProcessSpec(args, ctx.ws.ro_src, env, _resource_limits(ctx.config), mounts)
-    return map_process_outcome(runner.run(spec, budget=budget), non_zero=Rejected("compile_failed"))
+    return map_process_outcome(
+        runner.run(spec, budget=ctx.budget), non_zero=Rejected("compile_failed")
+    )
 
 
 def compile_sources(
-    ctx: _ExecutionContext, runner: _ProcessRunner, budget: Budget
+    ctx: _ExecutionContext, runner: _ProcessRunner
 ) -> _CompileArtifactState | Rejected | Incomplete:
     """Stages read-only sources, compiles each module in order, and collects ``.olean`` files."""
     for _mod, src in ctx.validated.ordered_sources:
@@ -217,10 +222,10 @@ def compile_sources(
     bundle_files: list[BundleFileInput] = []
     rem = ctx.config.max_bundle_bytes
     for mod, src in ctx.validated.ordered_sources:
-        failed = _compile_one_source(mod, src, ctx, runner, budget)
+        failed = _compile_one_source(mod, src, ctx, runner)
         if failed is not None:
             return failed
-        collected = _collect_compiled_module(mod, ctx, rem, budget)
+        collected = _collect_compiled_module(mod, ctx, rem)
         if isinstance(collected, Rejected | Incomplete):
             return collected
         mod_files, dest_olean, rem = collected
@@ -230,22 +235,20 @@ def compile_sources(
     return _CompileArtifactState(tuple(self_oleans), bundle_files, rem)
 
 
-def _read_checked_type(
-    ctx: _ExecutionContext, io: _CheckerIO, budget: Budget
-) -> bytes | Incomplete:
+def _read_checked_type(ctx: _ExecutionContext, io: _CheckerIO) -> bytes | Incomplete:
     try:
         return stream_type_repr_digest(
             io.type_repr_path,
             root_dir=ctx.ws.checker_work,
             prefix=type_digest_prefix(ctx.validated.role, ctx.validated.mode),
-            budget=budget,
+            budget=ctx.budget,
         )
     except _UntrustedFileError as err:
         return Incomplete(err.cause if err.is_limit else "malformed_checker_response")
 
 
 def _harvest_sealed_files(
-    ctx: _ExecutionContext, sealed_out: Path, max_total: int, budget: Budget
+    ctx: _ExecutionContext, sealed_out: Path, max_total: int
 ) -> list[tuple[BundleFileKind, bytes]] | Incomplete:
     cap = min(ctx.config.max_olean_bytes, max_total)
     try:
@@ -254,7 +257,7 @@ def _harvest_sealed_files(
             root_dir=ctx.ws.sealed_staging,
             max_bytes=cap,
             require_olean_magic=True,
-            budget=budget,
+            budget=ctx.budget,
         )
     except _UntrustedFileError as err:
         return Incomplete(err.cause if err.is_limit else "malformed_checker_response")
@@ -264,7 +267,7 @@ def _harvest_sealed_files(
         ctx.ws.sealed_staging,
         SEALED_SIDECAR_SPECS,
         min(ctx.config.max_olean_bytes, rem),
-        budget,
+        ctx.budget,
     )
     if isinstance(sidecars, _UntrustedFileError):
         return Incomplete(sidecars.cause if sidecars.is_limit else "malformed_checker_response")
@@ -293,21 +296,18 @@ def finalize_compile(
     closure: _StagedClosure,
     compiled: _CompileArtifactState,
     command: _CheckerCommand,
-    budget: Budget,
 ) -> CompileResult:
     """Reads sealed statement outputs (if any), hashes ``type_repr``, and encodes the bundle."""
     files = list(compiled.bundle_files)
     if isinstance(command, _StatementRequest):
-        sealed_files = _harvest_sealed_files(
-            ctx, command.sealed_out_path, compiled.remaining_bytes, budget
-        )
+        sealed_files = _harvest_sealed_files(ctx, command.sealed_out_path, compiled.remaining_bytes)
         if isinstance(sealed_files, Incomplete):
             return sealed_files
         files.extend(
             BundleFileInput(kind, ctx.validated.entrypoint_module, data)
             for kind, data in sealed_files
         )
-    checked_type = _read_checked_type(ctx, command.io, budget)
+    checked_type = _read_checked_type(ctx, command.io)
     if isinstance(checked_type, Incomplete):
         return checked_type
     try:
@@ -316,11 +316,11 @@ def finalize_compile(
             tuple(files),
             max_bundle_bytes=ctx.config.max_bundle_bytes,
             max_olean_bytes=ctx.config.max_olean_bytes,
-            budget=budget,
+            budget=ctx.budget,
         )
     except BundleError as err:
         return Incomplete(err.cause) if err.cause.endswith("_limit") else Rejected(err.cause)
-    instance = compute_instance_digest(ctx.policy_fingerprint, bundle, budget=budget)
+    instance = compute_instance_digest(ctx.policy_fingerprint, bundle, budget=ctx.budget)
     return CheckedBundle(Checked(instance=instance, checked_type=checked_type), bundle)
 
 
@@ -329,12 +329,11 @@ def finalize_replay(
     decoded: DecodedBundle,
     command: _CheckerCommand,
     bundle: Bundle,
-    budget: Budget,
 ) -> ReplayResult:
     """Verifies freshly sealed bytes (including module sidecars) and computes replay digests."""
     if isinstance(command, _StatementRequest):
         fresh_list = _harvest_sealed_files(
-            ctx, command.sealed_out_path, ctx.config.max_bundle_bytes, budget
+            ctx, command.sealed_out_path, ctx.config.max_bundle_bytes
         )
         if isinstance(fresh_list, Incomplete):
             return fresh_list
@@ -345,8 +344,8 @@ def finalize_replay(
             for kind, data in fresh_map.items()
         ):
             return Rejected("sealed_mismatch")
-    checked_type = _read_checked_type(ctx, command.io, budget)
+    checked_type = _read_checked_type(ctx, command.io)
     if isinstance(checked_type, Incomplete):
         return checked_type
-    instance = compute_instance_digest(ctx.policy_fingerprint, bundle, budget=budget)
+    instance = compute_instance_digest(ctx.policy_fingerprint, bundle, budget=ctx.budget)
     return Checked(instance=instance, checked_type=checked_type)
