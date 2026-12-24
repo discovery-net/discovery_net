@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shlex
 import socket
 import subprocess
@@ -109,21 +110,26 @@ def test_quick_join_retries_bad_genesis_and_preserves_home_on_launch_failure(
     assert Peer.load(bob) == peer
 
 
-def test_setup_forms_and_installs_the_genesis_it_just_created(
+def test_setup_binds_a_named_node_to_the_suggested_chain(
     tmp_path: Path, cometbft_binary: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Drive the prompts while exercising real keys, genesis and trust checks."""
     monkeypatch.chdir(tmp_path)
     selections = iter(
         [
+            "My Nodes",
             "Create a node",
             "Genesis validator",
             "Create node",
+            "Back",
+            "My Chains",
             "Create a chain",
+            "alice",
             "Continue",
             "Create chain",
-            "Install now",
-            "Install genesis",
+            "Bind now",
+            "alice  ·  Validator",
+            "Bind node",
+            "Back",
             "Exit",
         ]
     )
@@ -133,11 +139,14 @@ def test_setup_forms_and_installs_the_genesis_it_just_created(
         assert answer in choices
         return answer
 
+    def field(label: str, default: str) -> str:
+        assert re.fullmatch(r"[a-z]+-[a-z]+-[0-9]+", default)
+        return "alice" if label == "Node name" else default
+
     monkeypatch.setattr(_setup_ui, "select", select)
-    monkeypatch.setattr(_setup_ui, "field", lambda _label, default="": default or "pilot")
+    monkeypatch.setattr(_setup_ui, "field", field)
     assert run_setup(binary=cometbft_binary) == 0
-    genesis = (tmp_path / "genesis.json").read_bytes()
-    peer = Peer.load(tmp_path / "run/validator")
+    peer = Peer.load(tmp_path / "run/alice")
     assert peer.trust is not None
-    assert peer.trust.expected_chain_id == "pilot"
-    assert peer.trust.expected_sha256 == hashlib.sha256(genesis).hexdigest()
+    genesis = tmp_path / "run/chains" / f"{peer.trust.expected_chain_id}.json"
+    assert peer.trust.expected_sha256 == hashlib.sha256(genesis.read_bytes()).hexdigest()

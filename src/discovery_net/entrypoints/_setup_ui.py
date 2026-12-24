@@ -1,6 +1,8 @@
 """Render the optional setup prompts without handling peer or chain state."""
 
 import os
+import random
+import re
 import shutil
 from pathlib import Path
 
@@ -30,6 +32,10 @@ _BANNER = """\
 ██░██░██░██▀▄▄▀██░█████░██░███░█░███░▄▄▄██░▀▄▀██▄░░▄██
 ██░▀▀▄██░██░▄▄▀██░▀▀▄██░▀▀░████░████░▀▀▀██░██░███░░███
 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"""
+
+
+_ADJECTIVES = ("amber", "brisk", "calm", "gentle", "lively", "quiet", "silver", "swift", "vivid")
+_NOUNS = ("cedar", "comet", "falcon", "fjord", "lark", "orbit", "otter", "panda", "river", "willow")
 
 
 def intro() -> None:
@@ -71,6 +77,23 @@ def field(message: str, default: str = "") -> str:
     return str(value or default).strip()
 
 
-def path(message: str, default: str = "") -> Path:
+def path(message: str) -> Path:
     """Read a local path, including home-relative input such as ~/node."""
-    return Path(field(message, default)).expanduser()
+    return Path(field(message)).expanduser()
+
+
+def name(message: str, used: set[str]) -> str:
+    """Suggest a free local name. Only the operator's confirmed choice becomes a path."""
+    used = {value.casefold() for value in used}
+    prefix = f"{random.choice(_ADJECTIVES)}-{random.choice(_NOUNS)}"
+    number = random.randint(10, 99)
+    while f"{prefix}-{number}" in used:
+        number += 1
+    while True:
+        value = field(message, f"{prefix}-{number}")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value):
+            note("Invalid name", "Start with a letter or digit. Use letters, digits, . _ or -.")
+        elif value.casefold() in used:
+            note("Name unavailable", "Choose a different name.")
+        else:
+            return value

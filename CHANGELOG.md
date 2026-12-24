@@ -6,7 +6,7 @@ All notable changes to Discovery Net are documented in this file.
 
 ### Added
 
-- `discovery-net setup` guides operators through node creation, chain creation and genesis installation. Install the optional `setup` extra to use it.
+- `discovery-net setup` lists local nodes and chains, suggests names and guides operators through creation and binding. Install the optional `setup` extra to use it.
 
 ## [0.4.0] - 2026-12-24
 

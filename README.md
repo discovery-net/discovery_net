@@ -43,7 +43,9 @@ python -m pip install -e '.[setup]'
 discovery-net setup --cometbft-binary ./cometbft
 ```
 
-Use **Create a node** to initialize a validator or follower. **Create a chain** collects one or more public validator files and writes genesis. You can install it immediately on a local node. To join an existing chain, use **Install genesis** with the genesis file and the chain ID and SHA-256 received through a trusted channel.
+**My Nodes** lists peer homes in `run/<name>/peer.json`. **My Chains** lists local genesis files in `run/chains/<chain-id>.json`. Press Enter to accept a suggested name such as `quiet-otter-42` or type your own. The chain name becomes its chain ID.
+
+Create a validator under **My Nodes**, then choose **My Chains** → **Create a chain**. Select one or more local validators or supply public validator files. You can bind a node immediately. To bind an existing node later, select it under **My Nodes** and use the original SHA-256 from the chain creator.
 
 Setup runs offline. Use `discovery-net start` to run the prepared node. For scripts, use the [noninteractive formation commands](#prepare-a-chain-offline).
 
