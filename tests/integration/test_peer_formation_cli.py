@@ -10,8 +10,10 @@ from pathlib import Path
 
 import pytest
 
+from discovery_net.entrypoints import _setup_ui
 from discovery_net.entrypoints._formation import create_chain, initialize_peer, install_genesis
 from discovery_net.entrypoints._peer import Peer
+from discovery_net.entrypoints._setup import run_setup
 from discovery_net.entrypoints.cli import main
 from discovery_net.node.runtime import GenesisValidator
 
@@ -105,3 +107,37 @@ def test_quick_join_retries_bad_genesis_and_preserves_home_on_launch_failure(
     assert peer.node_id == json.loads(failed.stdout.splitlines()[0])["node_id"]
     assert main((*join, trust.expected_sha256)) == 1
     assert Peer.load(bob) == peer
+
+
+def test_setup_forms_and_installs_the_genesis_it_just_created(
+    tmp_path: Path, cometbft_binary: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Drive the prompts while exercising real keys, genesis and trust checks."""
+    monkeypatch.chdir(tmp_path)
+    selections = iter(
+        [
+            "Create a node",
+            "Genesis validator",
+            "Create node",
+            "Create a chain",
+            "Continue",
+            "Create chain",
+            "Install now",
+            "Install genesis",
+            "Exit",
+        ]
+    )
+
+    def select(_message: str, *choices: str) -> str:
+        answer = next(selections)
+        assert answer in choices
+        return answer
+
+    monkeypatch.setattr(_setup_ui, "select", select)
+    monkeypatch.setattr(_setup_ui, "field", lambda _label, default="": default or "pilot")
+    assert run_setup(binary=cometbft_binary) == 0
+    genesis = (tmp_path / "genesis.json").read_bytes()
+    peer = Peer.load(tmp_path / "run/validator")
+    assert peer.trust is not None
+    assert peer.trust.expected_chain_id == "pilot"
+    assert peer.trust.expected_sha256 == hashlib.sha256(genesis).hexdigest()

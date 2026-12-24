@@ -34,6 +34,19 @@ Discovery Net’s build of CometBFT v0.40.0 waits for the final address book wri
 
 Native peer commands require a POSIX host. Put the project build of `cometbft` on `PATH` or pass `--cometbft-binary PATH` to each command that runs it. Keep peer homes private. The examples use the checkout's ignored `run/` directory.
 
+### Interactive setup
+
+From a checkout containing the setup wizard, install the optional terminal prompts.
+
+```bash
+python -m pip install -e '.[setup]'
+discovery-net setup --cometbft-binary ./cometbft
+```
+
+Use **Create a node** to initialize a validator or follower. **Create a chain** collects one or more public validator files and writes genesis. You can install it immediately on a local node. To join an existing chain, use **Install genesis** with the genesis file and the chain ID and SHA-256 received through a trusted channel.
+
+Setup runs offline. Use `discovery-net start` to run the prepared node. For scripts, use the [noninteractive formation commands](#prepare-a-chain-offline).
+
 ### Run two peers on one machine
 
 From the repository root, start a fresh one-validator chain in a foreground terminal.

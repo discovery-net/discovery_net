@@ -4,6 +4,10 @@ All notable changes to Discovery Net are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `discovery-net setup` guides operators through node creation, chain creation and genesis installation. Install the optional `setup` extra to use it.
+
 ## [0.4.0] - 2026-12-24
 
 Run peers from the CLI, check a Lean proof before publishing it and follow the proof back to its claim and dependencies in GraphQL or the Inspector.
