@@ -1,8 +1,8 @@
 """Dense-integer well-founded and completion-interval logic program solver.
 
-Computes the exact three-valued well-founded model of a finite propositional
-normal logic program where each rule has at most one negative literal, together
-with sound lower/upper completion bounds for a pair ``required <= possible``.
+Computes sound completion bounds for a pair ``required <= possible`` of finite
+propositional normal logic programs with at most one negative literal per rule.
+For identical rules, both bounds equal the three-valued well-founded model.
 
 This module imports only the Python standard library and ``..budget``. All
 transient solver workspaces are reserved against the caller's ``Budget`` and
@@ -107,9 +107,8 @@ class Program:
 
 @dataclass(frozen=True, slots=True)
 class Analysis:
-    """Observed well-founded truth values and sound completion interval bounds."""
+    """Lower and upper bounds on well-founded truth across completions."""
 
-    observed: tuple[Truth, ...]
     lower: tuple[Truth, ...]
     upper: tuple[Truth, ...]
 
@@ -282,17 +281,17 @@ def solve(
     budget: Budget,
     work: WorkTracker | None = None,
 ) -> Analysis:
-    """Solves the observed well-founded model and sound completion interval bounds."""
+    """Computes completion bounds with one well-founded model calculation."""
     if required.atom_count != possible.atom_count:
         raise ValueError("required and possible programs must share atom_count")
     tracker = WorkTracker(budget) if work is None else work
-    observed = _solve_single(required, tracker)
     if required is possible or required.rules == possible.rules:
+        model = _solve_single(required, tracker)
         tracker.flush()
-        return Analysis(observed=observed, lower=observed, upper=observed)
+        return Analysis(lower=model, upper=model)
     n = required.atom_count
     with budget.reserve(_reduct_bytes(required) + _reduct_bytes(possible)):
         doubled = _build_doubled(required, possible, tracker)
         interval = _solve_single(doubled, tracker)
     tracker.flush()
-    return Analysis(observed=observed, lower=interval[:n], upper=interval[n:])
+    return Analysis(lower=interval[:n], upper=interval[n:])

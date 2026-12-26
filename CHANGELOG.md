@@ -38,6 +38,10 @@ For compatible histories, coordinate the upgrade across validators. Keep existin
 
 - The Inspector shows consensus and application heights separately. If CometBFT cannot report the committed application height, the Network view shows “Unavailable” and the API returns `null` for `application_height`.
 
+### Changed
+
+- Verification skips a redundant solver pass when witnesses are pending. Some requests that previously exhausted their work budget can now finish under the same limit.
+
 ### Fixed
 
 - `verify` and `verify-draft` now ignore apparent Lean imports after a bare carriage return inside a line comment. These could cause valid proofs to fail with `unsupported_import`.
